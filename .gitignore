@@ -1,0 +1,17 @@
+# Binaries
+/dlsm
+/dlsm-tests
+/bin/
+*.test
+*.out
+
+# Test reports: only the final submission report is committed (git add -f)
+/reports/*
+!/reports/.gitkeep
+
+# Local data and editor files
+/data/
+.DS_Store
+.idea/
+.vscode/
+.claude/settings.local.json
