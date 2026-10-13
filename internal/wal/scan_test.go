@@ -1,0 +1,219 @@
+package wal
+
+import (
+	"bytes"
+	"errors"
+	"os"
+	"path/filepath"
+	"testing"
+)
+
+// buildSegment returns a header for walSegmentID followed by the frames,
+// plus the start offset of each frame.
+func buildSegment(t *testing.T, walSegmentID int64, frames ...Frame) ([]byte, []int64) {
+	t.Helper()
+	seg := EncodeHeader(walSegmentID)
+	var starts []int64
+	for _, f := range frames {
+		b, err := EncodeFrame(f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		starts = append(starts, int64(len(seg)))
+		seg = append(seg, b...)
+	}
+	return seg, starts
+}
+
+func threeFrames(t *testing.T) ([]byte, []int64) {
+	return buildSegment(t, 1,
+		Frame{KindPut, 1, []byte("alpha"), []byte{0, 1, 2}},
+		Frame{KindDelete, 2, []byte("beta"), nil},
+		Frame{KindPut, 3, []byte("gamma"), []byte{}},
+	)
+}
+
+func scanBytes(t *testing.T, b []byte, walSegmentID int64) (ScanResult, []Frame) {
+	t.Helper()
+	var got []Frame
+	res, err := scan(bytes.NewReader(b), int64(len(b)), walSegmentID, func(f Frame) error {
+		got = append(got, f)
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return res, got
+}
+
+func TestScanValid(t *testing.T) {
+	seg, _ := threeFrames(t)
+	res, frames := scanBytes(t, seg, 1)
+	if res.Status != StatusValid || res.Records != 3 || len(frames) != 3 ||
+		res.FirstSequence != 1 || res.LastSequence != 3 || res.ValidEnd != int64(len(seg)) {
+		t.Fatalf("unexpected result: %+v", res)
+	}
+	if frames[1].Kind != KindDelete || frames[2].Kind != KindPut || len(frames[2].Value) != 0 {
+		t.Fatalf("tombstone and empty value must stay distinct: %+v", frames)
+	}
+}
+
+func TestScanEmptySegmentIsValid(t *testing.T) {
+	res, _ := scanBytes(t, EncodeHeader(4), 4)
+	if res.Status != StatusValid || res.Records != 0 || res.LastSequence != 0 {
+		t.Fatalf("unexpected result: %+v", res)
+	}
+}
+
+// TestScanEveryCut truncates the segment at every possible length. Cuts
+// on a frame boundary are VALID; every other cut after the header is a
+// TORN_TAIL at the start of the cut frame. A cut never reads as CORRUPT.
+// This covers the three cut points of CP1-WAL-002.
+func TestScanEveryCut(t *testing.T) {
+	seg, starts := threeFrames(t)
+	boundaries := map[int64]int{HeaderSize: 0}
+	for i, s := range starts[1:] {
+		boundaries[s] = i + 1
+	}
+	boundaries[int64(len(seg))] = len(starts)
+
+	for cut := int64(HeaderSize); cut <= int64(len(seg)); cut++ {
+		res, frames := scanBytes(t, seg[:cut], 1)
+		if n, ok := boundaries[cut]; ok {
+			if res.Status != StatusValid || len(frames) != n {
+				t.Fatalf("cut %d: want VALID with %d frames, got %+v", cut, n, res)
+			}
+			continue
+		}
+		var frameStart int64
+		for _, s := range starts {
+			if s < cut {
+				frameStart = s
+			}
+		}
+		if res.Status != StatusTornTail || res.ValidEnd != frameStart {
+			t.Fatalf("cut %d: want TORN_TAIL at %d, got %+v", cut, frameStart, res)
+		}
+	}
+}
+
+// TestScanBadCRCOnLastFrameIsCorrupt is the classic mistake: a complete
+// last frame with a bad checksum must not be treated as a torn tail.
+func TestScanBadCRCOnLastFrameIsCorrupt(t *testing.T) {
+	seg, starts := threeFrames(t)
+	seg[len(seg)-1] ^= 0xff
+	res, frames := scanBytes(t, seg, 1)
+	if res.Status != StatusCorrupt || res.ValidEnd != starts[2] || res.Reason != "record checksum mismatch" {
+		t.Fatalf("unexpected result: %+v", res)
+	}
+	if len(frames) != 2 {
+		t.Fatalf("frames before the bad one are reported, nothing after: got %d", len(frames))
+	}
+}
+
+func TestScanBadComplementOnLastFrameIsCorrupt(t *testing.T) {
+	seg, starts := threeFrames(t)
+	seg[starts[2]+5] ^= 0x01
+	res, _ := scanBytes(t, seg, 1)
+	if res.Status != StatusCorrupt || res.ValidEnd != starts[2] {
+		t.Fatalf("unexpected result: %+v", res)
+	}
+}
+
+func TestScanCorruptMiddleFrameStopsScan(t *testing.T) {
+	seg, starts := threeFrames(t)
+	seg[starts[1]+bodyOffset+5] ^= 0x01 // a sequence byte of frame 2
+	res, frames := scanBytes(t, seg, 1)
+	if res.Status != StatusCorrupt || res.ValidEnd != starts[1] || len(frames) != 1 {
+		t.Fatalf("unexpected result: %+v, %d frames", res, len(frames))
+	}
+}
+
+func TestScanSequenceMustIncrease(t *testing.T) {
+	seg, starts := buildSegment(t, 1,
+		Frame{KindPut, 5, []byte("a"), nil},
+		Frame{KindPut, 5, []byte("b"), nil},
+	)
+	res, _ := scanBytes(t, seg, 1)
+	if res.Status != StatusCorrupt || res.ValidEnd != starts[1] ||
+		res.Reason != "mutation sequence not strictly increasing" {
+		t.Fatalf("unexpected result: %+v", res)
+	}
+}
+
+// TestScanHeaderCorruption covers CP1-WAL-003 case (d) through the
+// scanner: any changed header byte, a short header, and an ID that
+// disagrees with the name all give CORRUPT at offset 0 with no frames.
+func TestScanHeaderCorruption(t *testing.T) {
+	seg, _ := threeFrames(t)
+	for i := 0; i < HeaderSize; i++ {
+		b := bytes.Clone(seg)
+		b[i] ^= 0x01
+		res, frames := scanBytes(t, b, 1)
+		if res.Status != StatusCorrupt || res.ValidEnd != 0 || len(frames) != 0 {
+			t.Fatalf("header byte %d: unexpected result %+v", i, res)
+		}
+	}
+	for cut := 0; cut < HeaderSize; cut++ {
+		if res, _ := scanBytes(t, seg[:cut], 1); res.Status != StatusCorrupt {
+			t.Fatalf("header cut %d: want CORRUPT, got %+v", cut, res)
+		}
+	}
+	if res, _ := scanBytes(t, seg, 2); res.Reason != "segment id does not match file name" {
+		t.Fatalf("id mismatch: got %+v", res)
+	}
+}
+
+func TestScanCorruptionError(t *testing.T) {
+	seg, starts := threeFrames(t)
+	seg[len(seg)-1] ^= 0xff
+	res, _ := scanBytes(t, seg, 1)
+	ce := res.Corruption()
+	if ce == nil || ce.Offset != starts[2] || ce.Reason != "record checksum mismatch" {
+		t.Fatalf("Corruption() = %+v", ce)
+	}
+	valid, _ := scanBytes(t, EncodeHeader(1), 1)
+	if valid.Corruption() != nil {
+		t.Fatal("VALID segment reported corruption")
+	}
+}
+
+func TestScanCallbackErrorStopsScan(t *testing.T) {
+	seg, _ := threeFrames(t)
+	stop := errors.New("stop")
+	calls := 0
+	_, err := scan(bytes.NewReader(seg), int64(len(seg)), 1, func(Frame) error {
+		calls++
+		return stop
+	})
+	if !errors.Is(err, stop) || calls != 1 {
+		t.Fatalf("err=%v calls=%d", err, calls)
+	}
+}
+
+func TestScanSegmentFileDoesNotModify(t *testing.T) {
+	seg, _ := threeFrames(t)
+	torn := seg[:len(seg)-3]
+	path := filepath.Join(t.TempDir(), SegmentFileName(1))
+	if err := os.WriteFile(path, torn, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	res, err := ScanSegment(path, nil)
+	if err != nil || res.Status != StatusTornTail {
+		t.Fatalf("res=%+v err=%v", res, err)
+	}
+	after, _ := os.ReadFile(path)
+	if !bytes.Equal(after, torn) {
+		t.Fatal("scan modified the file")
+	}
+}
+
+func TestScanSegmentRejectsBadName(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "wal-1.log")
+	if err := os.WriteFile(path, EncodeHeader(1), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ScanSegment(path, nil); !errors.Is(err, errNotSegmentName) {
+		t.Fatalf("err = %v", err)
+	}
+}

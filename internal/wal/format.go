@@ -1,0 +1,144 @@
+// Owner: Paja.
+//
+// format.go holds the parts of the WAL format that concern a segment file
+// as a whole: size limits for frames, the CRC32C checksum, segment file
+// names (wal-<20 digits>.log), and the 24-byte segment header. A header
+// is trusted only if its CRC is valid and its walSegmentId matches the
+// file name; anything else is corruption, never a torn tail, because a
+// segment reaches wal/ only after its full header was synced (spec §16.1).
+// Frame encoding lives in frame.go, segment scanning in scan.go.
+
+package wal
+
+import (
+	"encoding/binary"
+	"fmt"
+	"hash/crc32"
+	"math"
+	"strconv"
+	"strings"
+)
+
+// Segment header layout (spec §16.3.1, FORMAT.md "WAL segment header").
+// All integers are big-endian.
+//
+//	offset size field
+//	0      8    magic "LSMWAL01"
+//	8      2    file format version (u16) = 1
+//	10     2    reserved (u16) = 0
+//	12     8    walSegmentId (u64), must match the file name
+//	20     4    CRC32C over bytes 0..19
+const (
+	HeaderSize    = 24
+	FormatVersion = 1
+	headerMagic   = "LSMWAL01"
+)
+
+// Frame layout limits (spec §16.3.1, FORMAT.md "WAL record frame").
+const (
+	RecordVersion = 1
+	MaxKeyLen     = 128
+	MaxValueLen   = 262144
+
+	// lengthPrefixSize is the protected length header: totalFrameLength
+	// followed by its bitwise complement. A reader checks these 8 bytes
+	// before trusting the length for any allocation.
+	lengthPrefixSize = 8
+	// frameFixedSize is every frame byte except key and value:
+	// 4 length + 4 complement + 2 version + 1 kind + 1 reserved
+	// + 8 sequence + 2 key length + 4 value length + 4 CRC.
+	frameFixedSize = 30
+	// bodyOffset is where the CRC-covered part starts (record version).
+	bodyOffset = 8
+	// keyOffset is where the key bytes start.
+	keyOffset = 26
+
+	MinFrameLen = frameFixedSize + 1                       // 31: key has at least one byte
+	MaxFrameLen = frameFixedSize + MaxKeyLen + MaxValueLen // 262302
+)
+
+var castagnoli = crc32.MakeTable(crc32.Castagnoli)
+
+// checksum is CRC32C (Castagnoli), not the IEEE polynomial.
+func checksum(b []byte) uint32 {
+	return crc32.Checksum(b, castagnoli)
+}
+
+// CorruptionError describes bytes that are present but invalid. It is
+// never used for a torn tail: a torn tail is reported as a scan status,
+// because it is an expected outcome of a crash, not damage.
+type CorruptionError struct {
+	Offset int64  // file offset of the bad header or frame
+	Reason string // stable, human-readable cause for logs and inspect
+}
+
+func (e *CorruptionError) Error() string {
+	return fmt.Sprintf("wal corruption at offset %d: %s", e.Offset, e.Reason)
+}
+
+// SegmentFileName returns "wal-<20 digits>.log" for walSegmentId.
+func SegmentFileName(walSegmentID int64) string {
+	return fmt.Sprintf("wal-%020d.log", walSegmentID)
+}
+
+// ParseSegmentFileName returns the walSegmentId encoded in a final
+// segment file name. ok is false for any name that is not exactly
+// "wal-" + 20 decimal digits + ".log" with an ID in 1..2^63-1.
+func ParseSegmentFileName(name string) (walSegmentID int64, ok bool) {
+	digits, found := strings.CutPrefix(name, "wal-")
+	if !found {
+		return 0, false
+	}
+	digits, found = strings.CutSuffix(digits, ".log")
+	if !found || len(digits) != 20 {
+		return 0, false
+	}
+	for i := 0; i < len(digits); i++ {
+		if digits[i] < '0' || digits[i] > '9' {
+			return 0, false
+		}
+	}
+	id, err := strconv.ParseInt(digits, 10, 64)
+	if err != nil || id < 1 {
+		return 0, false
+	}
+	return id, true
+}
+
+// EncodeHeader returns the 24-byte header for a new segment.
+func EncodeHeader(walSegmentID int64) []byte {
+	b := make([]byte, HeaderSize)
+	copy(b[0:8], headerMagic)
+	binary.BigEndian.PutUint16(b[8:10], FormatVersion)
+	binary.BigEndian.PutUint16(b[10:12], 0)
+	binary.BigEndian.PutUint64(b[12:20], uint64(walSegmentID))
+	binary.BigEndian.PutUint32(b[20:24], checksum(b[0:20]))
+	return b
+}
+
+// decodeHeader validates a segment header against the walSegmentId taken
+// from the file name. It returns a non-empty reason if the header is
+// invalid. The CRC is checked before the fields so a damaged byte is
+// reported as a checksum failure rather than a misleading field error.
+func decodeHeader(b []byte, walSegmentID int64) (reason string) {
+	if len(b) != HeaderSize {
+		return "segment header incomplete"
+	}
+	if binary.BigEndian.Uint32(b[20:24]) != checksum(b[0:20]) {
+		return "segment header checksum mismatch"
+	}
+	if string(b[0:8]) != headerMagic {
+		return "bad segment magic"
+	}
+	if binary.BigEndian.Uint16(b[8:10]) != FormatVersion {
+		return "unsupported segment format version"
+	}
+	if binary.BigEndian.Uint16(b[10:12]) != 0 {
+		return "segment header reserved field not zero"
+	}
+	id := binary.BigEndian.Uint64(b[12:20])
+	if id == 0 || id > math.MaxInt64 || int64(id) != walSegmentID {
+		return "segment id does not match file name"
+	}
+	return ""
+}
