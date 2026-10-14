@@ -178,11 +178,31 @@ smoke_client() {
 	fi
 }
 
+# is_uint64 succeeds when $1 is a decimal that fits in uint64: digits only,
+# leading zeros allowed, at most 18446744073709551615. A 20-digit value is
+# compared as two 10-digit halves, which shell integers hold on any host.
+is_uint64() {
+	case "$1" in
+		''|*[!0-9]*) return 1 ;;
+	esac
+	u64_digits=$1
+	while [ "${#u64_digits}" -gt 1 ] && [ "${u64_digits#0}" != "$u64_digits" ]; do
+		u64_digits=${u64_digits#0}
+	done
+	[ "${#u64_digits}" -lt 20 ] && return 0
+	[ "${#u64_digits}" -gt 20 ] && return 1
+	u64_hi=${u64_digits%??????????}
+	u64_lo=${u64_digits#"$u64_hi"}
+	[ "$u64_hi" -lt 1844674407 ] && return 0
+	[ "$u64_hi" -eq 1844674407 ] && [ "$u64_lo" -le 3709551615 ]
+}
+
 # run_smoke implements "dbctl smoke": fresh project and empty volume, up,
 # PUT, docker compose kill (SIGKILL), check the container stays down, up,
 # GET the same bytes. The EXIT trap removes the project's containers,
 # network and volume after success, failure and interrupt alike; the "dlsm"
-# project, its volume standalone-data and the images are never touched.
+# project and its volume standalone-data are never touched; step 0 rebuilds
+# the shared image tags, like "test" (--no-build skips it).
 run_smoke() {
 	smoke_seed=12345
 	smoke_build=1
@@ -210,14 +230,12 @@ run_smoke() {
 				;;
 		esac
 	done
-	# The client checks the 64-bit range; this keeps a bad seed from
-	# starting any container.
-	case "$smoke_seed" in
-		''|*[!0-9]*)
-			echo "dbctl smoke: --seed must be an unsigned decimal" >&2
-			exit 2
-			;;
-	esac
+	# Same rule as the client (strconv.ParseUint base 10, 64 bits), checked
+	# here so that a bad seed is a usage error that starts no container.
+	if ! is_uint64 "$smoke_seed"; then
+		echo "dbctl smoke: --seed must be an unsigned 64-bit decimal (0..18446744073709551615)" >&2
+		exit 2
+	fi
 	# The service knobs come from the compose file defaults, never from the
 	# calling shell.
 	unset MEMTABLE_MAX_BYTES DLSM_TEST_BOOTSTRAP_FAILPOINTS_B64
