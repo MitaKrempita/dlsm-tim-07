@@ -27,6 +27,7 @@ const (
 	EditPatchByte = "PATCH_BYTE"
 	EditTruncate  = "TRUNCATE"
 	EditRemove    = "REMOVE"
+	EditMkdir     = "MKDIR"
 )
 
 // FileEdit records one offline change.
@@ -146,6 +147,21 @@ func RemoveFile(dataDir, rel string) (FileEdit, error) {
 	}
 	edit.LengthBefore = info.Size()
 	return edit, os.Remove(path)
+}
+
+// MakeDir creates the directory dataDir/rel; its parent must exist and rel
+// must not. Mkdir, not MkdirAll: an edit that creates more than it records
+// would hide what the scenario prepared.
+func MakeDir(dataDir, rel string) (FileEdit, error) {
+	edit := FileEdit{DataDir: dataDir, File: rel, Edit: EditMkdir}
+	if err := checkIdle(dataDir); err != nil {
+		return edit, err
+	}
+	path, err := localPath(dataDir, rel)
+	if err != nil {
+		return edit, err
+	}
+	return edit, os.Mkdir(path, 0o755)
 }
 
 // CloneDir copies the stopped directory src to dst, which must not exist.

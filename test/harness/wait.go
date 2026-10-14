@@ -180,8 +180,53 @@ func WaitToken(ctx context.Context, c *Client, rt Runtime, token string) (TokenS
 	}
 	evidence := last
 	c.trace.add(Event{Kind: EventFailpointEvident, Subcase: c.subcase,
-		Failpoint: &FailpointEvent{Token: token, State: &evidence}})
+		Failpoint: &FailpointEvent{Token: token, State: &evidence, Source: EvidenceStatus}})
 	return last, nil
+}
+
+// WaitStatus polls the storage status until cond accepts it and returns
+// that status. cond also returns a short description of what it saw, kept
+// as the wait's last state in the trace. what names the wait in the trace
+// (e.g. "maintenance-idle"). A status call that fails does not end the
+// wait (the node may be busy); the process ending does.
+func WaitStatus(ctx context.Context, c *Client, rt Runtime, what string, cond func(*StorageStatus) (bool, string)) (*StorageStatus, error) {
+	var last *StorageStatus
+	err := poll(ctx, c, rt, what, "", func(ctx context.Context) (bool, string, error) {
+		st, res, err := c.storageStatus(ctx, true)
+		if err != nil {
+			return false, fmt.Sprintf("status: %v", errOutcome(res, err)), nil
+		}
+		last = st
+		ok, seen := cond(st)
+		return ok, seen, nil
+	})
+	return last, err
+}
+
+// WaitExitNeverReady waits for rt's process to end while polling
+// /health/ready, and fails at once if it ever answers 200: a start that
+// is interrupted during recovery must never report readiness (spec §22;
+// §29.6, MDL-002 rows of the recovery.* hooks). It returns the exit; the
+// caller checks its kind.
+func WaitExitNeverReady(ctx context.Context, c *Client, rt Runtime) (Exit, error) {
+	err := poll(ctx, c, rt, "exit-never-ready", "", func(ctx context.Context) (bool, string, error) {
+		res := c.readyQuiet(ctx)
+		if res.Outcome != OutcomeResponse {
+			return false, string(res.Outcome), nil
+		}
+		if res.HTTPStatus == http.StatusOK {
+			return false, "ready HTTP 200", errors.New("harness: /health/ready answered 200 before the interrupted start ended")
+		}
+		return false, fmt.Sprintf("ready HTTP %d", res.HTTPStatus), nil
+	})
+	var exited *ExitedError
+	if errors.As(err, &exited) {
+		return exited.Exit, nil
+	}
+	if err == nil {
+		err = errors.New("harness: wait ended without an exit")
+	}
+	return Exit{}, err
 }
 
 // WaitExit waits for rt's process to end, bounded by ctx or

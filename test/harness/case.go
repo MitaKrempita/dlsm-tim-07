@@ -360,6 +360,13 @@ func (s *Subcase) RemoveFile(rel string) (FileEdit, error) {
 	return s.record(RemoveFile(s.DataDir, rel))
 }
 
+// MakeDir creates one directory (its parent must exist) in this subcase's
+// stopped data directory and records the edit, e.g. the "directories
+// only, no node.json" start of MDL-002 (spec §14.2).
+func (s *Subcase) MakeDir(rel string) (FileEdit, error) {
+	return s.record(MakeDir(s.DataDir, rel))
+}
+
 func (s *Subcase) record(edit FileEdit, err error) (FileEdit, error) {
 	if err != nil {
 		return edit, err
