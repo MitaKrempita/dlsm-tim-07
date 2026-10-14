@@ -25,6 +25,9 @@ up_wait_seconds=20
 # dbctl's own failure in inspect (Docker, snapshot, unpause), distinct from
 # the inspector's 0..3 (DESIGN.md, "dbctl, Docker i Compose").
 inspect_infra_status=4
+# Container whose existence means a dbctl inspect is snapshotting the
+# service (take_inspect_lock).
+inspect_lock=dlsm-inspect-lock
 
 compose() {
 	docker compose "$@"
@@ -44,8 +47,9 @@ usage: ./dbctl <command>
   down                    stop and remove containers of every profile, keep volumes
   reset                   down, then remove project volumes and every file in reports/
                           that git does not track
-  status                  one JSON object per project container (docker compose ps),
-                          nothing when none exists; exit 0 whether or not it runs
+  status                  docker compose ps --all --format json: one JSON object per
+                          container per line (Compose 2.21+) or one JSON array (older
+                          v2); exit 0 whether or not the service runs
   logs [compose logs options]
                           print service logs, e.g. ./dbctl logs -f standalone
   test checkpoint-1 ...   run the scenario suite (--list | --seed N | --case ID --seed N)
@@ -119,6 +123,13 @@ up_standalone() {
 reset_project() {
 	reset_status=0
 	compose_all down --volumes --remove-orphans
+	# The lock of a killed dbctl inspect (take_inspect_lock).
+	for ctr in $(docker container ls --all --quiet --filter label=dlsm.inspect-lock); do
+		if ! docker container rm --force "$ctr" >/dev/null; then
+			echo "dbctl: could not remove container $ctr" >&2
+			reset_status=1
+		fi
+	done
 	# Leftovers that "down" does not know: per-run test volumes, inspect
 	# copies of an interrupted dbctl, and any other volume of project dlsm.
 	for filter in dlsm.test-run dlsm.inspect-copy com.docker.compose.project=dlsm; do
@@ -243,6 +254,21 @@ inspect_standalone() {
 		exit 1
 	fi
 	ensure_standalone_image || exit "$inspect_infra_status"
+	inspect_id=$(new_run_id) || exit "$inspect_infra_status"
+	inspect_copy=
+	paused_by_us=0
+	cid=
+	# The traps come first, so an interrupt at any later point releases the
+	# lock, removes the copy and undoes the pause. The shell runs a trap only
+	# after the foreground command returns, so an interrupted copy finishes
+	# first.
+	trap 'inspect_status=$?; cleanup_inspect; exit "$inspect_status"' EXIT
+	trap 'exit 130' INT
+	trap 'exit 143' TERM
+	# The state is read only under the lock: otherwise a second inspect could
+	# see the first one's pause as "paused by someone else" and copy while the
+	# first one unpauses the service.
+	take_inspect_lock || exit "$inspect_infra_status"
 	cid=$(standalone_container) || exit "$inspect_infra_status"
 	state=none
 	if [ -n "$cid" ]; then
@@ -255,22 +281,16 @@ inspect_standalone() {
 			exit "$inspect_infra_status"
 			;;
 		*)
-			# created, exited, dead or no container: no process uses the volume.
+			# created, exited, dead or no container: no process uses the
+			# volume and nothing is paused, so other inspects may proceed.
+			release_inspect_lock
 			inspect_status=0
 			run_inspector "$standalone_volume" "$@" || inspect_status=$?
 			exit "$inspect_status"
 			;;
 	esac
 
-	inspect_id=$(new_run_id) || exit "$inspect_infra_status"
 	inspect_copy="dlsm-inspect-$inspect_id"
-	paused_by_us=0
-	# The traps come first, so an interrupt at any later point removes the
-	# copy and undoes the pause. The shell runs a trap only after the
-	# foreground command returns, so an interrupted copy finishes first.
-	trap 'inspect_status=$?; cleanup_inspect; exit "$inspect_status"' EXIT
-	trap 'exit 130' INT
-	trap 'exit 143' TERM
 	docker volume create --label "dlsm.inspect-copy=$inspect_id" "$inspect_copy" >/dev/null ||
 		exit "$inspect_infra_status"
 
@@ -315,9 +335,36 @@ unpause_standalone() {
 
 cleanup_inspect() {
 	unpause_standalone || inspect_status=$inspect_infra_status
-	if docker volume inspect "$inspect_copy" >/dev/null 2>&1 &&
+	if [ -n "$inspect_copy" ] &&
+		docker volume inspect "$inspect_copy" >/dev/null 2>&1 &&
 		! docker volume rm "$inspect_copy" >/dev/null; then
 		echo "dbctl: could not remove volume $inspect_copy" >&2
+	fi
+	release_inspect_lock
+}
+
+# take_inspect_lock makes one dbctl inspect at a time look at the service
+# state, pause and copy: a container with a fixed name, created but never
+# started, is the lock, because the Docker daemon refuses a second container
+# of that name. Its label holds this inspect's ID, so cleanup removes only
+# its own lock. A second inspect fails at once (no waiting loop). A lock left
+# by a killed dbctl is removed by "./dbctl reset" or by hand.
+take_inspect_lock() {
+	if ! docker container create --name "$inspect_lock" \
+		--label "dlsm.inspect-lock=$inspect_id" \
+		--network none --no-healthcheck --entrypoint /bin/true \
+		"$standalone_image" >/dev/null; then
+		echo "dbctl: another dbctl inspect holds container $inspect_lock; try again when it ends (after a killed dbctl: docker rm $inspect_lock)" >&2
+		return 1
+	fi
+}
+
+# release_inspect_lock removes the lock only when this inspect holds it.
+release_inspect_lock() {
+	owner=$(docker container inspect --format '{{index .Config.Labels "dlsm.inspect-lock"}}' \
+		"$inspect_lock" 2>/dev/null) || return 0
+	if [ "$owner" = "$inspect_id" ] && ! docker container rm "$inspect_lock" >/dev/null; then
+		echo "dbctl: could not remove container $inspect_lock" >&2
 	fi
 }
 
