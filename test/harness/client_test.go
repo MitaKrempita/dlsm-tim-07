@@ -30,6 +30,8 @@ type kvServer struct {
 	paths []string
 	// mutate, if set, may change the response envelope before it is sent.
 	mutate func(h http.Header, body string) string
+	// status, if set, may change the HTTP status before it is sent.
+	status func(int) int
 }
 
 func (s *kvServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -46,6 +48,9 @@ func (s *kvServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.Set("Cache-Control", "no-store")
 		if s.mutate != nil {
 			body = s.mutate(h, body)
+		}
+		if s.status != nil {
+			status = s.status(status)
 		}
 		w.WriteHeader(status)
 		io.WriteString(w, body)
@@ -224,6 +229,29 @@ func TestClientWrongCodeForStatus(t *testing.T) {
 	res := cl.Get(context.Background(), "missing")
 	if res.CheckErr == nil {
 		t.Fatal("STORAGE_IO with 404 accepted")
+	}
+}
+
+// The public port never answers 409 in CP1: maintenance is serialized
+// (CLAUDE.md §11) and MAINTENANCE_CONFLICT belongs only to the admin
+// maintenance calls of §23.
+func TestClientPublicConflictRejected(t *testing.T) {
+	s, cl, _ := newKV(t)
+	s.mutate = func(h http.Header, b string) string {
+		return strings.Replace(b, "NOT_FOUND", "MAINTENANCE_CONFLICT", 1)
+	}
+	s.status = func(status int) int {
+		if status == 404 {
+			return 409
+		}
+		return status
+	}
+	res := cl.Get(context.Background(), "missing")
+	if res.HTTPStatus != 409 {
+		t.Fatalf("HTTP status %d, want the forged 409", res.HTTPStatus)
+	}
+	if res.CheckErr == nil || !strings.Contains(res.CheckErr.Error(), "409") {
+		t.Fatalf("CheckErr = %v, want rejection of HTTP 409 on the public port", res.CheckErr)
 	}
 }
 

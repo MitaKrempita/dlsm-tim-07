@@ -35,6 +35,7 @@ import (
 	"net/http"
 	"net/http/httptrace"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -475,11 +476,12 @@ func digest(b []byte) string {
 }
 
 // publicCodes lists the error codes allowed for each public HTTP status
-// (spec File 01 §18.7 restricted to CP1, CLAUDE.md §6).
+// (spec File 01 §18.7 restricted to CP1, CLAUDE.md §6). 409
+// MAINTENANCE_CONFLICT is absent: it belongs only to admin maintenance (§23),
+// so a 409 on the public port is an unexpected status.
 var publicCodes = map[int][]string{
 	400: {"INVALID_REQUEST", "VALUE_TOO_LARGE"},
 	404: {"NOT_FOUND"},
-	409: {"MAINTENANCE_CONFLICT"},
 	500: {"STORAGE_IO", "INTERNAL_ERROR"},
 	503: {"NODE_NOT_READY"},
 	504: {"DEADLINE_EXCEEDED"},
@@ -519,7 +521,7 @@ func checkPublic(req Request, res *Result) error {
 			bad("unexpected HTTP status %d", res.HTTPStatus)
 		case env.Status != "ERROR":
 			bad("status %q with HTTP %d, want ERROR", env.Status, res.HTTPStatus)
-		case !contains(codes, env.Code):
+		case !slices.Contains(codes, env.Code):
 			bad("code %q not allowed with HTTP %d", env.Code, res.HTTPStatus)
 		}
 		if env.Message == nil {
@@ -640,15 +642,6 @@ func DecodeValue(s string) ([]byte, error) {
 		v = []byte{}
 	}
 	return v, nil
-}
-
-func contains(list []string, s string) bool {
-	for _, x := range list {
-		if x == s {
-			return true
-		}
-	}
-	return false
 }
 
 func showInt(p *int64) string {
