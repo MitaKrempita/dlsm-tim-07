@@ -46,6 +46,54 @@ func TestRequestIDsFormatAndLimits(t *testing.T) {
 	}
 }
 
+func TestRequestIDsAutomaticIDsStayOutOfMaps(t *testing.T) {
+	g, err := NewRequestIDs("CP1-MDL-001", 7)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range 1000 {
+		if _, _, err := g.nextID(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(g.reserved) != 0 || len(g.used) != 0 {
+		t.Fatalf("automatic ids stored: reserved %d used %d", len(g.reserved), len(g.used))
+	}
+	// An automatic ID can never be claimed again, as a fixed or reserved one.
+	if _, err := g.claim("CP1-MDL-001.7.5"); err == nil {
+		t.Fatal("automatic id claimed again")
+	}
+	// A fixed ID that looks like a future automatic one is caught when the
+	// counter reaches it.
+	if _, err := g.claim("CP1-MDL-001.7.1001"); err != nil {
+		t.Fatal(err)
+	}
+	if _, index, err := g.nextID(); err != nil || index != 1000 {
+		t.Fatalf("index %d err %v", index, err)
+	}
+	if _, _, err := g.nextID(); err == nil {
+		t.Fatal("automatic id equal to a fixed one accepted")
+	}
+	// Non-canonical spellings are distinct IDs, not automatic ones.
+	for _, id := range []string{"CP1-MDL-001.7.05", "CP1-MDL-001.7.", "CP1-MDL-001.7.+5"} {
+		if _, err := g.claim(id); err != nil {
+			t.Fatalf("claim %q: %v", id, err)
+		}
+	}
+	// A reserved ID is claimed once with its index and is then dropped
+	// from the reservations.
+	id, index := g.Reserve()
+	if got, err := g.claim(id); err != nil || got != index {
+		t.Fatalf("reserved claim index %d err %v", got, err)
+	}
+	if _, ok := g.reserved[id]; ok {
+		t.Fatal("claimed reservation kept")
+	}
+	if _, err := g.claim(id); err == nil {
+		t.Fatal("reserved id claimed twice")
+	}
+}
+
 func TestSameSeedSameKeysAndValues(t *testing.T) {
 	a, b := NewGen(42), NewGen(42)
 	for range 50 {

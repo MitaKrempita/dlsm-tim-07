@@ -17,6 +17,7 @@ package harness
 import (
 	"fmt"
 	"strconv"
+	"strings"
 	"sync"
 )
 
@@ -45,12 +46,17 @@ func ValidRequestID(s string) bool {
 }
 
 // RequestIDs hands out the deterministic request IDs of one scenario run.
+// Automatic IDs live only in the counter next: every canonical
+// "<prefix><index>" with index < next is taken, unless it is still an
+// unclaimed reservation. The maps hold only reserved IDs not yet claimed
+// and claimed fixed IDs, so they stay small however many operations a run
+// sends.
 type RequestIDs struct {
 	mu       sync.Mutex
 	prefix   string
 	next     int
-	reserved map[string]int
-	used     map[string]bool
+	reserved map[string]int  // reserved, not yet claimed
+	used     map[string]bool // claimed fixed IDs
 }
 
 // NewRequestIDs returns the generator for caseID and seed. It fails if the
@@ -73,22 +79,26 @@ func (g *RequestIDs) Reserve() (string, int) {
 }
 
 func (g *RequestIDs) reserveLocked() (string, int) {
-	index := g.next
-	g.next++
-	id := g.prefix + strconv.Itoa(index)
+	id, index := g.advanceLocked()
 	g.reserved[id] = index
 	return id, index
 }
 
-// next reserves and claims the next ID.
+func (g *RequestIDs) advanceLocked() (string, int) {
+	index := g.next
+	g.next++
+	return g.prefix + strconv.Itoa(index), index
+}
+
+// nextID takes and claims the next ID through the counter alone. It fails
+// if a scenario already claimed the same ID as a fixed one.
 func (g *RequestIDs) nextID() (string, int, error) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	id, index := g.reserveLocked()
+	id, index := g.advanceLocked()
 	if g.used[id] {
 		return id, index, fmt.Errorf("harness: request id %q was already used", id)
 	}
-	g.used[id] = true
 	return id, index, nil
 }
 
@@ -100,9 +110,31 @@ func (g *RequestIDs) claim(id string) (int, error) {
 	if g.used[id] {
 		return -1, fmt.Errorf("harness: request id %q was already used", id)
 	}
-	g.used[id] = true
 	if index, ok := g.reserved[id]; ok {
+		// From now on the counter alone marks it taken.
+		delete(g.reserved, id)
 		return index, nil
 	}
+	if g.takenAutomaticLocked(id) {
+		return -1, fmt.Errorf("harness: request id %q was already used", id)
+	}
+	g.used[id] = true
 	return -1, nil
+}
+
+// takenAutomaticLocked reports whether id is an ID the counter already
+// handed out: "<prefix><index>" in the canonical strconv.Itoa spelling with
+// index < next. Unclaimed reservations are checked by the caller first.
+func (g *RequestIDs) takenAutomaticLocked(id string) bool {
+	digits, ok := strings.CutPrefix(id, g.prefix)
+	if !ok || digits == "" || len(digits) > maxIndexDigits || (len(digits) > 1 && digits[0] == '0') {
+		return false
+	}
+	for i := 0; i < len(digits); i++ {
+		if digits[i] < '0' || digits[i] > '9' {
+			return false
+		}
+	}
+	index, err := strconv.Atoi(digits)
+	return err == nil && index < g.next
 }
