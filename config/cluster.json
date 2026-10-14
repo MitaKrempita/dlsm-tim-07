@@ -1,0 +1,26 @@
+{
+  "schemaVersion": 1,
+  "standalone": {
+    "nodeId": "standalone",
+    "dataDir": "/var/lib/dlsm",
+    "publicPort": 8080,
+    "adminPort": 8082,
+    "partitionId": 0,
+    "epoch": 0
+  },
+  "cluster": {
+    "partitionCount": 16,
+    "replicationFactor": 3,
+    "writeQuorum": 2,
+    "initialEpoch": 1,
+    "metadataQuorum": 2,
+    "metaNodes": ["meta-1", "meta-2", "meta-3"],
+    "storageNodes": ["storage-1", "storage-2", "storage-3", "storage-4", "storage-5"],
+    "ports": {
+      "public": 8080,
+      "peer": 8081,
+      "admin": 8082,
+      "raft": 8083
+    }
+  }
+}

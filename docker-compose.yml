@@ -1,0 +1,40 @@
+# Owner: Fića.
+#
+# CP1 runs one service, "standalone" (spec CP1 §3). There is deliberately no
+# "restart:" policy: a crashed or killed container must stay down until the
+# test starts it again. "student-tests" never mounts the Docker socket
+# (spec File 01 §26.2). Host ports bind to 127.0.0.1 only and are for local
+# development; graded traffic uses standalone:8080 and standalone:8082.
+
+name: dlsm
+
+services:
+  standalone:
+    profiles: ["standalone"]
+    build:
+      context: .
+      target: standalone
+    image: dlsm-standalone:local
+    environment:
+      TEST_MODE: "true"
+      MEMTABLE_MAX_BYTES: "${MEMTABLE_MAX_BYTES:-1048576}"
+      DLSM_TEST_BOOTSTRAP_FAILPOINTS_B64: "${DLSM_TEST_BOOTSTRAP_FAILPOINTS_B64:-}"
+    volumes:
+      - standalone-data:/var/lib/dlsm
+    ports:
+      - "127.0.0.1:${DLSM_HOST_PUBLIC_PORT:-18080}:8080"
+      - "127.0.0.1:${DLSM_HOST_ADMIN_PORT:-18082}:8082"
+
+  student-tests:
+    profiles: ["tests"]
+    build:
+      context: .
+      target: student-tests
+    image: dlsm-student-tests:local
+    environment:
+      TEST_MODE: "true"
+    volumes:
+      - ./reports:/work/reports
+
+volumes:
+  standalone-data:

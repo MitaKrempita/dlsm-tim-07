@@ -1,0 +1,12 @@
+.git
+.idea
+.vscode
+.claude
+docs
+reports
+data
+dlsm
+dlsm-tests
+bin
+*.test
+*.out
