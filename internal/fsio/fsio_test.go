@@ -223,8 +223,8 @@ var guardedOps = []guardedOp{
 }
 
 // TestInjectedFailureSkipsOperation checks the IO_ERROR contract: the
-// hook's error is returned in the normal error shape, it is recognizable
-// as injected, and the real operation did not run.
+// hook's error is returned as a *fs.PathError, it is recognizable as
+// injected, and the real operation did not run.
 func TestInjectedFailureSkipsOperation(t *testing.T) {
 	cause := errors.New("armed IO_ERROR")
 	setHook(t, func(context.Context, string) error { return cause })

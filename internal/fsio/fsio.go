@@ -1,14 +1,23 @@
 // Owner: Paja.
 //
 // fsio.go is the only place in the project that changes files on disk:
-// write, sync, directory sync, rename with and without replace, truncate
-// and remove. Each guarded operation takes the name of the failpoint that
-// sits immediately before it ("" for none). The hook runs first; if it
+// create, write, sync, directory sync, rename with and without replace,
+// truncate and remove. The exceptions are opening LOCK at every start and
+// creating the data directories at first initialization (see DESIGN.md).
+// LOCK outlives the process, so it is never opened with CreateExclusive
+// (spec §14.1).
+//
+// Each guarded operation takes the name of the failpoint that sits
+// immediately before it ("" for none). The hook runs first; if it
 // returns an error (IO_ERROR), the real operation is skipped and the
-// caller gets that error as an ordinary *fs.PathError, so it takes the
-// same branch as a real disk failure (spec §26.4). PAUSE and CRASH happen
-// inside the hook. Counters are kept by callers, which know what a write
-// means; fsio returns exact byte counts so they can.
+// caller gets a *fs.PathError wrapping ErrInjected (a real rename
+// failure is an *os.LinkError). Callers of an operation with an IO_ERROR
+// mapping (spec §26.1) therefore branch only on err != nil, never on the
+// error type, so IO_ERROR takes the same branch as a real disk failure
+// (spec §26.4); DESIGN.md lists the fs.ErrNotExist and fs.ErrExist
+// checks allowed for other calls. PAUSE and CRASH happen inside the
+// hook. Counters are kept by callers, which know what a write means;
+// fsio returns exact byte counts so they can.
 //
 // Errors contain absolute paths. They belong in logs, never in an HTTP
 // response.
@@ -46,8 +55,8 @@ func SetHook(h Hook) {
 	hook.Store(&h)
 }
 
-// hit runs the hook for failpoint fp, if any, and wraps an injected
-// failure in the same error shape as a real failure of op on path.
+// hit runs the hook for failpoint fp, if any, and returns an injected
+// failure as a *fs.PathError for op on path that wraps ErrInjected.
 func hit(ctx context.Context, op, path, fp string) error {
 	if fp == "" {
 		return nil

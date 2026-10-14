@@ -1,6 +1,10 @@
 #!/bin/sh
 # dbctl: build, lifecycle, tests and inspection for dlsm (spec File 01 §24.2).
 # Owner: Fića. POSIX sh only, no bash extensions.
+# The grading host guarantees only Git, a POSIX shell, Docker Engine and
+# Docker Compose (spec File 01 §14.3), so go, curl, jq and python run in
+# containers. Team choice: readiness is checked through Docker, not through
+# host-mapped ports (spec File 01 §17.1 leaves host port mapping to the team).
 # Exit status is 0 only on success.
 
 set -eu
@@ -21,7 +25,12 @@ usage: ./dbctl <command>
   status                  machine-readable service status
   logs                    print service logs
   test checkpoint-1 ...   run the scenario suite (--list | --seed N | --case ID --seed N)
-  inspect manifest|wal|sstable <file-or-tableId>
+                          [--param name=value]... overrides a scenario parameter default
+  inspect manifest        decode the standalone manifest
+  inspect wal             classify and decode the standalone WAL segments
+  inspect sstable <file-or-tableId>
+                          check and decode one standalone SSTable
+  check                   gofmt -l, go vet, go test -race in the Dockerfile's Go image
 EOF
 }
 
@@ -41,6 +50,30 @@ shift
 case "$cmd" in
 	build)
 		compose --profile standalone --profile tests build
+		;;
+	check)
+		# Linux and Go 1.26.5 from the same tag@digest as the Dockerfile build
+		# stage; a Go toolchain on the host is not authoritative.
+		image=$(sed -n 's/^FROM \(golang:[^ ]*@sha256:[0-9a-f]\{64\}\) AS build$/\1/p' Dockerfile)
+		if [ -z "$image" ]; then
+			echo "dbctl: no pinned golang build image in Dockerfile" >&2
+			exit 1
+		fi
+		docker run --rm \
+			--mount "type=bind,source=$PWD,target=/src,readonly" \
+			--workdir /src \
+			--env GOTOOLCHAIN=local \
+			--env CGO_ENABLED=1 \
+			"$image" sh -euc '
+				unformatted=$(gofmt -l .)
+				if [ -n "$unformatted" ]; then
+					echo "gofmt -l: files need formatting:" >&2
+					echo "$unformatted" >&2
+					exit 1
+				fi
+				go vet ./...
+				go test -race -count=1 ./...
+			'
 		;;
 	up|down|reset|status|logs|test|inspect)
 		not_implemented "$cmd"

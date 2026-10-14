@@ -15,7 +15,7 @@ import (
 	"math"
 )
 
-// Frame layout (spec §16.3.1, FORMAT.md "WAL record frame"), k = key
+// Frame layout (spec §16.3.1, FORMAT.md "Okvir zapisa"), k = key
 // length, v = value length. All integers are big-endian.
 //
 //	offset   size field
@@ -102,8 +102,10 @@ func checkLengthPrefix(p []byte) (total uint32, reason string) {
 
 // decodeFrame validates a complete frame whose length prefix already
 // passed checkLengthPrefix and whose len(b) == totalFrameLength. Checks
-// run in the order of CLAUDE.md §10-B10: inner lengths, then kind,
-// version and key, then the CRC last. The returned Key and Value alias b.
+// run in the order of CLAUDE.md §10-B10 and FORMAT.md: key and value
+// length ranges and inner lengths, then version, kind, reserved byte,
+// DELETE value, sequence range and key, then the CRC last. The returned
+// Key and Value alias b.
 func decodeFrame(b []byte) (f Frame, reason string) {
 	total := len(b)
 	k := int(binary.BigEndian.Uint16(b[20:22]))

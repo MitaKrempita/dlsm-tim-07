@@ -19,7 +19,7 @@ import (
 	"strings"
 )
 
-// Segment header layout (spec §16.3.1, FORMAT.md "WAL segment header").
+// Segment header layout (spec §16.3.1, FORMAT.md "Zaglavlje segmenta").
 // All integers are big-endian.
 //
 //	offset size field
@@ -34,7 +34,7 @@ const (
 	headerMagic   = "LSMWAL01"
 )
 
-// Frame layout limits (spec §16.3.1, FORMAT.md "WAL record frame").
+// Frame layout limits (spec §16.3.1, FORMAT.md "Okvir zapisa").
 const (
 	RecordVersion = 1
 	MaxKeyLen     = 128
