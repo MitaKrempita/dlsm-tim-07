@@ -16,6 +16,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"dlsm/internal/failpoint"
 )
 
 // fakeStore is an in-memory Store for handler tests. It is not a model of
@@ -583,7 +585,7 @@ func TestServerAssignedIDsUniqueAcrossProcessesAndPorts(t *testing.T) {
 		t.Fatalf("two processes assigned the same first id %q", a)
 	}
 	for _, id := range []string{a, b} {
-		if !validRequestID(id) || !strings.HasPrefix(id, "srv-") {
+		if !failpoint.ValidRequestID(id) || !strings.HasPrefix(id, "srv-") {
 			t.Fatalf("server id %q is not a valid X-Request-Id", id)
 		}
 	}
@@ -605,7 +607,7 @@ func TestServerAssignedIDsUniqueAcrossProcessesAndPorts(t *testing.T) {
 			rec := httptest.NewRecorder()
 			h.ServeHTTP(rec, httptest.NewRequest("GET", "/v1/kv/k", nil))
 			id := checkEnvelope(t, rec.Code, rec.Header(), rec.Body.Bytes()).str("requestId")
-			if seen[id] || !validRequestID(id) {
+			if seen[id] || !failpoint.ValidRequestID(id) {
 				t.Fatalf("shared generator gave repeated or invalid id %q", id)
 			}
 			seen[id] = true

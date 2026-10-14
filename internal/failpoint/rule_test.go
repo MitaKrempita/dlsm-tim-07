@@ -4,6 +4,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"slices"
+	"strings"
 	"testing"
 
 	"dlsm/internal/failpoint"
@@ -163,6 +164,19 @@ func TestParseRuleRejects(t *testing.T) {
 				t.Fatalf("not a validation error: %v", err)
 			}
 		})
+	}
+}
+
+func TestValidRequestID(t *testing.T) {
+	for _, s := range []string{"a", ".", "..", "CP1-WAL-005.12345.0", "x:y_z-1", strings.Repeat("a", 64)} {
+		if !failpoint.ValidRequestID(s) {
+			t.Errorf("ValidRequestID(%q) = false, want true", s)
+		}
+	}
+	for _, s := range []string{"", strings.Repeat("a", 65), "a b", "a/b", "a\nb", "č", "a+b"} {
+		if failpoint.ValidRequestID(s) {
+			t.Errorf("ValidRequestID(%q) = true, want false", s)
+		}
 	}
 }
 
