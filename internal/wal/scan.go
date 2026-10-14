@@ -53,8 +53,10 @@ type ScanResult struct {
 	Records      int
 	// FirstSequence and LastSequence are the lowest and highest valid
 	// mutationSequence in the segment, 0 when there are no valid frames.
-	// Flush uses LastSequence to decide whether the segment is covered;
-	// recovery uses both to check ordering across segments.
+	// Flush uses LastSequence only for segments of the generation it just
+	// published: an empty active segment has LastSequence 0, which is
+	// always <= flushedThroughSequence, and must never be deleted (spec
+	// §19.2, §21.2). Recovery uses both to check ordering across segments.
 	FirstSequence int64
 	LastSequence  int64
 	// ValidEnd is the offset just past the last valid frame (or the

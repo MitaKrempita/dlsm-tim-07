@@ -2,6 +2,7 @@ package wal
 
 import (
 	"bytes"
+	"encoding/binary"
 	"errors"
 	"os"
 	"path/filepath"
@@ -117,6 +118,24 @@ func TestScanBadComplementOnLastFrameIsCorrupt(t *testing.T) {
 	res, _ := scanBytes(t, seg, 1)
 	if res.Status != StatusCorrupt || res.ValidEnd != starts[2] {
 		t.Fatalf("unexpected result: %+v", res)
+	}
+}
+
+// TestScanLengthOutOfBoundsIsCorrupt ends the file right after a length
+// prefix whose complement is valid but whose length no frame can have.
+// The bounds are checked before the length is compared to EOF, so this
+// is CORRUPT, never a TORN_TAIL that would truncate present bytes
+// (spec §16.3.1).
+func TestScanLengthOutOfBoundsIsCorrupt(t *testing.T) {
+	for _, total := range []uint32{0, MinFrameLen - 1, MaxFrameLen + 1, 0xFFFFFFFF} {
+		seg := EncodeHeader(1)
+		seg = binary.BigEndian.AppendUint32(seg, total)
+		seg = binary.BigEndian.AppendUint32(seg, ^total)
+		res, frames := scanBytes(t, seg, 1)
+		if res.Status != StatusCorrupt || res.ValidEnd != HeaderSize ||
+			res.Reason != "frame length out of bounds" || len(frames) != 0 {
+			t.Fatalf("total %d: unexpected result %+v", total, res)
+		}
 	}
 }
 

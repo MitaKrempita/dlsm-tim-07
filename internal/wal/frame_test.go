@@ -2,6 +2,7 @@ package wal
 
 import (
 	"bytes"
+	"encoding/binary"
 	"encoding/hex"
 	"strings"
 	"testing"
@@ -104,6 +105,65 @@ func TestFrameFieldCorruption(t *testing.T) {
 	}
 }
 
+// TestFrameRangeRules sets a field outside its range and rebuilds a
+// valid CRC, so each range check is reached on its own: without it the
+// frame would decode or fail with another reason (spec §16.3.1).
+func TestFrameRangeRules(t *testing.T) {
+	small := Frame{KindPut, 5, []byte("ab"), []byte("xyz")} // 35 bytes
+	maxValue := Frame{KindPut, 5, []byte("a"), make([]byte, MaxValueLen)}
+	cases := []struct {
+		name   string
+		base   Frame
+		edit   func(b []byte) []byte
+		reason string
+	}{
+		{"key length zero", small, func(b []byte) []byte {
+			// k = 0, v = 5 still adds up to totalFrameLength 35.
+			binary.BigEndian.PutUint16(b[20:22], 0)
+			binary.BigEndian.PutUint32(b[22:26], 5)
+			return b
+		}, "key length out of range"},
+		{"value length above maximum", maxValue, func(b []byte) []byte {
+			// One more value byte: v = 262145, and totalFrameLength
+			// 262176 is still inside the length prefix bounds.
+			b = append(b, 0)
+			binary.BigEndian.PutUint32(b[0:4], uint32(len(b)))
+			binary.BigEndian.PutUint32(b[4:8], ^uint32(len(b)))
+			binary.BigEndian.PutUint32(b[22:26], MaxValueLen+1)
+			return b
+		}, "value length out of range"},
+		{"DELETE with value", small, func(b []byte) []byte {
+			b[10] = byte(KindDelete)
+			return b
+		}, "DELETE frame has a value"},
+		{"sequence zero", small, func(b []byte) []byte {
+			binary.BigEndian.PutUint64(b[12:20], 0)
+			return b
+		}, "mutation sequence out of range"},
+		{"sequence above int64", small, func(b []byte) []byte {
+			binary.BigEndian.PutUint64(b[12:20], 1<<63)
+			return b
+		}, "mutation sequence out of range"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			b, err := EncodeFrame(tc.base)
+			if err != nil {
+				t.Fatal(err)
+			}
+			b = tc.edit(b)
+			resealFrame(b)
+			total, reason := checkLengthPrefix(b)
+			if reason != "" || int(total) != len(b) {
+				t.Fatalf("prefix: total=%d reason=%q", total, reason)
+			}
+			if _, reason := decodeFrame(b); reason != tc.reason {
+				t.Fatalf("reason = %q, want %q", reason, tc.reason)
+			}
+		})
+	}
+}
+
 // TestFrameExample pins the bytes shown in FORMAT.md. The CRC was
 // checked against an independent CRC32C implementation.
 func TestFrameExample(t *testing.T) {
@@ -112,4 +172,12 @@ func TestFrameExample(t *testing.T) {
 	if got := hex.EncodeToString(b); got != want {
 		t.Fatalf("frame hex = %s, want %s", got, want)
 	}
+}
+
+// resealFrame recomputes the frame CRC after a test edited a field. The
+// CRC is the last 4 bytes because the inner lengths still add up to
+// len(b).
+func resealFrame(b []byte) {
+	crcAt := len(b) - 4
+	binary.BigEndian.PutUint32(b[crcAt:], checksum(b[bodyOffset:crcAt]))
 }
