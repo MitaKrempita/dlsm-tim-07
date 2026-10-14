@@ -66,12 +66,12 @@ Sve komande vraćaju 0 samo pri uspehu. Za trenutne izlaze ovih komandi vidi „
 | Komanda | Šta radi | Izlaz |
 |---|---|---|
 | `./dbctl build` | Gradi slike `dlsm-standalone:local` i `dlsm-student-tests:local`, bez pokretanja servisa. | 0 uspeh; inače kod iz `docker compose build` |
-| `./dbctl up standalone` | Pokreće profil `standalone` i čeka da `/health/ready` vrati `200`, najviše 20 s (PI §26.1). Sliku gradi samo kad ne postoji, pa posle izmene koda prvo pokreni `./dbctl build`. | 0 spreman; 1 nije spreman u roku ili je kontejner izašao (na stderr: stanje kontejnera, poslednje health probe i 50 redova loga, a kontejner ostaje za `status` i `logs`); 2 pogrešna upotreba, i `up cluster`, koji u CP1 ne postoji |
-| `./dbctl down` | Zaustavlja i uklanja kontejnere svih profila. Volumen ostaje, jer je on baza (PI §23.1). | 0 uspeh |
-| `./dbctl reset` | `down` i brisanje volumena projekta: baze, volumena `dbctl test`, zaostale kopije i brave prekinutog `inspect`-a. Briše i sve u `reports/` što git ne prati. Praćeni fajlovi ostaju (`.gitkeep` i završni izveštaj dodat sa `git add -f`). Slike se ne brišu. | 0 uspeh; 1 kad neki volumen ne može da se ukloni ili git ne može da navede `reports/` (tada se tamo ništa ne briše) |
+| `./dbctl up standalone` | Pokreće profil `standalone` i čeka da `/health/ready` vrati `200`, najviše 20 s (PI §26.1). Sliku gradi samo kad ne postoji, pa posle izmene koda prvo pokreni `./dbctl build`. | 0 spreman; kod iz `docker compose build` kad slika ne postoji, a njen build ne uspe; 1 nije spreman u roku ili je kontejner izašao (na stderr: stanje kontejnera, poslednje health probe i 50 redova loga, a kontejner ostaje za `status` i `logs`); 2 pogrešna upotreba, i `up cluster`, koji u CP1 ne postoji |
+| `./dbctl down` | Zaustavlja i uklanja kontejnere svih profila. Volumen ostaje, jer je on baza (PI §23.1). | 0 uspeh; inače kod iz `docker compose down` |
+| `./dbctl reset` | `down` i brisanje volumena projekta: baze, volumena `dbctl test`, zaostale kopije i brave prekinutog `inspect`-a. Briše i sve u `reports/` što git ne prati. Praćeni fajlovi ostaju (`.gitkeep` i završni izveštaj dodat sa `git add -f`). Slike se ne brišu. | 0 uspeh; kod iz `docker compose down` kad `down` ne uspe (tada se dalje ništa ne briše); 1 kad neki volumen ne može da se ukloni, kad git ne može da navede `reports/` (tada se tamo ništa ne briše) ili kad ne uspe pomoćni kontejner koji čisti `reports/` |
 | `./dbctl status` | `docker compose ps --all --format json`, nepromenjen. Od Compose 2.21 ispisuje jedan JSON objekat po kontejneru po redu, a starije verzije v2 jedan JSON niz. Objekat nosi `State`, `Health`, `ExitCode` i `Status`. Lifecycle mehanizma i brojače daje `GET /admin/v1/status` na portu 8082. | 0 kad je status pročitan, i kad servis ne radi; ≠ 0 samo kad Docker ne odgovori |
 | `./dbctl logs [opcije]` | `docker compose logs` sa prosleđenim opcijama, npr. `./dbctl logs -f standalone`. Samo čita. | kod iz `docker compose logs` |
-| `./dbctl test checkpoint-1 …` | Pokreće izvršavač scenarija u slici `student-tests` (vidi „Testovi“). | kod izvršavača: 0 svi izabrani `PASSED`; 1 bar jedan nije `PASSED`; 2 pogrešna upotreba ili izveštaj ne može da se upiše |
+| `./dbctl test checkpoint-1 …` | Pokreće izvršavač scenarija u slici `student-tests` (vidi „Testovi“). | kod izvršavača: 0 svi izabrani `PASSED`; 1 bar jedan nije `PASSED`; 2 pogrešna upotreba ili izveštaj ne može da se upiše. Pre izvršavača: kod iz `docker compose build`, odnosno `docker volume create`, kad build slike ili pravljenje volumena ne uspe (izveštaj se tada ne piše) |
 | `./dbctl inspect manifest` | Dekodira `MANIFEST.json` volumena `standalone` (vlasnik inspektora: Mita). | vidi „`inspect`“ |
 | `./dbctl inspect wal` | Klasifikuje svaki WAL segment kao `VALID`, `TORN_TAIL` ili `CORRUPT` i dekodira ga, bez popravke (Paja). | vidi „`inspect`“ |
 | `./dbctl inspect sstable <fajl-ili-tableId>` | Proverava i dekodira jednu SSTable (Dimi). | vidi „`inspect`“ |
@@ -108,7 +108,7 @@ Pravila komandne linije:
 - `--seed N` je neoznačen 64-bitni decimalni broj i obavezan je za pokretanje. Bez njega je to greška upotrebe (izlaz 2), jer ime izveštaja i raspored zavise od seed-a. `--list` ne prima seed.
 - `--case ID` sme da se ponovi; bez njega se izvršava svih 33.
 - `--param ime=vrednost` važi za svaki izabrani scenario koji deklariše to ime, a `--param ID.ime=vrednost` samo za taj scenario. Nepoznato ime, vrednost van granica i neizabran ID odbijaju se pre pokretanja i ulaze u izveštaj u fazi `configuration`.
-- Komande iz §32 rade bez `--param`. Podrazumevane vrednosti su minimumi iz specifikacije. Manja vrednost je samo kraće ponavljanje na odbrani i ne zamenjuje punu kampanju.
+- Komande iz §32 rade bez `--param`. Podrazumevane vrednosti `cycles` (50) i `operations` (10000) su minimumi iz specifikacije (§29.6); ostale podrazumevane vrednosti su polazne vrednosti tima i smeju se menjati u granicama iz `DESIGN.md` (§30). Manja vrednost `cycles` ili `operations` je samo kraće ponavljanje na odbrani i ne zamenjuje punu kampanju.
 
 Parametri koje osoblje sme da menja (§30):
 
@@ -124,7 +124,7 @@ Svako pokretanje sa seed-om piše `reports/checkpoint-1-<seed>.json` (PI §25.3)
 
 - Na vrhu su `schemaVersion: 1`, `suite`, `seed` (string), `runId`, `selectedCaseIds`, `configuration`, `summary` i `cases`.
 - Svaka stavka ima `id`, `status` (`PASSED` ili `FAILED`), `seed`, `durationMs`, `artifactPaths`, `parameters` (vrednost svakog deklarisanog parametra), `title`, `owner` i `budgetMs`. Izvršavač nikad ne piše `SKIPPED`; stavka `SKIPPED` iz bilo kog izvora obara skup.
-- Stavka `FAILED` dodaje `phase`, `diagnostic`, `timedOut`, `lastPassedOracle`, `relevantIds`, `operationIndex`, `lastAcceptedModel` i `configuration.reproduce`.
+- Stavka `FAILED` uvek dodaje `phase` i `diagnostic`. Ostala polja neuspeha izostaju kad nemaju vrednost: `timedOut` postoji samo kad je `true`; `lastPassedOracle` i `relevantIds` samo kad ih je scenario zabeležio; `operationIndex` i `lastAcceptedModel` samo kod randomizovanog scenarija koji ih je zabeležio; `configuration.reproduce` nema kod nepoznatog ID-ja (faza `selection`) ni kod neizvršene stavke u izveštaju koji je ostao posle nasilno ubijenog izvršavača. Alat koji čita izveštaj ne sme da očekuje ta polja u svakoj stavci `FAILED` (npr. u fazama `configuration` i `setup` od njih postoji samo `configuration`).
 
 Artefakti su u `reports/artifacts/<seed>/<runId>/<ID scenarija>/`. Svako pokretanje ima svoj direktorijum, pa kasnije pokretanje ne prepisuje ono što raniji izveštaj navodi:
 
@@ -199,7 +199,7 @@ Inspektor ispisuje uređen izlaz: segmente i tabele po numeričkom ID-ju, zapise
 Izlazni kodovi `serve`:
 
 - 0: uredno gašenje (`SIGTERM`/`SIGINT`, rok 8 s, bez flush-a, jer trajnost od gašenja ne zavisi);
-- 1: port ne može da se otvori ili mehanizam odbije otvaranje, npr. zauzet `LOCK`;
+- 1: port ne može da se otvori, mehanizam odbije otvaranje (npr. zauzet `LOCK`) ili posle urednog gašenja `Close` mehanizma ne uspe ili ne stigne u rok;
 - 2: greška konfiguracije, pre bilo kog porta i pre dodira sa podacima;
 - 99: `CRASH` failpoint.
 
@@ -247,7 +247,7 @@ Telo `PUT`-a (obavezni su `name` i `action`; podrazumevano `afterHits=0`, `maxTr
 
 `wal.after-record-prefix` traži `"parameters":{"prefixBytes":N}`.
 
-Hook-ovi oporavka okidaju pre nego što HTTP služi zahteve. Zato se zadaju kroz `DLSM_TEST_BOOTSTRAP_FAILPOINTS_B64` (§26.3): standardni Base64 JSON niza pravila istog oblika, uz obavezan `token`. Nepostavljena ili prazna promenljiva znači da pravila nema. Neispravna vrednost, ili neprazna vrednost bez `TEST_MODE=true`, prekida pokretanje sa izlazom 2 pre bilo kakve izmene podataka. Pravila se nikad ne čuvaju na volumenu, a vide se i puštaju istim API-jem tokena.
+Hook-ovi oporavka mogu da okinu pre nego što test stigne da ih aktivira kroz API: `dlsm serve` prvo otvara admin port 8082 (u `RECOVERING`) i javni 8080 (`503`), pa tek onda pokreće oporavak. Zato se zadaju kroz `DLSM_TEST_BOOTSTRAP_FAILPOINTS_B64` (§26.3): standardni Base64 JSON niza pravila istog oblika, uz obavezan `token`. Nepostavljena ili prazna promenljiva znači da pravila nema. Neispravna vrednost, ili neprazna vrednost bez `TEST_MODE=true`, prekida pokretanje sa izlazom 2 pre bilo kakve izmene podataka. Pravila se nikad ne čuvaju na volumenu, a vide se i puštaju istim API-jem tokena.
 
 ## Struktura repozitorijuma i vlasništvo
 
