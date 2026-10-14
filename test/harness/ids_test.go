@@ -3,6 +3,7 @@ package harness
 import (
 	"bytes"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -74,6 +75,32 @@ func TestSameSeedSameKeysAndValues(t *testing.T) {
 	}
 	if v := NewGen(1).Value(0); len(v) != 0 {
 		t.Fatal("Value(0) not empty")
+	}
+}
+
+// TestValueDrawsEightBytesPerUint64 pins the byte layout of Gen.Value: the
+// value is filled from one Uint64 per 8 bytes (little-endian, last chunk
+// truncated), then exactly one byte is replaced by a non-text byte. Drawing
+// one Uint32 per byte would discard most of the stream and change every
+// generated value for a seed.
+func TestValueDrawsEightBytesPerUint64(t *testing.T) {
+	for _, n := range []int{1, 7, 8, 9, 64, 1000} {
+		v := NewGen(12345).Value(n)
+		r := NewRand(12345)
+		want := make([]byte, 0, n+8)
+		for len(want) < n {
+			want = binary.LittleEndian.AppendUint64(want, r.Uint64())
+		}
+		want = want[:n]
+		diff := 0
+		for i := range v {
+			if v[i] != want[i] {
+				diff++
+			}
+		}
+		if len(v) != n || diff > 1 {
+			t.Fatalf("Value(%d): %d bytes differ from the Uint64 stream", n, diff)
+		}
 	}
 }
 

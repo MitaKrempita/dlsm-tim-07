@@ -9,6 +9,7 @@
 package harness
 
 import (
+	"encoding/binary"
 	"math/rand/v2"
 	"strconv"
 )
@@ -80,9 +81,14 @@ func (g *Gen) Key(minLen, maxLen int) string {
 // in meaning: callers compare with bytes.Equal and keep presence separately.
 func (g *Gen) Value(n int) []byte {
 	n = max(0, min(n, MaxValueLength))
+	// One Uint64 fills 8 bytes (little-endian; the last chunk is cut to
+	// fit), so no random bits are thrown away. The layout is part of the
+	// generated run: changing it changes every value for a seed.
 	v := make([]byte, n)
-	for i := range v {
-		v[i] = byte(g.r.Uint32())
+	var chunk [8]byte
+	for i := 0; i < n; i += 8 {
+		binary.LittleEndian.PutUint64(chunk[:], g.r.Uint64())
+		copy(v[i:], chunk[:])
 	}
 	if n > 0 {
 		v[g.r.IntN(n)] = nonTextBytes[g.r.IntN(len(nonTextBytes))]
