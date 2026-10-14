@@ -272,3 +272,54 @@ func TestSameFiles(t *testing.T) {
 		t.Fatalf("diff %v", err)
 	}
 }
+
+func TestRetryFreshIDs(t *testing.T) {
+	// The failed attempt reserved tableId 7 (nextTableId) and the engine
+	// removed its abandoned output at once: nothing with ID 7 is on disk.
+	failed := tree(t, map[string][]byte{pathManifest: []byte(testManifest), sstRel(3): n(100, 's')})
+	status := func(ids ...int64) *harness.StorageStatus {
+		st := &harness.StorageStatus{}
+		for _, id := range ids {
+			st.SSTables = append(st.SSTables, harness.SSTableStatus{TableID: id})
+		}
+		return st
+	}
+	if err := retryFreshIDs(failed, status(3, 7)); err == nil {
+		t.Error("retry reused the reserved tableId 7 and passed")
+	}
+	if err := retryFreshIDs(failed, status(3, 8)); err != nil {
+		t.Errorf("fresh tableId 8: %v", err)
+	}
+	if err := retryFreshIDs(failed, status(3)); err == nil {
+		t.Error("retry without a new table passed")
+	}
+	left := tree(t, map[string][]byte{pathManifest: []byte(testManifest), sstRel(3): n(100, 's'),
+		dirTmp + "/sst-00000000000000000009.sst.tmp": n(10, 't')})
+	if err := retryFreshIDs(left, status(3, 9)); err == nil {
+		t.Error("retry published the abandoned tableId 9 and passed")
+	}
+}
+
+func TestCorruptionCodesFollowFormat(t *testing.T) {
+	// One changed byte of the WAL segment header is always CHECKSUM
+	// (FORMAT.md "Zaglavlje segmenta").
+	if got := corruptionCodes[corruptWALHeader]; !slices.Equal(got, []string{"CHECKSUM"}) {
+		t.Errorf("WAL header categories %v", got)
+	}
+	for _, c := range []string{corruptWALRecord, corruptWALHeader, corruptManifest, corruptSSTMissing, corruptSSTRegion} {
+		if len(corruptionCodes[c]) == 0 {
+			t.Errorf("%s accepts any category", c)
+		}
+	}
+}
+
+func TestCheckSSTTruncateTo(t *testing.T) {
+	for _, tc := range []struct {
+		length int64
+		ok     bool
+	}{{0, true}, {99, true}, {100, false}, {150, false}, {-1, false}} {
+		if err := checkSSTTruncateTo(tc.length, sstRel(3), 100); (err == nil) != tc.ok {
+			t.Errorf("length %d: %v", tc.length, err)
+		}
+	}
+}

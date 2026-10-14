@@ -1406,13 +1406,17 @@ func (r *mdlRun) ioMaintenance(s mdlStep, row matrixRow, rec *cycleRecord, cc *c
 // retryFreshIDs requires that the tables the retry (or the engine's own
 // repeat) published use IDs no file on disk had after the failure: a
 // retry gets a new tableId, never the abandoned one (spec §19.2, §20.4,
-// FLS-005; CLAUDE.md §11).
+// FLS-005; CLAUDE.md §11). The failed attempt reserved an ID of at least
+// the manifest's nextTableId (§18.3, CLAUDE.md §10-E3) even when it left
+// no file behind, so every newly published ID must also be above it.
 func retryFreshIDs(failed *dirState, st *harness.StorageStatus) error {
 	old := map[int64]bool{}
+	var reserved int64 // the lowest ID the failed attempt may have taken
 	if failed.Manifest != nil {
 		for _, id := range failed.Manifest.tableIDs() {
 			old[id] = true
 		}
+		reserved = failed.Manifest.NextTableID
 	}
 	onDisk := map[int64]bool{}
 	for id := range failed.sstFiles() {
@@ -1430,6 +1434,9 @@ func retryFreshIDs(failed *dirState, st *harness.StorageStatus) error {
 		if onDisk[t.TableID] {
 			return fmt.Errorf("ponovni pokušaj je objavio tabelu %d, čiji fajl je ostao od neuspelog pokušaja", t.TableID)
 		}
+		if t.TableID <= reserved {
+			return fmt.Errorf("ponovni pokušaj je objavio tabelu %d, a neuspeli pokušaj je rezervisao ID od %d (nextTableId manifesta) naviše", t.TableID, reserved)
+		}
 	}
 	if published == 0 {
 		return errors.New("ponovni pokušaj nije objavio novu tabelu")
@@ -1440,12 +1447,16 @@ func retryFreshIDs(failed *dirState, st *harness.StorageStatus) error {
 // --- corruption and startup guards ---
 
 // corruptionCodes are the categories each damage may report (spec §29.2
-// WAL-003, §29.4 SST-006; CLAUDE.md §10-G13). nil accepts any non-empty
-// category: the segment header and node.json causes are named by their
-// owners in FORMAT.md and DESIGN.md (proposal, awaiting Paja and Boki).
+// WAL-003, §29.4 SST-006; CLAUDE.md §10-G13). One changed byte of the
+// 24-byte segment header always gives CHECKSUM, because the header CRC is
+// checked first (FORMAT.md "Zaglavlje segmenta"). The SSTable header
+// (magic, format version, §17.2) has no category in §29.4 yet: Dimi names
+// it in FORMAT.md "SSTable" and it is added to corruptSSTRegion then.
+// The node.json causes (expectFailedClone with nil) accept any non-empty
+// category until Boki names them in DESIGN.md.
 var corruptionCodes = map[string][]string{
 	corruptWALRecord:  {"CHECKSUM", "WAL_FRAME", "WAL_LENGTH_GUARD"},
-	corruptWALHeader:  nil,
+	corruptWALHeader:  {"CHECKSUM"},
 	corruptManifest:   {"MANIFEST_INVALID"},
 	corruptSSTMissing: {"REFERENCED_FILE_MISSING"},
 	corruptSSTRegion:  {"DATA_BLOCK", "INDEX", "BLOOM", "FOOTER", "TRUNCATED_REGION", "MANIFEST_TABLE_MISMATCH"},
@@ -1585,6 +1596,9 @@ func (r *mdlRun) corruption(s mdlStep, source *dirState, walID int64) error {
 		size := source.Files[rel].Size
 		switch {
 		case r.cfg.SSTTruncateTo >= 0:
+			if err := checkSSTTruncateTo(r.cfg.SSTTruncateTo, rel, size); err != nil {
+				return r.fail(rec, "%v", err)
+			}
 			edit, err = sub.TruncateFile(rel, r.cfg.SSTTruncateTo)
 		case r.cfg.SSTCorruptOffset >= 0:
 			edit, err = sub.FlipByte(rel, r.cfg.SSTCorruptOffset, mask)
@@ -1599,6 +1613,16 @@ func (r *mdlRun) corruption(s mdlStep, source *dirState, walID int64) error {
 		Detail: fmt.Sprintf("%s %s offset %d, dužina %d → %d", edit.Edit, edit.File, edit.Offset, edit.LengthBefore, edit.LengthAfter)})
 	return r.expectFailedClone(s, rec, sub, harness.StartOptions{TestMode: true, MemtableMaxBytes: r.cfg.MemtableMaxBytes},
 		corruptionCodes[s.Corruption], func() { r.cov.corruption(s.Corruption, s.Step) })
+}
+
+// checkSSTTruncateTo requires that the staff length (§30) actually cuts
+// into the chosen table: a length at or past its size leaves it whole or
+// extends it, and a healthy READY would then look like an engine defect.
+func checkSSTTruncateTo(length int64, rel string, size int64) error {
+	if length < 0 || length >= size {
+		return fmt.Errorf("sst-truncate-to %d nije unutar %s (0..%d)", length, rel, size-1)
+	}
+	return nil
 }
 
 // expectFailedClone starts a node over a damaged clone and requires an
