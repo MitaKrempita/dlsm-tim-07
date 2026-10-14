@@ -79,6 +79,7 @@ func usage(w io.Writer) {
 	fmt.Fprintf(w, `usage:
   dlsm-tests %[1]s --list
   dlsm-tests %[1]s --seed N [--case ID]... [--param [ID.]name=value]...
+  dlsm-tests smoke put|get --public-url URL [--seed N]   (client of ./dbctl smoke)
 
   --list              print the 33 scenario IDs, one per line
   --seed N            unsigned 64-bit decimal seed, required to run

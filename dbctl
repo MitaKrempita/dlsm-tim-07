@@ -14,7 +14,9 @@ cd "$(dirname "$0")"
 # The project is always "dlsm" (the "name:" in docker-compose.yml) with the
 # profiles dbctl passes explicitly: reset and inspect address the standalone
 # volume by its fixed name, so an inherited project name, file list or
-# profile set must not redirect them to another project.
+# profile set must not redirect them to another project. The one exception
+# is "smoke", which runs in its own project dlsm-smoke-<id> (smoke_compose)
+# and never addresses "dlsm".
 unset COMPOSE_PROJECT_NAME COMPOSE_FILE COMPOSE_PROFILES
 
 standalone_image=dlsm-standalone:local
@@ -64,6 +66,12 @@ usage: ./dbctl <command>
                           inspector's (0 VALID/TORN_TAIL, 1 CORRUPT or missing, 2 usage,
                           3 not implemented), 4 when dbctl itself fails
   check                   gofmt -l, go vet, go test -race in the Dockerfile's Go image
+  smoke [--seed N] [--no-build]
+                          smoke test on the real container in a fresh Compose project
+                          dlsm-smoke-<id> with its own empty volume: up, PUT, kill, up,
+                          GET the same bytes; then removes only that project's
+                          containers, network and volume. Rebuilds both images first
+                          unless --no-build. Seed default 12345. Exit 0 only on PASSED
 EOF
 }
 
@@ -107,15 +115,189 @@ up_standalone() {
 	fi
 	echo "dbctl: standalone did not become ready (budget ${up_wait_seconds} s)" >&2
 	cid=$(standalone_container) || cid=
-	if [ -n "$cid" ]; then
-		# Container state, health and the last probes (Docker keeps five).
-		docker inspect --format \
-			'state={{.State.Status}} exitCode={{.State.ExitCode}} health={{if .State.Health}}{{.State.Health.Status}}{{range .State.Health.Log}}{{println}}probe exit={{.ExitCode}} output={{printf "%q" .Output}}{{end}}{{else}}none{{end}}' \
-			"$cid" >&2 || true
-	fi
+	container_diagnostics "$cid"
 	echo "dbctl: last standalone logs:" >&2
 	compose --profile standalone logs --no-color --tail 50 standalone >&2 || true
 	exit 1
+}
+
+# container_diagnostics prints the state, exit code, health and the last
+# health probes (Docker keeps five) of container $1 to stderr; an empty $1
+# prints nothing.
+container_diagnostics() {
+	if [ -n "$1" ]; then
+		docker inspect --format \
+			'state={{.State.Status}} exitCode={{.State.ExitCode}} health={{if .State.Health}}{{.State.Health.Status}}{{range .State.Health.Log}}{{println}}probe exit={{.ExitCode}} output={{printf "%q" .Output}}{{end}}{{else}}none{{end}}' \
+			"$1" >&2 || true
+	fi
+}
+
+# Smoke test on the real container in its own Compose project
+# (docs/tim/fica.md, item 10; spec File 01 §25.2, organization 1). Every
+# command goes to project $smoke_project with both profiles and host ports
+# 0, so Docker picks free ones and neither a running "dlsm" project nor
+# another smoke run collides.
+smoke_compose() {
+	DLSM_HOST_PUBLIC_PORT=0 DLSM_HOST_ADMIN_PORT=0 \
+		docker compose --project-name "$smoke_project" \
+		--profile standalone --profile tests "$@"
+}
+
+# smoke_fail reports the failed step with the standalone container's state
+# and last logs and exits 1; the EXIT trap then removes the project.
+smoke_fail() {
+	echo "dbctl smoke: FAILED at $1" >&2
+	cid=$(smoke_compose ps --all --quiet standalone 2>/dev/null) || cid=
+	container_diagnostics "$cid"
+	if [ -n "$cid" ]; then
+		echo "dbctl smoke: last standalone logs:" >&2
+		smoke_compose logs --no-color --tail 50 standalone >&2 || true
+	fi
+	exit 1
+}
+
+# smoke_up starts standalone (after the kill: the same container, so the
+# new process opens the same volume) and waits for the image HEALTHCHECK
+# (/health/ready 200) through Docker, within the standalone budget.
+smoke_up() {
+	if ! smoke_compose up --detach --no-build --pull never \
+		--wait --wait-timeout "$up_wait_seconds" standalone; then
+		smoke_fail "$1: standalone did not become ready within ${up_wait_seconds} s, or exited"
+	fi
+}
+
+# smoke_client runs one phase of "dlsm-tests smoke" in a short-lived
+# student-tests container on the project network: it reaches the service
+# as standalone:8080, so the host needs no port, curl or Go, and the
+# container gets no Docker socket (File 01 §26.2).
+smoke_client() {
+	if ! smoke_compose run --rm -T --no-deps \
+		--name "$smoke_project-$1" \
+		student-tests smoke "$1" --public-url http://standalone:8080 --seed "$smoke_seed"; then
+		smoke_fail "$2"
+	fi
+}
+
+# run_smoke implements "dbctl smoke": fresh project and empty volume, up,
+# PUT, docker compose kill (SIGKILL), check the container stays down, up,
+# GET the same bytes. The EXIT trap removes the project's containers,
+# network and volume after success, failure and interrupt alike; the "dlsm"
+# project, its volume standalone-data and the images are never touched.
+run_smoke() {
+	smoke_seed=12345
+	smoke_build=1
+	while [ "$#" -gt 0 ]; do
+		case "$1" in
+			--seed)
+				if [ "$#" -lt 2 ]; then
+					usage
+					exit 2
+				fi
+				smoke_seed=$2
+				shift 2
+				;;
+			--seed=*)
+				smoke_seed=${1#--seed=}
+				shift
+				;;
+			--no-build)
+				smoke_build=0
+				shift
+				;;
+			*)
+				usage
+				exit 2
+				;;
+		esac
+	done
+	# The client checks the 64-bit range; this keeps a bad seed from
+	# starting any container.
+	case "$smoke_seed" in
+		''|*[!0-9]*)
+			echo "dbctl smoke: --seed must be an unsigned decimal" >&2
+			exit 2
+			;;
+	esac
+	# The service knobs come from the compose file defaults, never from the
+	# calling shell.
+	unset MEMTABLE_MAX_BYTES DLSM_TEST_BOOTSTRAP_FAILPOINTS_B64
+
+	smoke_id=$(new_run_id)
+	smoke_project="dlsm-smoke-$smoke_id"
+	smoke_status=0
+	trap 'smoke_status=$?; cleanup_smoke; exit "$smoke_status"' EXIT
+	trap 'exit 130' INT
+	trap 'exit 143' TERM
+	echo "dbctl smoke: project $smoke_project, seed $smoke_seed" >&2
+
+	if [ "$smoke_build" -eq 1 ]; then
+		# Like "test": never run stale code; a warm cache makes it quick.
+		smoke_compose build standalone student-tests >&2 ||
+			smoke_fail "step 0/5 (build images)"
+	fi
+	smoke_up "step 1/5 (up, empty volume)"
+	smoke_client put "step 2/5 (PUT)"
+
+	cid=$(smoke_compose ps --all --quiet standalone) ||
+		smoke_fail "step 3/5 (find the standalone container)"
+	if [ -z "$cid" ]; then
+		smoke_fail "step 3/5 (no standalone container)"
+	fi
+	smoke_compose kill standalone >&2 || smoke_fail "step 3/5 (docker compose kill)"
+	# docker wait returns once the container has stopped and prints its exit
+	# code: 137 is the SIGKILL that compose kill sends.
+	exit_code=$(docker wait "$cid") || smoke_fail "step 3/5 (docker wait)"
+	if [ "$exit_code" != 137 ]; then
+		smoke_fail "step 3/5 (kill): exit code $exit_code, want 137 (SIGKILL)"
+	fi
+	# Without a restart policy the killed container stays down until the
+	# test starts it again (CLAUDE.md §10-L2).
+	after_kill=$(docker inspect --format \
+		'{{.State.Status}} restarts={{.RestartCount}} policy={{.HostConfig.RestartPolicy.Name}}' "$cid") ||
+		smoke_fail "step 3/5 (docker inspect)"
+	case "$after_kill" in
+		"exited restarts=0 policy=no" | "exited restarts=0 policy=") ;;
+		*)
+			smoke_fail "step 3/5 (kill): container is \"$after_kill\", want exited, no restarts, no restart policy"
+			;;
+	esac
+	echo "dbctl smoke: standalone killed (exit 137) and stays down: $after_kill" >&2
+
+	smoke_up "step 4/5 (up after kill, same volume)"
+	smoke_client get "step 5/5 (GET after restart)"
+	echo "dbctl smoke: PASSED (project $smoke_project)" >&2
+}
+
+# cleanup_smoke removes only resources labelled with this smoke project:
+# its containers (also a one-off client container of an interrupted run),
+# then network and volume through "down --volumes", then whatever is left.
+# Anything it cannot remove is listed and makes the exit status 1.
+cleanup_smoke() {
+	project_filter="label=com.docker.compose.project=$smoke_project"
+	for ctr in $(docker container ls --all --quiet --filter "$project_filter"); do
+		docker container rm --force "$ctr" >/dev/null || true
+	done
+	smoke_compose down --volumes --remove-orphans --timeout 0 >/dev/null 2>&1 || true
+	for vol in $(docker volume ls --quiet --filter "$project_filter"); do
+		docker volume rm "$vol" >/dev/null || true
+	done
+	for net in $(docker network ls --quiet --filter "$project_filter"); do
+		docker network rm "$net" >/dev/null || true
+	done
+	if ! left=$(
+		docker container ls --all --quiet --filter "$project_filter" &&
+			docker volume ls --quiet --filter "$project_filter" &&
+			docker network ls --quiet --filter "$project_filter"
+	); then
+		left="(docker did not answer; check by label com.docker.compose.project=$smoke_project)"
+	fi
+	if [ -n "$left" ]; then
+		echo "dbctl smoke: could not remove every resource of $smoke_project:" >&2
+		echo "$left" >&2
+		if [ "$smoke_status" -eq 0 ]; then
+			smoke_status=1
+		fi
+	fi
 }
 
 # reset_project removes the project's containers and volumes and the
@@ -453,6 +635,9 @@ case "$cmd" in
 		;;
 	inspect)
 		inspect_standalone "$@"
+		;;
+	smoke)
+		run_smoke "$@"
 		;;
 	*)
 		usage

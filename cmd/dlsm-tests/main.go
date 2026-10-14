@@ -5,6 +5,10 @@
 //
 //	dlsm-tests checkpoint-1 --list
 //	dlsm-tests checkpoint-1 --seed N [--case ID]... [--param [ID.]name=value]...
+//	dlsm-tests smoke put|get --public-url URL [--seed N]
+//
+// "smoke" is the client half of ./dbctl smoke (smoke.go); it writes no
+// report.
 //
 // It runs inside the student-tests image, where ./dbctl test mounts a
 // fresh volume at the work root and ./reports at /work/reports. Exit
