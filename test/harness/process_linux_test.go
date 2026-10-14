@@ -40,7 +40,7 @@ func TestKillAfterOwnExitIsNotKilled(t *testing.T) {
 	}
 	gate := make(chan struct{})
 	node.beforeWait = func() { <-gate }
-	if err := node.Start(StartOptions{NodeID: "exit-99"}); err != nil {
+	if err := node.Start(ctx, StartOptions{NodeID: "exit-99"}); err != nil {
 		t.Fatal(err)
 	}
 	node.mu.Lock()
