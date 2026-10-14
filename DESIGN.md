@@ -30,7 +30,37 @@ Jedino mesto u projektu koje menja fajlove na disku, osim izuzetaka na kraju ode
 - **Stanja tokena:** `ARMED`; posle aktiviranja `TRIGGERED`, a kod `PAUSE` ostaje `TRIGGERED` dok operacija čeka; posle `release` ili isteka pauze `RELEASED`; `EXHAUSTED` kad je `maxTriggers` iskorišćen i nijedna operacija ne čeka (ima prednost nad `RELEASED`). Harness kao dokaz dostizanja prihvata `TRIGGERED`, `RELEASED` i `EXHAUSTED`. `release` pušta jednu pauziranu operaciju, a `DELETE` tokena sve njegove.
 - **Filteri** su imenovani atributi koje hook dobija kroz `context.Context` (u CP1 `requestId` i `partitionId`; nacrt CP2 §29.1 dodaje nove). Izostavljen filter prihvata sve (PI §21.1); `partitionId: 0` je stvaran filter, pa se izostavljen filter ne predstavlja nulom. Nepoznat ključ u `filters` → `400 INVALID_REQUEST`, jer bi ignorisan filter tiho okinuo na prvoj operaciji.
 - **Istek pauze** na hook-u bez `IO_ERROR` ne menja tok: beleži se u stanju tokena i u logu, operacija nastavlja sa B kao posle `release`, a `failpoint.Hit` vraća `nil`. Inače bi, na primer, greška na `wal.after-sync.before-memtable` preskočila primenu na MemTable posle uspešnog `Sync`, pa bi sledeći flush izgubio trajan zapis. Na hook-u sa `IO_ERROR` istek je greška operacije i ide istom granom kao `IO_ERROR`.
-- **Bootstrap** (§26.3): nepostavljena ili prazna `DLSM_TEST_BOOTSTRAP_FAILPOINTS_B64` znači da pravila nema, jer specifikacija kaže samo da je promenljiva opciona. Neprazna vrednost koja je neispravna ili stoji bez `TEST_MODE=true` prekida pokretanje pre izmene fajlova.
+- **Bootstrap** (§26.3): nepostavljena ili prazna `DLSM_TEST_BOOTSTRAP_FAILPOINTS_B64` znači da pravila nema, jer specifikacija kaže samo da je promenljiva opciona; to važi i bez `TEST_MODE`. Neprazna vrednost koja je neispravna ili stoji bez `TEST_MODE=true` prekida pokretanje pre izmene fajlova. `failpoint.ParseBootstrap(value, testMode)` odbija: prelom reda (`\r`, `\n`), Base64 koji nije standardni sa dopunom (`StdEncoding.Strict()`), dekodiran sadržaj koji nije UTF-8, JSON koji nije niz (i `null`), element koji nije objekat, nedostajući, nevažeći ili ponovljen `token`, i svako pravilo koje odbija `ParseRule`. `[]` je važeći prazan skup. `Registry.Install` aktivira pravila redom kroz isti `Put` kao API.
+- **Polja `PUT` tela** (polazna vrednost, Fića): JSON `null` za bilo koje opciono polje i za ključ unutar `filters` znači „izostavljeno“; `null` za `name` ili `action` je nedostajuće polje. Granice: `afterHits ≥ 0`, `maxTriggers ≥ 1`, `pauseTimeoutMs` 1..2147483647, celi brojevi bez razlomka. `errorCode`, filter `requestId` i token su `[A-Za-z0-9._:-]{1,64}` (azbuka `X-Request-Id`); token ne sme biti `.` ni `..`. Filter `partitionId` je 0..2147483647. `parameters` mora biti objekat; nepoznati ključevi u njemu se ignorišu, a `prefixBytes` je 1..262301 (najveći WAL okvir minus jedan) i obavezan za `wal.after-record-prefix`. Ostala nepoznata polja tela se ignorišu (`token` u telu `PUT`-a takođe). Svako odbijanje je `*failpoint.ValidationError` (`failpoint.IsValidation`) → `400 INVALID_REQUEST`.
+- **Brojanje i aktiviranje** (polazna vrednost, Fića): dolazak se broji (`hits`) za svako pravilo tog imena čiji filteri prolaze; dolazak broj `h` aktivira pravilo kad je `h > afterHits` i `maxTriggers` nije iskorišćen. Po jednom dolasku izvršava se najviše jedna akcija: prvog pravila po leksikografskom redu tokena; ostala pravila dolazak samo broje. `PUT` postojećeg tokena prvo briše staro pravilo (pušta njegove pauze), pa novo počinje od nule. `release` bez pauzirane operacije ne menja ništa i ne „čuva“ se za kasniju pauzu; `release` nepoznatog tokena vraća `ErrUnknownToken` (HTTP sloj odlučuje o kodu). `GET` obrisanog ili nikad postavljenog tokena je `UNKNOWN`.
+- **`CRASH`**: log događaj `failpoint.triggered` (nivo `WARN`), pa `os.Exit(99)` na samom hook-u (`failpoint.CrashExitCode`). Kod 99 se razlikuje od Go runtime izlaza (2) i običnog neuspeha (1), pa harness prepoznaje pad na failpoint-u. Nikad `panic` ni signal sebi (PID 1 u kontejneru).
+- **Logovi registra**: `failpoint.armed`, `failpoint.triggered` (`failpoint`, `action`, `token`, `hit`, `trigger`, uz `errorCode` za `IO_ERROR`, `prefixBytes` i `frameLength` za `wal.after-record-prefix`, `requestId` i `partitionId` iz konteksta kad postoje), `failpoint.released`, `failpoint.pause-timeout`, `failpoint.deleted`, `failpoint.deleted-all`. Registar dobija `*slog.Logger` pri konstrukciji; ključeve `timestamp` i `nodeId` dodaje handler iz `cmd/dlsm` (zadatak 6).
+- **Oblik JSON-a** (specifikacija daje samo sadržaj, oblik je izbor tima, Fića): katalog je `{"protocolVersion":1,"failpoints":[{"name":"wal.before-append","actions":["PAUSE","CRASH","IO_ERROR"]},…]}` redom iz §26.1. Status tokena (odgovor na `GET`, `PUT`, `release`) je `{"protocolVersion":1,"token","state",` + sva polja normalizovanog pravila (`name`, `action`, `afterHits`, `maxTriggers`, `filters`, `errorCode`, `pauseTimeoutMs`, `parameters`) + brojači `hits` (dolasci koji prolaze filtere), `triggerCount` (aktiviranja), `pausedOperations`, `pauseTimeouts}`, a za `wal.after-record-prefix` posle prvog aktiviranja i `prefixBytes` (stvarno upisan prefiks) i `frameLength` (§26.1). Za `UNKNOWN` samo `protocolVersion`, `token` i `state`.
+- **Globalni registar**: `failpoint.SetDefault` postavlja procesni registar (dozvoljen izuzetak, `CLAUDE.md` §1); `failpoint.Hit` ima tip `fsio.Hook`. Pre `SetDefault`, bez `TEST_MODE` ili bez ijednog pravila `Hit` vraća `nil` posle jednog atomskog čitanja, bez brave.
+
+#### Upit za `wal.after-record-prefix` (predlog, čeka saglasnost Paje)
+
+`failpoint.Hit` ne može da vrati broj bajtova, pa WAL pita registar jednom po okviru mutacije, pre upisa:
+
+```go
+func RecordPrefix(ctx context.Context, frameLength int) (pctx context.Context, prefixBytes int, ok bool)
+```
+
+```go
+pctx, n, ok := failpoint.RecordPrefix(ctx, len(frame))
+if !ok {
+	n1, err := fsio.WriteFull(ctx, f, frame, "wal.before-append") // ceo okvir jednim upisom (CLAUDE.md §10-B3)
+} else {
+	n1, err := fsio.WriteFull(ctx, f, frame[:n], "wal.before-append")   // prefiks
+	// samo ako je prvi upis uspeo:
+	n2, err := fsio.WriteFull(pctx, f, frame[n:], "wal.after-record-prefix") // nastavak
+}
+```
+
+- Samo `RecordPrefix` broji dolazak na `wal.after-record-prefix` (`afterHits`, `maxTriggers`, filteri iz `ctx`). Ako bi se brojao i `Hit`, redni pogodak bi se pomerio za jedan. `Hit(ctx, "wal.after-record-prefix")` bez odluke u kontekstu nema efekat i ne broji.
+- Kad okida, odluka putuje u `pctx`. Hook drugog upisa (`fsio.WriteFull(pctx, …, "wal.after-record-prefix")`) izvršava akciju tačno jednom, bez ponovnog brojanja: `CRASH` ostavlja tačno prefiks, `PAUSE` čeka posle prefiksa pa nastavak ide posle `release`, `IO_ERROR` obara nastavak i prefiks ostaje (§26.1). Stanje `TRIGGERED`, brojač aktiviranja i log nastaju tek tada, kad je prefiks stvarno upisan (`after-A` je ispunjeno); između upita i hook-a token ostaje `ARMED`.
+- `prefixBytes` je obavezan pri `PUT` (1..262301). Pri dolasku, vrednost `≥ frameLength` se deterministički svodi na `frameLength − 1`, pa je prefiks uvek strog i hook se dostiže; stvarno upisan `prefixBytes` i `frameLength` vide se u statusu tokena i u logu, a podešena vrednost ostaje u `parameters.prefixBytes`. Okvir kraći od 2 bajta nikad ne okida (WAL okvir ima najmanje 31 B).
+- Ako prvi upis prefiksa ne uspe (prava I/O greška), hook nastavka se ne poziva; rezervisano aktiviranje ostaje neiskorišćeno i token ostaje `ARMED` (mehanizam je tada ionako `FAILED`). Odluka obrisanog tokena (`DELETE`, `PUT` istog tokena) se odbacuje bez efekta.
 
 ## Invarijante I1–I9 i gde ih kod čuva
 
