@@ -1,0 +1,195 @@
+// Owner: Fića.
+//
+// trace.go keeps the operation trace of one scenario: every HTTP call
+// (invoked, written to the socket, completed or lost), failpoint evidence,
+// process starts, kills and exits, waits and offline file edits, in the
+// order the harness observed them (spec §29, "Zajednička pravila"; spec
+// File 01 §25.3). The trace is written to <artifacts>/<case id>/trace.json
+// for passed and failed cases alike.
+//
+// Events carry a wall-clock "at" for diagnostics only; ordering is the
+// event number "n" (CLAUDE.md §10-A16).
+
+package harness
+
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strconv"
+	"sync"
+	"time"
+)
+
+// TraceSchemaVersion is the version of the trace.json layout.
+const TraceSchemaVersion = 1
+
+// Event kinds.
+const (
+	EventHTTPInvoke       = "http.invoke"
+	EventHTTPSent         = "http.sent"
+	EventHTTPComplete     = "http.complete"
+	EventFailpointArm     = "failpoint.arm"
+	EventFailpointEvident = "failpoint.evidence"
+	EventProcessStart     = "process.start"
+	EventProcessKill      = "process.kill"
+	EventProcessExit      = "process.exit"
+	EventWait             = "wait"
+	EventFileEdit         = "file.edit"
+	EventDirClone         = "dir.clone"
+	EventNote             = "note"
+)
+
+// Trace is the ordered operation log of one scenario. It is safe for use
+// by several goroutines (asynchronous calls complete on their own).
+type Trace struct {
+	mu     sync.Mutex
+	caseID string
+	seed   uint64
+	runID  string
+	events []Event
+	calls  int
+}
+
+// TraceFile is the JSON document written to trace.json.
+type TraceFile struct {
+	SchemaVersion int     `json:"schemaVersion"`
+	CaseID        string  `json:"caseId"`
+	Seed          string  `json:"seed"`
+	RunID         string  `json:"runId"`
+	Events        []Event `json:"events"`
+}
+
+// Event is one trace entry. Exactly one of the detail pointers is set,
+// according to Kind (none for a note).
+type Event struct {
+	N         int             `json:"n"`
+	At        string          `json:"at"`
+	Kind      string          `json:"kind"`
+	Subcase   string          `json:"subcase,omitempty"`
+	Note      string          `json:"note,omitempty"`
+	HTTP      *HTTPEvent      `json:"http,omitempty"`
+	Failpoint *FailpointEvent `json:"failpoint,omitempty"`
+	Process   *ProcessEvent   `json:"process,omitempty"`
+	Wait      *WaitEvent      `json:"wait,omitempty"`
+	File      *FileEdit       `json:"file,omitempty"`
+	Clone     *CloneEvent     `json:"clone,omitempty"`
+}
+
+// HTTPEvent describes one phase of one call. Call links the invoke, sent
+// and complete events of the same request. Values are never written, only
+// their length and SHA-256 (spec §28.1, part 2).
+type HTTPEvent struct {
+	Call            int    `json:"call"`
+	Index           *int   `json:"index,omitempty"`
+	RequestID       string `json:"requestId,omitempty"`
+	Port            string `json:"port"`
+	Op              string `json:"op"`
+	Method          string `json:"method"`
+	Path            string `json:"path"`
+	Key             string `json:"key,omitempty"`
+	ValueLen        *int   `json:"valueLen,omitempty"`
+	ValueSHA256     string `json:"valueSha256,omitempty"`
+	TimeoutMs       int    `json:"timeoutMs,omitempty"`
+	Outcome         string `json:"outcome,omitempty"`
+	HTTPStatus      int    `json:"httpStatus,omitempty"`
+	Code            string `json:"code,omitempty"`
+	ResponseID      string `json:"responseRequestId,omitempty"`
+	RespValueLen    *int   `json:"responseValueLen,omitempty"`
+	RespValueSHA256 string `json:"responseValueSha256,omitempty"`
+	ItemCount       *int   `json:"itemCount,omitempty"`
+	Error           string `json:"error,omitempty"`
+	CheckError      string `json:"checkError,omitempty"`
+	DurationMs      int64  `json:"durationMs,omitempty"`
+}
+
+// FailpointEvent records an armed rule or the observed token state that
+// proves a hook was reached.
+type FailpointEvent struct {
+	Token string         `json:"token"`
+	Rule  *FailpointRule `json:"rule,omitempty"`
+	State *TokenStatus   `json:"state,omitempty"`
+}
+
+// WaitEvent records the end of one bounded wait.
+type WaitEvent struct {
+	What      string `json:"what"`
+	Target    string `json:"target,omitempty"`
+	Result    string `json:"result"`
+	Polls     int    `json:"polls"`
+	ElapsedMs int64  `json:"elapsedMs"`
+	Detail    string `json:"detail,omitempty"`
+}
+
+// CloneEvent records a copy of a stopped data directory.
+type CloneEvent struct {
+	Source      string `json:"source"`
+	Destination string `json:"destination"`
+	Files       int    `json:"files"`
+	Bytes       int64  `json:"bytes"`
+}
+
+// NewTrace returns an empty trace for one scenario run.
+func NewTrace(caseID string, seed uint64, runID string) *Trace {
+	return &Trace{caseID: caseID, seed: seed, runID: runID}
+}
+
+// Note appends a free-form marker, e.g. a phase boundary or the last
+// oracle that passed, so a failure report can point into the trace.
+func (t *Trace) Note(subcase, text string) {
+	t.add(Event{Kind: EventNote, Subcase: subcase, Note: text})
+}
+
+func (t *Trace) add(e Event) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	e.N = len(t.events)
+	e.At = time.Now().UTC().Format(time.RFC3339Nano)
+	t.events = append(t.events, e)
+}
+
+func (t *Trace) nextCall() int {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	n := t.calls
+	t.calls++
+	return n
+}
+
+// Events returns a copy of the events recorded so far.
+func (t *Trace) Events() []Event {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return append([]Event(nil), t.events...)
+}
+
+// WriteFile writes the trace as JSON to path through a temporary file in
+// the same directory and a rename, so a reader never sees half a trace.
+func (t *Trace) WriteFile(path string) error {
+	t.mu.Lock()
+	doc := TraceFile{
+		SchemaVersion: TraceSchemaVersion,
+		CaseID:        t.caseID,
+		Seed:          strconv.FormatUint(t.seed, 10),
+		RunID:         t.runID,
+		Events:        append(make([]Event, 0, len(t.events)), t.events...),
+	}
+	t.mu.Unlock()
+
+	data, err := json.MarshalIndent(doc, "", "  ")
+	if err != nil {
+		return fmt.Errorf("harness: encode trace: %w", err)
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return fmt.Errorf("harness: trace directory: %w", err)
+	}
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, append(data, '\n'), 0o644); err != nil {
+		return fmt.Errorf("harness: write trace: %w", err)
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		return fmt.Errorf("harness: publish trace: %w", err)
+	}
+	return nil
+}
