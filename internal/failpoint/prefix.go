@@ -38,27 +38,57 @@ type prefixDecision struct {
 
 // RecordPrefix counts one arrival at wal.after-record-prefix for a frame
 // of frameLength bytes. When a rule triggers it returns a context that
-// carries the decision, the prefix length n in 1..frameLength-1, and
-// true. A configured prefixBytes >= frameLength is clamped to
-// frameLength-1, so the prefix is always strict; the token status and the
-// log show the value actually used. A frame shorter than 2 bytes has no
-// strict prefix and never triggers.
+// carries the decision, n = exactly the configured prefixBytes, and true.
+// A rule whose prefixBytes is not in 1..frameLength-1 for this frame
+// cannot write a strict prefix of exactly that length, so for this frame
+// it neither triggers nor counts the arrival (like a filter that does not
+// match); the skip is counted in the token status (skippedFrames) and
+// logged as failpoint.prefix-skipped. The prefix is never shortened.
 func (r *Registry) RecordPrefix(ctx context.Context, frameLength int) (context.Context, int, bool) {
-	if r == nil || !r.testMode || r.armed.Load() == 0 || frameLength < 2 {
+	if r == nil || !r.testMode || r.armed.Load() == 0 {
 		return ctx, 0, false
 	}
+	var skipped []prefixSkip
 	r.mu.Lock()
-	defer r.mu.Unlock()
-	rl, hit := r.matchLocked(ctx, PrefixFailpoint)
-	if rl == nil {
+	rl, hit := r.matchLocked(ctx, PrefixFailpoint, func(rl *rule) bool {
+		n := *rl.spec.Parameters.PrefixBytes // required by Validate
+		if n >= 1 && n < frameLength {
+			return false
+		}
+		rl.skipped++
+		skipped = append(skipped, prefixSkip{token: rl.token, action: rl.spec.Action, prefixBytes: n})
+		return true
+	})
+	var d *prefixDecision
+	if rl != nil {
+		rl.reserved++
+		rl.pending++
+		d = &prefixDecision{reg: r, rl: rl, hit: hit,
+			prefixBytes: *rl.spec.Parameters.PrefixBytes, frameLength: frameLength}
+	}
+	r.mu.Unlock()
+	for _, s := range skipped {
+		attrs := []any{"event", "failpoint.prefix-skipped", "failpoint", PrefixFailpoint,
+			"action", string(s.action), "token", s.token, "prefixBytes", s.prefixBytes, "frameLength", frameLength}
+		if id, ok := RequestID(ctx); ok {
+			attrs = append(attrs, "requestId", id)
+		}
+		if p, ok := PartitionID(ctx); ok {
+			attrs = append(attrs, "partitionId", p)
+		}
+		r.log.Info("failpoint prefix skipped", attrs...)
+	}
+	if d == nil {
 		return ctx, 0, false
 	}
-	n := *rl.spec.Parameters.PrefixBytes // required by Validate
-	n = min(n, frameLength-1)
-	rl.reserved++
-	rl.pending++
-	d := &prefixDecision{reg: r, rl: rl, hit: hit, prefixBytes: n, frameLength: frameLength}
-	return context.WithValue(ctx, prefixKey{}, d), n, true
+	return context.WithValue(ctx, prefixKey{}, d), d.prefixBytes, true
+}
+
+// prefixSkip is one rule skipped by RecordPrefix, logged after mu.
+type prefixSkip struct {
+	token       string
+	action      Action
+	prefixBytes int
 }
 
 // hitPrefix performs the decision carried by ctx, once. Without a

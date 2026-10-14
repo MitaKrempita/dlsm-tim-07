@@ -128,6 +128,7 @@ type rule struct {
 
 	prefixBytes int // last activation of wal.after-record-prefix; 0 = none
 	frameLength int
+	skipped     int64 // frames with prefixBytes outside 1..frameLength-1 (prefix.go)
 
 	deleted bool
 }
@@ -305,7 +306,7 @@ func (r *Registry) Hit(ctx context.Context, name string) error {
 		return r.hitPrefix(ctx)
 	}
 	r.mu.Lock()
-	rl, hit := r.matchLocked(ctx, name)
+	rl, hit := r.matchLocked(ctx, name, nil)
 	if rl == nil {
 		r.mu.Unlock()
 		return nil
@@ -317,12 +318,14 @@ func (r *Registry) Hit(ctx context.Context, name string) error {
 }
 
 // matchLocked counts the arrival at name and returns the rule it
-// triggers, if any, with that rule's arrival number.
-func (r *Registry) matchLocked(ctx context.Context, name string) (*rule, int64) {
+// triggers, if any, with that rule's arrival number. A rule for which
+// skip (when not nil) reports true is treated like one whose filters do
+// not match: the arrival is neither counted nor able to trigger it.
+func (r *Registry) matchLocked(ctx context.Context, name string, skip func(*rule) bool) (*rule, int64) {
 	var chosen *rule
 	var hit int64
 	for _, rl := range r.byName[name] {
-		if !rl.spec.Filters.match(ctx) {
+		if !rl.spec.Filters.match(ctx) || (skip != nil && skip(rl)) {
 			continue
 		}
 		rl.hits++
@@ -445,10 +448,16 @@ type Counters struct {
 	// PauseTimeouts counts pauses that ended by pauseTimeoutMs.
 	PauseTimeouts int64 `json:"pauseTimeouts"`
 	// PrefixBytes and FrameLength describe the last activation of
-	// wal.after-record-prefix: the prefix actually written and the frame
-	// length. Absent before the first activation and for other names.
+	// wal.after-record-prefix: the prefix written (always exactly
+	// parameters.prefixBytes) and the frame length. Absent before the
+	// first activation and for other names.
 	PrefixBytes *int `json:"prefixBytes,omitempty"`
 	FrameLength *int `json:"frameLength,omitempty"`
+	// SkippedFrames counts frames at wal.after-record-prefix that passed
+	// the filters but were too short for parameters.prefixBytes
+	// (frameLength <= prefixBytes); they are not counted in Hits and do
+	// not trigger. Present only for wal.after-record-prefix.
+	SkippedFrames *int64 `json:"skippedFrames,omitempty"`
 }
 
 func unknownStatus(token string) TokenStatus {
@@ -467,6 +476,10 @@ func (rl *rule) status() TokenStatus {
 	if rl.prefixBytes > 0 {
 		pb, fl := rl.prefixBytes, rl.frameLength
 		c.PrefixBytes, c.FrameLength = &pb, &fl
+	}
+	if spec.Name == PrefixFailpoint {
+		sk := rl.skipped
+		c.SkippedFrames = &sk
 	}
 	return TokenStatus{ProtocolVersion: 1, Token: rl.token, State: rl.state(), Rule: &spec, Counters: c}
 }

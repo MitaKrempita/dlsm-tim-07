@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"strings"
 	"sync"
@@ -503,18 +504,90 @@ func TestRecordPrefix(t *testing.T) {
 	}
 }
 
-func TestRecordPrefixClampsToStrictPrefix(t *testing.T) {
+// TestRecordPrefixExactBytes checks the edges of prefixBytes for a 40-byte
+// frame: 1 and frameLength-1 trigger with exactly the configured prefix;
+// frameLength and more do not trigger and do not count as an arrival.
+func TestRecordPrefixExactBytes(t *testing.T) {
+	const frameLength = 40
+	for _, tc := range []struct {
+		prefixBytes int
+		trigger     bool
+	}{
+		{1, true},
+		{frameLength - 1, true},
+		{frameLength, false},
+		{frameLength + 1, false},
+		{4000, false},
+	} {
+		var buf bytes.Buffer
+		var mu sync.Mutex
+		logger := slog.New(slog.NewJSONHandler(&lockedWriter{w: &buf, mu: &mu}, nil))
+		r := failpoint.New(failpoint.Options{TestMode: true, Logger: logger,
+			Exit: func(code int) { t.Fatalf("unexpected exit %d", code) }})
+		put(t, r, "pre", fmt.Sprintf(`{"name":"wal.after-record-prefix","action":"IO_ERROR","parameters":{"prefixBytes":%d}}`, tc.prefixBytes))
+		ctx := failpoint.WithRequestID(context.Background(), "r1")
+		pctx, n, ok := r.RecordPrefix(ctx, frameLength)
+		if ok != tc.trigger {
+			t.Fatalf("prefixBytes=%d: ok=%v, want %v", tc.prefixBytes, ok, tc.trigger)
+		}
+		if !tc.trigger {
+			st := r.Get("pre")
+			if n != 0 || st.State != failpoint.StateArmed || st.Hits != 0 || st.TriggerCount != 0 ||
+				st.SkippedFrames == nil || *st.SkippedFrames != 1 || st.PrefixBytes != nil {
+				t.Fatalf("prefixBytes=%d skipped: n=%d %s %+v", tc.prefixBytes, n, st.State, st.Counters)
+			}
+			if err := r.Hit(pctx, failpoint.PrefixFailpoint); err != nil {
+				t.Fatalf("prefixBytes=%d: skipped frame fired: %v", tc.prefixBytes, err)
+			}
+			mu.Lock()
+			logs := buf.String()
+			mu.Unlock()
+			for _, want := range []string{`"event":"failpoint.prefix-skipped"`, `"token":"pre"`,
+				fmt.Sprintf(`"prefixBytes":%d`, tc.prefixBytes), `"frameLength":40`, `"requestId":"r1"`} {
+				if !strings.Contains(logs, want) {
+					t.Fatalf("prefixBytes=%d: log lacks %s: %s", tc.prefixBytes, want, logs)
+				}
+			}
+			continue
+		}
+		if n != tc.prefixBytes {
+			t.Fatalf("prefixBytes=%d: n=%d, want exactly the configured value", tc.prefixBytes, n)
+		}
+		if err := r.Hit(pctx, failpoint.PrefixFailpoint); err == nil {
+			t.Fatalf("prefixBytes=%d: IO_ERROR not returned", tc.prefixBytes)
+		}
+		st := r.Get("pre")
+		if st.Hits != 1 || st.TriggerCount != 1 || *st.PrefixBytes != tc.prefixBytes ||
+			*st.FrameLength != frameLength || st.SkippedFrames == nil || *st.SkippedFrames != 0 {
+			t.Fatalf("prefixBytes=%d: %s %+v", tc.prefixBytes, st.State, st.Counters)
+		}
+	}
+}
+
+// TestRecordPrefixSkipIsNotAnArrival checks that a frame too short for
+// prefixBytes does not advance afterHits, like a filter that does not
+// match.
+func TestRecordPrefixSkipIsNotAnArrival(t *testing.T) {
 	r := newReg(t)
-	put(t, r, "pre", `{"name":"wal.after-record-prefix","action":"PAUSE","parameters":{"prefixBytes":100}}`)
-	pctx, n, ok := r.RecordPrefix(context.Background(), 31)
-	if !ok || n != 30 {
-		t.Fatalf("ok=%v n=%d, want 30", ok, n)
+	put(t, r, "pre", `{"name":"wal.after-record-prefix","action":"PAUSE","afterHits":1,"parameters":{"prefixBytes":40}}`)
+	ctx := context.Background()
+	for _, frameLength := range []int{31, 40} {
+		if _, _, ok := r.RecordPrefix(ctx, frameLength); ok {
+			t.Fatalf("frame of %d B triggered with prefixBytes=40", frameLength)
+		}
+	}
+	if _, _, ok := r.RecordPrefix(ctx, 41); ok {
+		t.Fatal("first eligible frame triggered despite afterHits=1")
+	}
+	pctx, n, ok := r.RecordPrefix(ctx, 41)
+	if !ok || n != 40 {
+		t.Fatalf("second eligible frame: ok=%v n=%d", ok, n)
 	}
 	done := make(chan error, 1)
 	go func() { done <- r.Hit(pctx, failpoint.PrefixFailpoint) }()
 	st := waitState(t, r, "pre", failpoint.StateTriggered)
-	if *st.PrefixBytes != 30 || *st.FrameLength != 31 || *st.Parameters.PrefixBytes != 100 {
-		t.Fatalf("status %+v params %+v", st.Counters, st.Parameters)
+	if st.Hits != 2 || *st.SkippedFrames != 2 || *st.PrefixBytes != 40 || *st.FrameLength != 41 {
+		t.Fatalf("status %+v", st.Counters)
 	}
 	r.Release("pre")
 	if err := recvErr(t, done); err != nil {
