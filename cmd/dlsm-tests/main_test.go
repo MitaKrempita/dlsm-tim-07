@@ -497,7 +497,7 @@ func TestInterruptStopsTheSuite(t *testing.T) {
 	if c := r.Cases[0]; c.Phase != "load" || !strings.Contains(c.Diagnostic, "interrupted") || c.TimedOut {
 		t.Fatalf("entry %+v", c)
 	}
-	if c := r.Cases[1]; c.Phase != PhaseNotRun || len(c.ArtifactPaths) != 1 {
+	if c := r.Cases[1]; c.Phase != PhaseNotRun || len(c.ArtifactPaths) != 1 || !strings.Contains(c.Diagnostic, "interrupted before this scenario ran") || c.Configuration == nil {
 		t.Fatalf("entry %+v", c)
 	}
 }

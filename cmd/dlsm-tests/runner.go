@@ -181,9 +181,11 @@ func (r *runner) execute(args []string) int {
 			phase = res.Phase
 		}
 		fmt.Fprintf(r.stdout, "%-12s %-6s %8dms %s\n", res.ID, res.Status, res.DurationMs, phase)
-		r.writeReport()
+		if i < len(plans)-1 {
+			r.writeReport() // the write after the loop covers the last entry
+		}
 	}
-	r.writeReport()
+	r.writeReport() // before the exit code, also after an interrupt
 	s := r.report.Summary
 	fmt.Fprintf(r.stdout, "report %s: %d passed, %d failed, %d skipped\n", r.path, s.Passed, s.Failed, s.Skipped)
 	return r.exitCode()
