@@ -1,0 +1,511 @@
+package failpoint_test
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"log/slog"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"dlsm/internal/failpoint"
+	"dlsm/internal/fsio"
+)
+
+// Compile-time check: failpoint.Hit is installed with fsio.SetHook.
+var _ fsio.Hook = failpoint.Hit
+
+func newReg(t *testing.T) *failpoint.Registry {
+	t.Helper()
+	return failpoint.New(failpoint.Options{
+		TestMode: true,
+		Exit:     func(code int) { t.Fatalf("unexpected exit %d", code) },
+	})
+}
+
+func mustRule(t *testing.T, body string) failpoint.Rule {
+	t.Helper()
+	r, err := failpoint.ParseRule([]byte(body))
+	if err != nil {
+		t.Fatalf("ParseRule(%s): %v", body, err)
+	}
+	return r
+}
+
+func put(t *testing.T, r *failpoint.Registry, token, body string) {
+	t.Helper()
+	if _, err := r.Put(token, mustRule(t, body)); err != nil {
+		t.Fatalf("Put(%s): %v", token, err)
+	}
+}
+
+// waitState polls the token status until it reaches want or a bounded
+// deadline passes. The sleep only paces the polling; the condition is the
+// observed state (CLAUDE.md §10-K1).
+func waitState(t *testing.T, r *failpoint.Registry, token string, want failpoint.State) failpoint.TokenStatus {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		st := r.Get(token)
+		if st.State == want {
+			return st
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("token %s: state %s, want %s", token, st.State, want)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+// recvErr waits for one result from a goroutine, bounded.
+func recvErr(t *testing.T, ch <-chan error) error {
+	t.Helper()
+	select {
+	case err := <-ch:
+		return err
+	case <-time.After(5 * time.Second):
+		t.Fatal("paused operation did not resume")
+		return nil
+	}
+}
+
+func TestDefaultHitWithoutRegistryHasNoEffect(t *testing.T) {
+	failpoint.SetDefault(nil)
+	if err := failpoint.Hit(context.Background(), "wal.before-append"); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, ok := failpoint.RecordPrefix(context.Background(), 40); ok {
+		t.Fatal("RecordPrefix triggered without a registry")
+	}
+}
+
+func TestDefaultRegistryThroughFsioHook(t *testing.T) {
+	r := newReg(t)
+	put(t, r, "io", `{"name":"wal.after-append.before-sync","action":"IO_ERROR"}`)
+	failpoint.SetDefault(r)
+	t.Cleanup(func() { failpoint.SetDefault(nil) })
+	var h fsio.Hook = failpoint.Hit
+	err := h(context.Background(), "wal.after-append.before-sync")
+	var inj *failpoint.InjectedError
+	if !errors.As(err, &inj) || inj.Token != "io" || inj.ErrorCode != failpoint.DefaultErrorCode {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestAfterHitsAndMaxTriggers(t *testing.T) {
+	r := newReg(t)
+	put(t, r, "t1", `{"name":"wal.before-append","action":"IO_ERROR","afterHits":2,"maxTriggers":1}`)
+	ctx := context.Background()
+	for i := 1; i <= 2; i++ {
+		if err := r.Hit(ctx, "wal.before-append"); err != nil {
+			t.Fatalf("arrival %d: %v", i, err)
+		}
+		if st := r.Get("t1"); st.State != failpoint.StateArmed {
+			t.Fatalf("arrival %d: state %s", i, st.State)
+		}
+	}
+	if err := r.Hit(ctx, "wal.before-append"); err == nil {
+		t.Fatal("third arrival did not trigger")
+	}
+	if err := r.Hit(ctx, "wal.before-append"); err != nil {
+		t.Fatalf("fourth arrival: %v", err)
+	}
+	st := r.Get("t1")
+	if st.State != failpoint.StateExhausted || st.Hits != 4 || st.TriggerCount != 1 {
+		t.Fatalf("status %+v %+v", st.State, st.Counters)
+	}
+}
+
+func TestMaxTriggersTwo(t *testing.T) {
+	r := newReg(t)
+	put(t, r, "t", `{"name":"sstable.after-write.before-sync","action":"IO_ERROR","afterHits":1,"maxTriggers":2}`)
+	ctx := context.Background()
+	got := []bool{}
+	for range 5 {
+		got = append(got, r.Hit(ctx, "sstable.after-write.before-sync") != nil)
+	}
+	want := []bool{false, true, true, false, false}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("triggers %v, want %v", got, want)
+		}
+	}
+	if st := r.Get("t"); st.State != failpoint.StateExhausted || st.TriggerCount != 2 {
+		t.Fatalf("state %s triggers %d", st.State, st.TriggerCount)
+	}
+}
+
+func TestPauseDoesNotBlockRegistry(t *testing.T) {
+	r := newReg(t)
+	put(t, r, "p", `{"name":"flush.after-sstable-finalize.before-manifest","action":"PAUSE"}`)
+	put(t, r, "io", `{"name":"wal.before-append","action":"IO_ERROR"}`)
+	put(t, r, "other", `{"name":"wal.after-sync.before-memtable","action":"PAUSE","afterHits":100}`)
+
+	done := make(chan error, 1)
+	go func() { done <- r.Hit(context.Background(), "flush.after-sstable-finalize.before-manifest") }()
+	st := waitState(t, r, "p", failpoint.StateTriggered)
+	if st.PausedOperations != 1 || st.TriggerCount != 1 {
+		t.Fatalf("paused status %+v", st.Counters)
+	}
+
+	// While the flush hook is paused, other hooks and the API keep working.
+	if err := r.Hit(context.Background(), "wal.before-append"); err == nil {
+		t.Fatal("IO_ERROR at another hook did not fire during a pause")
+	}
+	if err := r.Hit(context.Background(), "wal.after-sync.before-memtable"); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Hit(context.Background(), "scan.after-snapshot.before-merge"); err != nil {
+		t.Fatal(err)
+	}
+	if got := r.Get("other").Hits; got != 1 {
+		t.Fatalf("other hits %d", got)
+	}
+	select {
+	case err := <-done:
+		t.Fatalf("pause ended early: %v", err)
+	default:
+	}
+
+	if _, err := r.Release("p"); err != nil {
+		t.Fatal(err)
+	}
+	if err := recvErr(t, done); err != nil {
+		t.Fatalf("released operation got %v", err)
+	}
+	if st := r.Get("p"); st.State != failpoint.StateExhausted || st.PausedOperations != 0 {
+		t.Fatalf("after release: %s %+v", st.State, st.Counters)
+	}
+}
+
+func TestReleaseResumesOneOperationAtATime(t *testing.T) {
+	r := newReg(t)
+	put(t, r, "p", `{"name":"scan.after-snapshot.before-merge","action":"PAUSE","maxTriggers":3}`)
+	done := make(chan error, 2)
+	for range 2 {
+		go func() { done <- r.Hit(context.Background(), "scan.after-snapshot.before-merge") }()
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for r.Get("p").PausedOperations != 2 {
+		if time.Now().After(deadline) {
+			t.Fatal("two pauses not observed")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if _, err := r.Release("p"); err != nil {
+		t.Fatal(err)
+	}
+	if err := recvErr(t, done); err != nil {
+		t.Fatal(err)
+	}
+	if st := r.Get("p"); st.State != failpoint.StateTriggered || st.PausedOperations != 1 {
+		t.Fatalf("after one release: %s %+v", st.State, st.Counters)
+	}
+	if _, err := r.Release("p"); err != nil {
+		t.Fatal(err)
+	}
+	if err := recvErr(t, done); err != nil {
+		t.Fatal(err)
+	}
+	// One trigger left, nothing waits: RELEASED.
+	if st := r.Get("p"); st.State != failpoint.StateReleased {
+		t.Fatalf("state %s", st.State)
+	}
+	// Release with nothing paused changes nothing and is not banked.
+	if st, err := r.Release("p"); err != nil || st.State != failpoint.StateReleased {
+		t.Fatalf("idle release: %s %v", st.State, err)
+	}
+}
+
+func TestPauseTimeoutWithoutIOErrorContinues(t *testing.T) {
+	r := newReg(t)
+	put(t, r, "p", `{"name":"wal.after-sync.before-memtable","action":"PAUSE","pauseTimeoutMs":1,"maxTriggers":2}`)
+	if err := r.Hit(context.Background(), "wal.after-sync.before-memtable"); err != nil {
+		t.Fatalf("timeout at a hook without IO_ERROR must return nil, got %v", err)
+	}
+	st := r.Get("p")
+	if st.State != failpoint.StateReleased || st.PauseTimeouts != 1 || st.PausedOperations != 0 {
+		t.Fatalf("after timeout: %s %+v", st.State, st.Counters)
+	}
+}
+
+func TestPauseTimeoutWithIOErrorFails(t *testing.T) {
+	r := newReg(t)
+	put(t, r, "p", `{"name":"manifest.after-temp-sync.before-rename","action":"PAUSE","pauseTimeoutMs":1}`)
+	err := r.Hit(context.Background(), "manifest.after-temp-sync.before-rename")
+	var pt *failpoint.PauseTimeoutError
+	if !errors.As(err, &pt) || pt.Token != "p" {
+		t.Fatalf("err = %v", err)
+	}
+	if st := r.Get("p"); st.State != failpoint.StateExhausted || st.PauseTimeouts != 1 {
+		t.Fatalf("state %s %+v", st.State, st.Counters)
+	}
+}
+
+func TestDeleteAndDeleteAllResumePauses(t *testing.T) {
+	r := newReg(t)
+	put(t, r, "a", `{"name":"rotation.after-switch.before-flush","action":"PAUSE"}`)
+	put(t, r, "b", `{"name":"compaction.after-selection.before-output","action":"PAUSE"}`)
+	da, db := make(chan error, 1), make(chan error, 1)
+	go func() { da <- r.Hit(context.Background(), "rotation.after-switch.before-flush") }()
+	go func() { db <- r.Hit(context.Background(), "compaction.after-selection.before-output") }()
+	waitState(t, r, "a", failpoint.StateTriggered)
+	waitState(t, r, "b", failpoint.StateTriggered)
+
+	if !r.Delete("a") {
+		t.Fatal("Delete(a) = false")
+	}
+	if err := recvErr(t, da); err != nil {
+		t.Fatal(err)
+	}
+	if st := r.Get("a"); st.State != failpoint.StateUnknown {
+		t.Fatalf("deleted token state %s", st.State)
+	}
+	if r.Delete("a") {
+		t.Fatal("second Delete(a) = true")
+	}
+
+	r.DeleteAll()
+	if err := recvErr(t, db); err != nil {
+		t.Fatal(err)
+	}
+	if st := r.Get("b"); st.State != failpoint.StateUnknown {
+		t.Fatalf("state %s", st.State)
+	}
+	// With no rules the hook has no effect.
+	if err := r.Hit(context.Background(), "compaction.after-selection.before-output"); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestReleaseUnknownToken(t *testing.T) {
+	r := newReg(t)
+	st, err := r.Release("nope")
+	if !errors.Is(err, failpoint.ErrUnknownToken) || st.State != failpoint.StateUnknown {
+		t.Fatalf("%s %v", st.State, err)
+	}
+}
+
+func TestPutReplacesToken(t *testing.T) {
+	r := newReg(t)
+	put(t, r, "t", `{"name":"wal.before-append","action":"IO_ERROR"}`)
+	if err := r.Hit(context.Background(), "wal.before-append"); err == nil {
+		t.Fatal("no trigger")
+	}
+	put(t, r, "t", `{"name":"wal.after-append.before-sync","action":"IO_ERROR","afterHits":1}`)
+	st := r.Get("t")
+	if st.State != failpoint.StateArmed || st.Hits != 0 || st.Name != "wal.after-append.before-sync" {
+		t.Fatalf("replaced status %s %+v", st.State, st.Counters)
+	}
+	if err := r.Hit(context.Background(), "wal.before-append"); err != nil {
+		t.Fatal("old rule still armed")
+	}
+}
+
+func TestFilters(t *testing.T) {
+	r := newReg(t)
+	put(t, r, "rid", `{"name":"wal.before-append","action":"IO_ERROR","filters":{"requestId":"put-001"},"afterHits":1}`)
+	put(t, r, "part", `{"name":"wal.after-append.before-sync","action":"IO_ERROR","filters":{"partitionId":0}}`)
+	bg := context.Background()
+	ctxA := failpoint.WithRequestID(bg, "put-000")
+	ctxB := failpoint.WithRequestID(bg, "put-001")
+
+	// afterHits counts only arrivals that pass the filters.
+	for _, ctx := range []context.Context{bg, ctxA, ctxB, ctxA} {
+		if err := r.Hit(ctx, "wal.before-append"); err != nil {
+			t.Fatal("non-matching or first matching arrival triggered")
+		}
+	}
+	if err := r.Hit(ctxB, "wal.before-append"); err == nil {
+		t.Fatal("second matching arrival did not trigger")
+	}
+	if st := r.Get("rid"); st.Hits != 2 {
+		t.Fatalf("rid hits %d, want 2", st.Hits)
+	}
+
+	// partitionId 0 is a real filter: a context without a partition does
+	// not match it.
+	if err := r.Hit(bg, "wal.after-append.before-sync"); err != nil {
+		t.Fatal("partition filter matched a context without a partition")
+	}
+	if err := r.Hit(failpoint.WithPartitionID(bg, 7), "wal.after-append.before-sync"); err != nil {
+		t.Fatal("partition filter matched partition 7")
+	}
+	if err := r.Hit(failpoint.WithPartitionID(bg, 0), "wal.after-append.before-sync"); err == nil {
+		t.Fatal("partition filter did not match partition 0")
+	}
+}
+
+func TestOneActivationPerArrival(t *testing.T) {
+	r := newReg(t)
+	put(t, r, "b", `{"name":"wal.before-append","action":"IO_ERROR","errorCode":"FROM_B"}`)
+	put(t, r, "a", `{"name":"wal.before-append","action":"IO_ERROR","errorCode":"FROM_A"}`)
+	ctx := context.Background()
+	var inj *failpoint.InjectedError
+	if err := r.Hit(ctx, "wal.before-append"); !errors.As(err, &inj) || inj.Token != "a" {
+		t.Fatalf("first arrival: %v", err)
+	}
+	if err := r.Hit(ctx, "wal.before-append"); !errors.As(err, &inj) || inj.Token != "b" {
+		t.Fatalf("second arrival: %v", err)
+	}
+	if r.Get("a").Hits != 2 || r.Get("b").Hits != 2 {
+		t.Fatal("every matching rule counts the arrival")
+	}
+}
+
+func TestCrashLogsThenExits(t *testing.T) {
+	var buf bytes.Buffer
+	var mu sync.Mutex
+	logger := slog.New(slog.NewJSONHandler(&lockedWriter{w: &buf, mu: &mu}, nil))
+	exited := -1
+	var logAtExit string
+	r := failpoint.New(failpoint.Options{TestMode: true, Logger: logger, Exit: func(code int) {
+		mu.Lock()
+		logAtExit = buf.String()
+		mu.Unlock()
+		exited = code
+	}})
+	put(t, r, "c", `{"name":"recovery.after-manifest-load","action":"CRASH"}`)
+	err := r.Hit(failpoint.WithRequestID(context.Background(), "r1"), "recovery.after-manifest-load")
+	if exited != failpoint.CrashExitCode {
+		t.Fatalf("exit code %d", exited)
+	}
+	if err == nil {
+		t.Fatal("Hit returned nil after a returning exit function")
+	}
+	for _, want := range []string{`"event":"failpoint.triggered"`, `"failpoint":"recovery.after-manifest-load"`,
+		`"action":"CRASH"`, `"token":"c"`, `"requestId":"r1"`} {
+		if !strings.Contains(logAtExit, want) {
+			t.Fatalf("log before exit lacks %s: %s", want, logAtExit)
+		}
+	}
+}
+
+type lockedWriter struct {
+	w  *bytes.Buffer
+	mu *sync.Mutex
+}
+
+func (l *lockedWriter) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.w.Write(p)
+}
+
+func TestWithoutTestModeNoEffect(t *testing.T) {
+	r := failpoint.New(failpoint.Options{Exit: func(int) { t.Fatal("exit") }})
+	if _, err := r.Put("t", mustRule(t, `{"name":"wal.before-append","action":"CRASH"}`)); !errors.Is(err, failpoint.ErrTestModeDisabled) {
+		t.Fatalf("Put without TEST_MODE: %v", err)
+	}
+	for _, e := range failpoint.Catalog().Failpoints {
+		if err := r.Hit(context.Background(), e.Name); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, _, ok := r.RecordPrefix(context.Background(), 40); ok {
+		t.Fatal("RecordPrefix triggered without TEST_MODE")
+	}
+	if st := r.Get("t"); st.State != failpoint.StateUnknown {
+		t.Fatalf("state %s", st.State)
+	}
+}
+
+func TestRecordPrefix(t *testing.T) {
+	r := newReg(t)
+	put(t, r, "pre", `{"name":"wal.after-record-prefix","action":"IO_ERROR","afterHits":1,"parameters":{"prefixBytes":17}}`)
+	ctx := context.Background()
+
+	// A plain Hit at the prefix hook neither counts nor fires.
+	if err := r.Hit(ctx, failpoint.PrefixFailpoint); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, ok := r.RecordPrefix(ctx, 40); ok {
+		t.Fatal("first frame triggered despite afterHits=1")
+	}
+	pctx, n, ok := r.RecordPrefix(ctx, 40)
+	if !ok || n != 17 {
+		t.Fatalf("second frame: ok=%v n=%d", ok, n)
+	}
+	if st := r.Get("pre"); st.State != failpoint.StateArmed || st.TriggerCount != 0 || st.Hits != 2 {
+		t.Fatalf("before the continuation: %s %+v", st.State, st.Counters)
+	}
+	// The continuation's hook performs the decision without counting.
+	if err := r.Hit(pctx, failpoint.PrefixFailpoint); err == nil {
+		t.Fatal("IO_ERROR not returned on the continuation")
+	}
+	if err := r.Hit(pctx, failpoint.PrefixFailpoint); err != nil {
+		t.Fatal("decision performed twice")
+	}
+	st := r.Get("pre")
+	if st.State != failpoint.StateExhausted || st.Hits != 2 || st.TriggerCount != 1 ||
+		st.PrefixBytes == nil || *st.PrefixBytes != 17 || *st.FrameLength != 40 {
+		t.Fatalf("after: %s %+v", st.State, st.Counters)
+	}
+}
+
+func TestRecordPrefixClampsToStrictPrefix(t *testing.T) {
+	r := newReg(t)
+	put(t, r, "pre", `{"name":"wal.after-record-prefix","action":"PAUSE","parameters":{"prefixBytes":100}}`)
+	pctx, n, ok := r.RecordPrefix(context.Background(), 31)
+	if !ok || n != 30 {
+		t.Fatalf("ok=%v n=%d, want 30", ok, n)
+	}
+	done := make(chan error, 1)
+	go func() { done <- r.Hit(pctx, failpoint.PrefixFailpoint) }()
+	st := waitState(t, r, "pre", failpoint.StateTriggered)
+	if *st.PrefixBytes != 30 || *st.FrameLength != 31 || *st.Parameters.PrefixBytes != 100 {
+		t.Fatalf("status %+v params %+v", st.Counters, st.Parameters)
+	}
+	r.Release("pre")
+	if err := recvErr(t, done); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestRecordPrefixDroppedAfterDelete(t *testing.T) {
+	r := newReg(t)
+	put(t, r, "pre", `{"name":"wal.after-record-prefix","action":"IO_ERROR","parameters":{"prefixBytes":5}}`)
+	pctx, _, ok := r.RecordPrefix(context.Background(), 40)
+	if !ok {
+		t.Fatal("no trigger")
+	}
+	r.DeleteAll()
+	if err := r.Hit(pctx, failpoint.PrefixFailpoint); err != nil {
+		t.Fatalf("deleted decision still fired: %v", err)
+	}
+}
+
+func TestTokenStatusJSON(t *testing.T) {
+	r := newReg(t)
+	b, err := json.Marshal(r.Get("x"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := string(b), `{"protocolVersion":1,"token":"x","state":"UNKNOWN"}`; got != want {
+		t.Fatalf("UNKNOWN json %s, want %s", got, want)
+	}
+	st, err := r.Put("t", mustRule(t, `{"name":"wal.before-append","action":"PAUSE","filters":{"partitionId":0}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, _ = json.Marshal(st)
+	var m map[string]any
+	if err := json.Unmarshal(b, &m); err != nil {
+		t.Fatal(err)
+	}
+	for _, k := range []string{"protocolVersion", "token", "state", "name", "action", "afterHits", "maxTriggers",
+		"filters", "errorCode", "pauseTimeoutMs", "parameters", "hits", "triggerCount", "pausedOperations", "pauseTimeouts"} {
+		if _, ok := m[k]; !ok {
+			t.Fatalf("status json lacks %q: %s", k, b)
+		}
+	}
+	if f := m["filters"].(map[string]any); f["partitionId"] != float64(0) {
+		t.Fatalf("partitionId 0 filter lost: %s", b)
+	}
+	if _, ok := m["prefixBytes"]; ok {
+		t.Fatalf("prefixBytes before any activation: %s", b)
+	}
+}
