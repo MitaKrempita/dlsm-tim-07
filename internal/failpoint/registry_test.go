@@ -442,12 +442,16 @@ func TestLogMessageIsStableEventName(t *testing.T) {
 	_ = r.Hit(ctx, "wal.after-sync.before-memtable")
 	put(t, r, "c", `{"name":"recovery.after-manifest-load","action":"CRASH"}`)
 	_ = r.Hit(ctx, "recovery.after-manifest-load")
+	put(t, r, "skip", `{"name":"wal.after-record-prefix","action":"IO_ERROR","parameters":{"prefixBytes":50}}`)
+	if _, _, ok := r.RecordPrefix(ctx, 40); ok {
+		t.Fatal("prefixBytes 50 triggered on a 40-byte frame")
+	}
 	r.Delete("io")
 	r.DeleteAll()
 
 	allowed := map[string]bool{"failpoint.armed": true, "failpoint.triggered": true,
-		"failpoint.released": true, "failpoint.pause-timeout": true,
-		"failpoint.deleted": true, "failpoint.deleted-all": true}
+		"failpoint.prefix-skipped": true, "failpoint.released": true,
+		"failpoint.pause-timeout": true, "failpoint.deleted": true, "failpoint.deleted-all": true}
 	seen := map[string]bool{}
 	mu.Lock()
 	lines := strings.Split(strings.TrimSpace(buf.String()), "\n")
@@ -574,7 +578,7 @@ func TestRecordPrefixExactBytes(t *testing.T) {
 			mu.Lock()
 			logs := buf.String()
 			mu.Unlock()
-			for _, want := range []string{`"event":"failpoint.prefix-skipped"`, `"token":"pre"`,
+			for _, want := range []string{`"msg":"failpoint.prefix-skipped"`, `"token":"pre"`,
 				fmt.Sprintf(`"prefixBytes":%d`, tc.prefixBytes), `"frameLength":40`, `"requestId":"r1"`} {
 				if !strings.Contains(logs, want) {
 					t.Fatalf("prefixBytes=%d: log lacks %s: %s", tc.prefixBytes, want, logs)

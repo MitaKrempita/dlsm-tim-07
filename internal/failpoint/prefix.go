@@ -68,15 +68,15 @@ func (r *Registry) RecordPrefix(ctx context.Context, frameLength int) (context.C
 	}
 	r.mu.Unlock()
 	for _, s := range skipped {
-		attrs := []any{"event", "failpoint.prefix-skipped", "failpoint", PrefixFailpoint,
+		attrs := []any{"failpoint", PrefixFailpoint,
 			"action", string(s.action), "token", s.token, "prefixBytes", s.prefixBytes, "frameLength", frameLength}
 		if id, ok := RequestID(ctx); ok {
 			attrs = append(attrs, "requestId", id)
 		}
-		if p, ok := PartitionID(ctx); ok {
+		if p, ok := r.partitionID(ctx); ok {
 			attrs = append(attrs, "partitionId", p)
 		}
-		r.log.Info("failpoint prefix skipped", attrs...)
+		r.log.Info("failpoint.prefix-skipped", attrs...)
 	}
 	if d == nil {
 		return ctx, 0, false
