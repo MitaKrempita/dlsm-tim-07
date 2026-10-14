@@ -17,7 +17,6 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"regexp"
 )
 
 // Defaults for omitted fields (DESIGN.md; team baseline, Fića).
@@ -38,10 +37,30 @@ const (
 	maxPartitionID    = math.MaxInt32
 )
 
-// tokenPattern restricts tokens, request ID filters and error codes to the
-// X-Request-Id alphabet (CLAUDE.md §6) so they are safe in a URL path
+// MaxRequestIDLength is the X-Request-Id limit (File 01 §17.2).
+const MaxRequestIDLength = 64
+
+// ValidRequestID reports whether s is a valid X-Request-Id: 1..64
+// characters from [A-Za-z0-9._:-] (File 01 §17.2, CLAUDE.md §6). It is the
+// project's only definition of that alphabet: the public API, this
+// registry and the test harness all call it. Tokens, request ID filters
+// and error codes use the same alphabet so they are safe in a URL path
 // segment and in logs.
-var tokenPattern = regexp.MustCompile(`^[A-Za-z0-9._:-]{1,64}$`)
+func ValidRequestID(s string) bool {
+	if len(s) == 0 || len(s) > MaxRequestIDLength {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case c >= 'A' && c <= 'Z', c >= 'a' && c <= 'z', c >= '0' && c <= '9':
+		case c == '.', c == '_', c == ':', c == '-':
+		default:
+			return false
+		}
+	}
+	return true
+}
 
 // Filters are the optional attributes an arrival must match. A nil field
 // is an omitted filter and accepts anything.
@@ -300,10 +319,10 @@ func (r Rule) Validate() error {
 	if r.PauseTimeoutMs < 1 || r.PauseTimeoutMs > maxPauseTimeoutMs {
 		return invalid("pauseTimeoutMs", "out of range 1..%d", maxPauseTimeoutMs)
 	}
-	if !tokenPattern.MatchString(r.ErrorCode) {
+	if !ValidRequestID(r.ErrorCode) {
 		return invalid("errorCode", "must match [A-Za-z0-9._:-]{1,64}")
 	}
-	if r.Filters.RequestID != nil && !tokenPattern.MatchString(*r.Filters.RequestID) {
+	if r.Filters.RequestID != nil && !ValidRequestID(*r.Filters.RequestID) {
 		return invalid("filters.requestId", "is not a valid X-Request-Id")
 	}
 	if r.Filters.PartitionID != nil && (*r.Filters.PartitionID < 0 || *r.Filters.PartitionID > maxPartitionID) {
@@ -321,7 +340,7 @@ func (r Rule) Validate() error {
 // ValidateToken checks a caller-chosen token. "." and ".." are refused
 // because HTTP routers and clients rewrite them in a path.
 func ValidateToken(token string) error {
-	if !tokenPattern.MatchString(token) || token == "." || token == ".." {
+	if !ValidRequestID(token) || token == "." || token == ".." {
 		return invalid("token", "must match [A-Za-z0-9._:-]{1,64} and not be . or ..")
 	}
 	return nil

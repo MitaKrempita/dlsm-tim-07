@@ -19,31 +19,19 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+
+	"dlsm/internal/failpoint"
 )
 
 // MaxRequestIDLength is the X-Request-Id limit from spec File 01 §17.2.
-const MaxRequestIDLength = 64
+const MaxRequestIDLength = failpoint.MaxRequestIDLength
 
 // maxIndexDigits bounds the index part so every generated ID fits.
 const maxIndexDigits = 10
 
-// ValidRequestID reports whether s is a valid X-Request-Id: 1–64
-// characters from [A-Za-z0-9._:-] (spec File 01 §17.2).
-func ValidRequestID(s string) bool {
-	if len(s) == 0 || len(s) > MaxRequestIDLength {
-		return false
-	}
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		switch {
-		case c >= 'A' && c <= 'Z', c >= 'a' && c <= 'z', c >= '0' && c <= '9':
-		case c == '.', c == '_', c == ':', c == '-':
-		default:
-			return false
-		}
-	}
-	return true
-}
+// ValidRequestID reports whether s is a valid X-Request-Id; the alphabet
+// is defined once, in internal/failpoint.
+func ValidRequestID(s string) bool { return failpoint.ValidRequestID(s) }
 
 // RequestIDs hands out the deterministic request IDs of one scenario run.
 // Automatic IDs live only in the counter next: every canonical

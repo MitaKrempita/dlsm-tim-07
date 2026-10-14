@@ -22,6 +22,8 @@ import (
 	"runtime/debug"
 	"strconv"
 	"sync/atomic"
+
+	"dlsm/internal/failpoint"
 )
 
 const (
@@ -31,7 +33,6 @@ const (
 	defaultTimeoutMs = 5000
 	minTimeoutMs     = 100
 	maxTimeoutMs     = 10000
-	maxRequestIDLen  = 64
 )
 
 // Standalone compatibility values (CLAUDE.md §6). CP1 has one artificial
@@ -89,30 +90,12 @@ func (g *RequestIDs) assign() string {
 	return g.prefix + strconv.FormatInt(g.next.Add(1), 10)
 }
 
-// validRequestID reports whether id has 1..64 characters from
-// [A-Za-z0-9._:-] (PI §17.2).
-func validRequestID(id string) bool {
-	if len(id) == 0 || len(id) > maxRequestIDLen {
-		return false
-	}
-	for i := 0; i < len(id); i++ {
-		c := id[i]
-		switch {
-		case c >= 'A' && c <= 'Z', c >= 'a' && c <= 'z', c >= '0' && c <= '9':
-		case c == '.', c == '_', c == ':', c == '-':
-		default:
-			return false
-		}
-	}
-	return true
-}
-
 // requestID returns the client's X-Request-Id when exactly one valid value
 // was sent. Otherwise it returns a server-assigned ID and ok == false; the
 // invalid client value is never echoed (CLAUDE.md §10-I9).
 func (g *RequestIDs) requestID(r *http.Request) (id string, ok bool) {
 	vals := r.Header.Values(headerRequestID)
-	if len(vals) == 1 && validRequestID(vals[0]) {
+	if len(vals) == 1 && failpoint.ValidRequestID(vals[0]) {
 		return vals[0], true
 	}
 	return g.assign(), false
