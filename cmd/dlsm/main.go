@@ -56,6 +56,12 @@ func run(args []string, stdout, stderr io.Writer) int {
 		// the middle of started requests (DESIGN.md, "cmd/dlsm").
 		ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 		defer stop()
+		// After the first signal the default action comes back, so a
+		// second SIGTERM or SIGINT ends a stop that hangs.
+		go func() {
+			<-ctx.Done()
+			stop()
+		}()
 		return serve(ctx, args[1:], stdout, stderr, defaultServeDeps())
 	case "healthcheck":
 		return healthcheck(args[1:], stderr, healthcheckTimeout)
