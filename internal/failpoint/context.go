@@ -2,9 +2,11 @@
 //
 // context.go carries the attributes that rule filters match against
 // (File 01 §21.1). The HTTP layer attaches them to the request context;
-// hooks only pass the context on. An attribute that is not attached never
-// matches a filter on it, and an omitted filter accepts anything, so
-// partitionId 0 is a real value and never stands for "absent".
+// hooks only pass the context on. An arrival without a partition in ctx
+// takes the registry's DefaultPartitionID (0 in the standalone profile).
+// An attribute that is neither attached nor defaulted never matches a
+// filter on it, and an omitted filter accepts anything, so partitionId 0
+// is a real value and never stands for "absent".
 
 package failpoint
 
@@ -39,15 +41,15 @@ func PartitionID(ctx context.Context) (int, bool) {
 }
 
 // match reports whether the attributes in ctx pass every filter that f
-// sets.
-func (f Filters) match(ctx context.Context) bool {
+// sets; partition resolves the arrival's partition (Registry.partitionID).
+func (f Filters) match(ctx context.Context, partition func(context.Context) (int, bool)) bool {
 	if f.RequestID != nil {
 		if id, ok := RequestID(ctx); !ok || id != *f.RequestID {
 			return false
 		}
 	}
 	if f.PartitionID != nil {
-		if p, ok := PartitionID(ctx); !ok || p != *f.PartitionID {
+		if p, ok := partition(ctx); !ok || p != *f.PartitionID {
 			return false
 		}
 	}

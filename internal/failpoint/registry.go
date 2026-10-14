@@ -96,6 +96,12 @@ type Options struct {
 	Logger *slog.Logger
 	// Exit ends the process for CRASH. Nil means os.Exit.
 	Exit func(code int)
+	// DefaultPartitionID is the partition of an arrival whose context
+	// carries none. dlsm serve in the standalone profile sets 0, so a
+	// partitionId 0 filter also matches flush, compaction, recovery and
+	// bootstrap hooks. Nil keeps such arrivals without a partition; CP2
+	// attaches the partition per replica with WithPartitionID.
+	DefaultPartitionID *int
 }
 
 // Registry holds the armed rules of one process.
@@ -103,6 +109,9 @@ type Registry struct {
 	testMode bool
 	log      *slog.Logger
 	exit     func(int)
+
+	defaultPartition    int
+	hasDefaultPartition bool
 
 	// armed is the number of armed rules, read without mu by the fast path.
 	armed atomic.Int64
@@ -150,13 +159,26 @@ func New(o Options) *Registry {
 	if exit == nil {
 		exit = os.Exit
 	}
-	return &Registry{
+	r := &Registry{
 		testMode: o.TestMode,
 		log:      log,
 		exit:     exit,
 		tokens:   make(map[string]*rule),
 		byName:   make(map[string][]*rule),
 	}
+	if o.DefaultPartitionID != nil {
+		r.defaultPartition, r.hasDefaultPartition = *o.DefaultPartitionID, true
+	}
+	return r
+}
+
+// partitionID returns the partition of an arrival: the one attached to
+// ctx, else the registry default, if any.
+func (r *Registry) partitionID(ctx context.Context) (int, bool) {
+	if p, ok := PartitionID(ctx); ok {
+		return p, true
+	}
+	return r.defaultPartition, r.hasDefaultPartition
 }
 
 // TestMode reports whether the registry accepts rules.
@@ -325,7 +347,7 @@ func (r *Registry) matchLocked(ctx context.Context, name string, skip func(*rule
 	var chosen *rule
 	var hit int64
 	for _, rl := range r.byName[name] {
-		if !rl.spec.Filters.match(ctx) || (skip != nil && skip(rl)) {
+		if !rl.spec.Filters.match(ctx, r.partitionID) || (skip != nil && skip(rl)) {
 			continue
 		}
 		rl.hits++
@@ -373,7 +395,7 @@ func (r *Registry) perform(ctx context.Context, a activation) error {
 	if id, ok := RequestID(ctx); ok {
 		attrs = append(attrs, "requestId", id)
 	}
-	if p, ok := PartitionID(ctx); ok {
+	if p, ok := r.partitionID(ctx); ok {
 		attrs = append(attrs, "partitionId", p)
 	}
 

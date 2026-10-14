@@ -340,6 +340,38 @@ func TestFilters(t *testing.T) {
 	}
 }
 
+// TestDefaultPartition: an arrival without a partition in ctx (flush,
+// compaction, recovery and bootstrap hooks) takes the registry default,
+// so a partitionId 0 filter fires in the standalone profile.
+func TestDefaultPartition(t *testing.T) {
+	const name = "sstable.after-write.before-sync"
+	const rule = `{"name":"sstable.after-write.before-sync","action":"IO_ERROR","filters":{"partitionId":0}}`
+	bg := context.Background()
+	zero := 0
+
+	r := failpoint.New(failpoint.Options{TestMode: true, DefaultPartitionID: &zero,
+		Exit: func(code int) { t.Fatalf("unexpected exit %d", code) }})
+	put(t, r, "def", rule)
+	if err := r.Hit(failpoint.WithPartitionID(bg, 5), name); err != nil {
+		t.Fatal("partition 0 filter matched partition 5 with default 0")
+	}
+	if err := r.Hit(bg, name); err == nil {
+		t.Fatal("partition 0 filter did not match an arrival without a partition and default 0")
+	}
+	if st := r.Get("def"); st.Hits != 1 || st.State != failpoint.StateExhausted {
+		t.Fatalf("default 0: state %s hits %d, want EXHAUSTED and 1", st.State, st.Hits)
+	}
+
+	r = newReg(t) // DefaultPartitionID nil
+	put(t, r, "nodef", rule)
+	if err := r.Hit(bg, name); err != nil {
+		t.Fatal("partition 0 filter matched an arrival without a partition and no default")
+	}
+	if st := r.Get("nodef"); st.Hits != 0 || st.State != failpoint.StateArmed {
+		t.Fatalf("no default: state %s hits %d, want ARMED and 0", st.State, st.Hits)
+	}
+}
+
 func TestOneActivationPerArrival(t *testing.T) {
 	r := newReg(t)
 	put(t, r, "b", `{"name":"wal.before-append","action":"IO_ERROR","errorCode":"FROM_B"}`)
