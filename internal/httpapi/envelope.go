@@ -197,7 +197,6 @@ func recoverPanic(ctx context.Context, logger *slog.Logger, w *trackingWriter, r
 		panic(v)
 	}
 	logger.LogAttrs(ctx, slog.LevelError, "http.panic",
-		slog.String("event", "http.panic"),
 		slog.String("requestId", requestID),
 		slog.Int64("partitionId", standalonePartitionID),
 		slog.Int64("epoch", standaloneEpoch),

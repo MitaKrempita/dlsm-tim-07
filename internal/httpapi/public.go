@@ -53,7 +53,9 @@ type PublicConfig struct {
 	// Store is the engine, or an adapter that reports RECOVERING until the
 	// engine is open. Required.
 	Store Store
-	// Logger receives one "http.request" event per request. It should
+	// Logger receives one "http.request" event per request. The slog
+	// message is the stable event name and no "event" attribute is added:
+	// the handler writes the message under the "event" key. It should
 	// already carry nodeId (CLAUDE.md §10-I15). nil discards logs.
 	Logger *slog.Logger
 	// WithRequest, when set, derives the context passed to the engine for a
@@ -305,7 +307,6 @@ func (h *publicHandler) logRequest(ctx context.Context, requestID string, out ou
 		level = slog.LevelError
 	}
 	attrs := []slog.Attr{
-		slog.String("event", "http.request"),
 		slog.String("requestId", requestID),
 		slog.Int64("partitionId", standalonePartitionID),
 		slog.Int64("epoch", standaloneEpoch),

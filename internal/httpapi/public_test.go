@@ -131,11 +131,44 @@ type harness struct {
 	logs  *bytes.Buffer
 }
 
+// newTestLogger mirrors the production convention: the slog message is the
+// stable event name and is written under the "event" key. A record that also
+// carries an "event" attribute would produce a duplicate key, so the test
+// fails at cleanup if any record has one.
+func newTestLogger(t *testing.T, logs *bytes.Buffer) *slog.Logger {
+	t.Helper()
+	var mu sync.Mutex
+	var dup []string
+	t.Cleanup(func() {
+		mu.Lock()
+		defer mu.Unlock()
+		if len(dup) > 0 {
+			t.Errorf("log records carry an \"event\" attribute (the message is the event): %v", dup)
+		}
+	})
+	return slog.New(slog.NewJSONHandler(logs, &slog.HandlerOptions{
+		ReplaceAttr: func(groups []string, a slog.Attr) slog.Attr {
+			if len(groups) > 0 {
+				return a
+			}
+			switch a.Key {
+			case "event":
+				mu.Lock()
+				dup = append(dup, a.Value.String())
+				mu.Unlock()
+			case slog.MessageKey:
+				a.Key = "event"
+			}
+			return a
+		},
+	}))
+}
+
 func newHarness(t *testing.T) *harness {
 	t.Helper()
 	store := newFakeStore()
 	logs := &bytes.Buffer{}
-	logger := slog.New(slog.NewJSONHandler(logs, nil))
+	logger := newTestLogger(t, logs)
 	return &harness{t: t, store: store, logs: logs, h: NewPublic(PublicConfig{Store: store, Logger: logger})}
 }
 
