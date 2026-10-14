@@ -1,0 +1,435 @@
+// Owner: Fića.
+//
+// runner.go selects the scenarios, checks every --param against what they
+// declare, and runs them one at a time, each under its budget (spec File
+// 01 §26.1: 90 s for a usual scenario; the MDL campaigns get the suite
+// budget, CLAUDE.md §10-K14). The runner, not the scenario, owns the
+// harness.Case: it always runs Case.Cleanup (failpoints deleted, processes
+// killed, trace written, only this run's directory removed), after a pass,
+// a failure, a panic, a timeout and an interrupt (spec §29, "Zajednička
+// pravila"; CLAUDE.md §10-K9). A scenario that overruns its budget fails;
+// its context is cancelled and its processes are killed, and if it still
+// does not return within the grace period it is abandoned and the suite
+// goes on.
+
+package main
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"runtime/debug"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+
+	"dlsm/test/harness"
+	"dlsm/test/scenarios"
+)
+
+// run is main without the process: it returns the exit status.
+func run(ctx context.Context, args []string, stdout, stderr io.Writer, registry []scenarios.Scenario, def options) int {
+	if err := scenarios.Validate(registry); err != nil {
+		fmt.Fprintf(stderr, "dlsm-tests: invalid scenario registry: %v\n", err)
+		return 2
+	}
+	inv, err := parseArgs(args, def, stderr)
+	if errors.Is(err, flag.ErrHelp) {
+		return 0
+	}
+	if err != nil {
+		fmt.Fprintf(stderr, "dlsm-tests: %v\n", err)
+		return 2
+	}
+	if inv.List {
+		for _, s := range registry {
+			fmt.Fprintln(stdout, s.ID)
+		}
+		return 0
+	}
+	r := &runner{
+		ctx:           ctx,
+		inv:           inv,
+		registry:      registry,
+		stdout:        stdout,
+		stderr:        stderr,
+		artifactsRoot: filepath.Join(inv.Opts.ReportsDir, "artifacts"),
+		path:          reportPath(inv.Opts.ReportsDir, inv.Seed),
+	}
+	return r.execute(args)
+}
+
+type runner struct {
+	ctx           context.Context
+	inv           invocation
+	registry      []scenarios.Scenario
+	stdout        io.Writer
+	stderr        io.Writer
+	artifactsRoot string
+	path          string
+	report        *Report
+	writeErr      error
+}
+
+// plan is one selected ID.
+type plan struct {
+	id     string
+	sc     scenarios.Scenario
+	known  bool
+	params scenarios.Params
+}
+
+func (r *runner) execute(args []string) int {
+	seed := harness.FormatSeed(r.inv.Seed)
+	ids := slices.Clone(r.inv.Cases)
+	if len(ids) == 0 {
+		for _, s := range r.registry {
+			ids = append(ids, s.ID)
+		}
+	}
+	plans, errs := r.plan(ids)
+
+	r.report = &Report{
+		SchemaVersion:   1,
+		Suite:           Suite,
+		Seed:            seed,
+		RunID:           r.inv.Opts.RunID,
+		SelectedCaseIDs: ids,
+		Configuration: RunConfig{
+			Arguments:          append([]string{}, args...),
+			WorkRoot:           r.inv.Opts.WorkRoot,
+			ReportsDir:         r.inv.Opts.ReportsDir,
+			ArtifactsRoot:      r.artifactsRoot,
+			DlsmBinary:         r.inv.Opts.DlsmBinary,
+			ConfigTemplate:     r.inv.Opts.ConfigTemplate,
+			ParameterOverrides: append([]string{}, r.inv.Params...),
+			PCGStream:          "0x" + strconv.FormatUint(harness.PCGStream, 16),
+		},
+		Cases: make([]CaseResult, len(plans)),
+	}
+	for i, p := range plans {
+		r.report.Cases[i] = r.newResult(p)
+		r.report.Cases[i].Phase = PhaseNotRun
+		r.report.Cases[i].Diagnostic = "the runner ended before this scenario ran"
+	}
+
+	if len(errs) > 0 {
+		for _, e := range errs {
+			fmt.Fprintf(r.stderr, "dlsm-tests: %s\n", e)
+		}
+		for i, p := range plans {
+			res := &r.report.Cases[i]
+			if !p.known {
+				res.Phase = PhaseSelection
+				res.Diagnostic = "unknown scenario ID; ./dbctl test " + Suite + " --list prints the 33 IDs"
+				continue
+			}
+			res.Phase = PhaseConfiguration
+			res.Diagnostic = "invocation rejected before any scenario ran: " + strings.Join(errs, "; ")
+			res.ArtifactPaths = r.stubTrace(p.id, res.Diagnostic)
+			res.Configuration = r.caseConfig(p)
+		}
+		r.writeReport()
+		return 2
+	}
+	r.writeReport()
+
+	if err := checkWorkRoot(r.inv.Opts.WorkRoot); err != nil {
+		fmt.Fprintf(r.stderr, "dlsm-tests: %v\n", err)
+		for i, p := range plans {
+			res := &r.report.Cases[i]
+			res.Phase = PhaseSetup
+			res.Diagnostic = err.Error()
+			res.ArtifactPaths = r.stubTrace(p.id, err.Error())
+			res.Configuration = r.caseConfig(p)
+		}
+		r.writeReport()
+		return r.exitCode()
+	}
+
+	for i, p := range plans {
+		if r.ctx.Err() != nil {
+			res := &r.report.Cases[i]
+			res.Diagnostic = "the runner was interrupted before this scenario ran"
+			res.ArtifactPaths = r.stubTrace(p.id, res.Diagnostic)
+			res.Configuration = r.caseConfig(p)
+			continue
+		}
+		res := r.runCase(p)
+		r.report.Cases[i] = res
+		phase := ""
+		if res.Status != StatusPassed {
+			phase = res.Phase
+		}
+		fmt.Fprintf(r.stdout, "%-12s %-6s %8dms %s\n", res.ID, res.Status, res.DurationMs, phase)
+		r.writeReport()
+	}
+	r.writeReport()
+	s := r.report.Summary
+	fmt.Fprintf(r.stdout, "report %s: %d passed, %d failed, %d skipped\n", r.path, s.Passed, s.Failed, s.Skipped)
+	return r.exitCode()
+}
+
+func (r *runner) exitCode() int {
+	switch {
+	case r.writeErr != nil:
+		return 2
+	case r.report.allPassed():
+		return 0
+	default:
+		return 1
+	}
+}
+
+func (r *runner) writeReport() {
+	if err := r.report.write(r.path); err != nil {
+		fmt.Fprintf(r.stderr, "dlsm-tests: %v\n", err)
+		r.writeErr = err
+	}
+}
+
+// plan resolves the selection and the parameters. A parameter is either
+// "name=value", applied to every selected scenario that declares name,
+// or "ID.name=value" for one selected scenario. Every error is collected,
+// and none of them lets a scenario run.
+func (r *runner) plan(ids []string) ([]plan, []string) {
+	var errs []string
+	plans := make([]plan, len(ids))
+	index := map[string]int{}
+	for i, id := range ids {
+		sc, ok := scenarios.Lookup(r.registry, id)
+		plans[i] = plan{id: id, sc: sc, known: ok}
+		index[id] = i
+		if !ok {
+			errs = append(errs, fmt.Sprintf("unknown scenario ID %q (see --list)", id))
+		}
+	}
+	overrides := map[string]map[string]string{}
+	add := func(raw, id, name, value string) {
+		if overrides[id] == nil {
+			overrides[id] = map[string]string{}
+		}
+		if _, dup := overrides[id][name]; dup {
+			errs = append(errs, fmt.Sprintf("--param %q: %s.%s is given twice", raw, id, name))
+			return
+		}
+		overrides[id][name] = value
+	}
+	for _, raw := range r.inv.Params {
+		key, value, ok := strings.Cut(raw, "=")
+		if !ok || key == "" {
+			errs = append(errs, fmt.Sprintf("--param %q: expected [ID.]name=value", raw))
+			continue
+		}
+		if id, name, scoped := strings.Cut(key, "."); scoped {
+			if _, sel := index[id]; !sel {
+				errs = append(errs, fmt.Sprintf("--param %q: scenario %s is not selected", raw, id))
+				continue
+			}
+			add(raw, id, name, value)
+			continue
+		}
+		applied := false
+		for _, p := range plans {
+			if p.known && slices.ContainsFunc(p.sc.Params, func(s scenarios.ParamSpec) bool { return s.Name == key }) {
+				add(raw, p.id, key, value)
+				applied = true
+			}
+		}
+		if !applied {
+			errs = append(errs, fmt.Sprintf("--param %q: no selected scenario declares parameter %q", raw, key))
+		}
+	}
+	for i, p := range plans {
+		if !p.known {
+			continue
+		}
+		params, err := scenarios.ResolveParams(p.sc.Params, overrides[p.id])
+		if err != nil {
+			errs = append(errs, fmt.Sprintf("%s: %v", p.id, err))
+			params, _ = scenarios.ResolveParams(p.sc.Params, nil) // defaults for the report
+		}
+		plans[i].params = params
+	}
+	return plans, errs
+}
+
+// newResult is the entry of p before it runs.
+func (r *runner) newResult(p plan) CaseResult {
+	res := CaseResult{
+		ID:            p.id,
+		Status:        StatusFailed,
+		Seed:          harness.FormatSeed(r.inv.Seed),
+		ArtifactPaths: []string{},
+		Parameters:    map[string]string{},
+	}
+	if p.known {
+		res.Title = p.sc.Title
+		res.Owner = p.sc.Owner
+		res.BudgetMs = p.sc.EffectiveBudget().Milliseconds()
+		res.Parameters = p.params.Values()
+	}
+	return res
+}
+
+func (r *runner) caseConfig(p plan) *CaseConfig {
+	values := p.params.Values()
+	return &CaseConfig{
+		Seed:           harness.FormatSeed(r.inv.Seed),
+		RunID:          r.inv.Opts.RunID,
+		BudgetMs:       p.sc.EffectiveBudget().Milliseconds(),
+		Parameters:     values,
+		WorkDir:        filepath.Join(r.inv.Opts.WorkRoot, r.inv.Opts.RunID, p.id),
+		DlsmBinary:     r.inv.Opts.DlsmBinary,
+		ConfigTemplate: r.inv.Opts.ConfigTemplate,
+		Reproduce:      reproduceCommand(p.id, r.inv.Seed, values),
+	}
+}
+
+// stubTrace writes a trace with one note for a scenario that never got a
+// harness.Case, so its artifactPaths still name a trace.
+func (r *runner) stubTrace(id, note string) []string {
+	path := filepath.Join(r.artifactsRoot, id, "trace.json")
+	t := harness.NewTrace(id, r.inv.Seed, r.inv.Opts.RunID)
+	t.Note("", note)
+	if err := t.WriteFile(path); err != nil {
+		fmt.Fprintf(r.stderr, "dlsm-tests: %s: %v\n", id, err)
+		return []string{}
+	}
+	return []string{path}
+}
+
+// checkWorkRoot requires the work root to exist already: ./dbctl test
+// mounts the per-run volume there, and the runner never creates it, so a
+// missing mount cannot put scenario data into the container layer.
+func checkWorkRoot(dir string) error {
+	fi, err := os.Stat(dir)
+	if err != nil {
+		return fmt.Errorf("work root %s is missing; it must be the mounted per-run volume (./dbctl test mounts it): %w", dir, err)
+	}
+	if !fi.IsDir() {
+		return fmt.Errorf("work root %s is not a directory", dir)
+	}
+	return nil
+}
+
+// panicError carries a scenario panic out of its goroutine.
+type panicError struct{ value any }
+
+func (p *panicError) Error() string { return fmt.Sprintf("panic: %v", p.value) }
+
+// runCase runs one known scenario and always cleans up after it.
+func (r *runner) runCase(p plan) (res CaseResult) {
+	start := time.Now()
+	res = r.newResult(p)
+	defer func() { res.DurationMs = time.Since(start).Milliseconds() }()
+	fail := func(phase, diagnostic string, prog scenarios.Progress) {
+		res.Status = StatusFailed
+		res.Phase = phase
+		res.Diagnostic = diagnostic
+		res.LastPassedOracle = prog.LastPassedOracle
+		if len(prog.IDs) > 0 {
+			res.RelevantIDs = prog.IDs
+		}
+		res.OperationIndex = prog.OperationIndex
+		if len(prog.Model) > 0 {
+			res.LastAcceptedModel = prog.Model
+		}
+		res.Configuration = r.caseConfig(p)
+	}
+
+	c, err := harness.NewCase(harness.CaseConfig{
+		CaseID:         p.id,
+		Seed:           r.inv.Seed,
+		RunID:          r.inv.Opts.RunID,
+		WorkRoot:       r.inv.Opts.WorkRoot,
+		ArtifactsRoot:  r.artifactsRoot,
+		DlsmBinary:     r.inv.Opts.DlsmBinary,
+		ConfigTemplate: r.inv.Opts.ConfigTemplate,
+	})
+	if err != nil {
+		res.ArtifactPaths = r.stubTrace(p.id, "setup failed: "+err.Error())
+		fail(PhaseSetup, err.Error(), scenarios.Progress{})
+		return res
+	}
+	budget := p.sc.EffectiveBudget()
+	env := scenarios.NewEnv(c, r.inv.Seed, p.params)
+	c.Trace.Note("", fmt.Sprintf("scenario %s seed %s run %s budget %s", p.id, harness.FormatSeed(r.inv.Seed), r.inv.Opts.RunID, budget))
+
+	ctx, cancel := context.WithTimeout(r.ctx, budget)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		defer func() {
+			if v := recover(); v != nil {
+				_, _ = c.SaveArtifact("panic.txt", debug.Stack())
+				done <- &panicError{value: v}
+			}
+		}()
+		done <- p.sc.Run(ctx, env)
+	}()
+
+	var runErr error
+	returned := false
+	select {
+	case runErr = <-done:
+		returned = true
+	case <-ctx.Done():
+	}
+	budgetOver := errors.Is(ctx.Err(), context.DeadlineExceeded) && r.ctx.Err() == nil
+	timedOut := budgetOver && (!returned || runErr != nil)
+	interrupted := r.ctx.Err() != nil && (!returned || runErr != nil)
+	cancel()
+
+	cleanupErr := c.Cleanup(context.Background())
+	abandoned := false
+	if !returned {
+		select {
+		case runErr = <-done:
+			_, _ = c.WriteTrace() // events added after the cleanup
+		case <-time.After(r.inv.Opts.Grace):
+			abandoned = true
+		}
+	}
+	res.ArtifactPaths = c.ArtifactPaths()
+	prog := env.Progress()
+
+	var f *scenarios.Failure
+	var pe *panicError
+	switch {
+	case timedOut:
+		fail(prog.Phase, fmt.Sprintf("budget of %s exceeded in phase %q", budget, prog.Phase), prog)
+		res.TimedOut = true
+	case interrupted:
+		fail(prog.Phase, fmt.Sprintf("runner interrupted in phase %q", prog.Phase), prog)
+	case errors.Is(runErr, scenarios.ErrNotImplemented):
+		fail(PhaseNotImplemented, fmt.Sprintf("%s is not implemented yet (owner: %s)", p.id, p.sc.Owner), prog)
+	case errors.As(runErr, &pe):
+		fail(prog.Phase, pe.Error()+" (stack in panic.txt)", prog)
+	case errors.As(runErr, &f):
+		phase := f.Phase
+		if phase == "" {
+			phase = prog.Phase
+		}
+		fail(phase, f.Diagnostic, prog)
+	case runErr != nil:
+		fail(prog.Phase, runErr.Error(), prog)
+	case cleanupErr != nil:
+		fail(PhaseCleanup, "cleanup: "+cleanupErr.Error(), prog)
+		cleanupErr = nil
+	default:
+		res.Status = StatusPassed
+	}
+	if cleanupErr != nil {
+		res.Diagnostic += "; cleanup: " + cleanupErr.Error()
+	}
+	if abandoned {
+		res.Diagnostic += fmt.Sprintf("; the scenario did not return within %s after cleanup and was abandoned", r.inv.Opts.Grace)
+	}
+	return res
+}

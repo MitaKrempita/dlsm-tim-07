@@ -1,16 +1,32 @@
-// Command dlsm-tests runs the Checkpoint 1 scenarios and writes
-// reports/checkpoint-1-<seed>.json.
+// Command dlsm-tests lists and runs the Checkpoint 1 scenarios and writes
+// reports/checkpoint-1-<seed>.json (spec §32; spec File 01 §24.2, §25.3).
 //
-// Owner: Fića. The runner is not implemented yet; this entry point exists
-// so the student-tests image builds.
+// Owner: Fića.
+//
+//	dlsm-tests checkpoint-1 --list
+//	dlsm-tests checkpoint-1 --seed N [--case ID]... [--param [ID.]name=value]...
+//
+// It runs inside the student-tests image, where ./dbctl test mounts a
+// fresh volume at the work root and ./reports at /work/reports. Exit
+// status: 0 only when every selected scenario PASSED; 1 when a run ended
+// with a scenario not PASSED; 2 for an invalid invocation or a report that
+// could not be written. Whenever the seed is valid the report is written
+// before the exit, also when the invocation is rejected or the setup
+// fails (spec File 01 §25.3).
 package main
 
 import (
-	"fmt"
+	"context"
 	"os"
+	"os/signal"
+	"syscall"
+
+	"dlsm/test/scenarios"
 )
 
 func main() {
-	fmt.Fprintln(os.Stderr, "dlsm-tests: not implemented yet")
-	os.Exit(1)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	code := run(ctx, os.Args[1:], os.Stdout, os.Stderr, scenarios.All(), defaultOptions())
+	stop()
+	os.Exit(code)
 }
