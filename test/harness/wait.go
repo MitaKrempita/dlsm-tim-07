@@ -70,7 +70,9 @@ func poll(ctx context.Context, c *Client, rt Runtime, what, target string, check
 		pollCtx, pollCancel := context.WithTimeout(ctx, pollCallTimeout)
 		done, last, err := check(pollCtx)
 		pollCancel()
-		if last != "" {
+		// A poll cut short by the wait's own deadline says nothing about
+		// the server; keep the last state actually observed.
+		if last != "" && ctx.Err() == nil {
 			detail = last
 		}
 		if err != nil {

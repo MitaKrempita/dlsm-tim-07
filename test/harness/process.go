@@ -279,12 +279,19 @@ func (p *ChildProcess) Kill() error {
 	if p.cmd == nil || isClosed(p.done) {
 		return nil
 	}
+	err := p.cmd.Process.Kill()
+	if errors.Is(err, os.ErrProcessDone) {
+		// The process ended on its own (e.g. a CRASH failpoint) and was
+		// already waited for: no signal was sent, so the exit must not
+		// claim the harness killed it.
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("harness: kill %s: %w", p.cfg.Name, err)
+	}
 	p.killed = true
 	p.cfg.Trace.add(Event{Kind: EventProcessKill, Subcase: p.cfg.Subcase,
 		Process: &ProcessEvent{Name: p.cfg.Name, Start: p.starts, PID: p.cmd.Process.Pid}})
-	if err := p.cmd.Process.Kill(); err != nil && !errors.Is(err, os.ErrProcessDone) {
-		return fmt.Errorf("harness: kill %s: %w", p.cfg.Name, err)
-	}
 	return nil
 }
 
