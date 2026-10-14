@@ -18,7 +18,9 @@ services:
     environment:
       TEST_MODE: "true"
       MEMTABLE_MAX_BYTES: "${MEMTABLE_MAX_BYTES:-1048576}"
-      DLSM_TEST_BOOTSTRAP_FAILPOINTS_B64: "${DLSM_TEST_BOOTSTRAP_FAILPOINTS_B64:-}"
+      # Optional (spec CP1 §26.3). Passed through only when set in the calling
+      # shell; no empty default, so an unset variable stays absent.
+      DLSM_TEST_BOOTSTRAP_FAILPOINTS_B64:
     volumes:
       - standalone-data:/var/lib/dlsm
     ports:
