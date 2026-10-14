@@ -223,6 +223,44 @@ func TestChildProcessExitCodeEndsWaitAtOnce(t *testing.T) {
 	}
 }
 
+func TestNewNodeRejectsDuplicateNameInSubcase(t *testing.T) {
+	c := newTestCase(t, "CP1-TEST-010")
+	sub, err := c.Subcase("main")
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, err := c.NewNode(sub, "node", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	configPath := filepath.Join(sub.ArtifactDir, "node.cluster.json")
+	before, err := os.ReadFile(configPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.NewNode(sub, "node", ""); err == nil {
+		t.Fatal("second node with the same name in one subcase was accepted")
+	}
+	after, err := os.ReadFile(configPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(before) != string(after) {
+		t.Fatal("rejected node overwrote the config of the first node")
+	}
+	if pub, adm := first.Ports(); !strings.Contains(string(after), strconv.Itoa(pub)) || !strings.Contains(string(after), strconv.Itoa(adm)) {
+		t.Fatal("config on disk does not match the first node's ports")
+	}
+	// The same name is free in another subcase (its own artifact directory).
+	other, err := c.Subcase("other")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.NewNode(other, "node", ""); err != nil {
+		t.Fatalf("same name in another subcase: %v", err)
+	}
+}
+
 func TestSecondProcessOwnPortsFailsOnLock(t *testing.T) {
 	ctx := testCtx(t)
 	c := newTestCase(t, "CP1-TEST-004")

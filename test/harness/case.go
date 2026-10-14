@@ -94,6 +94,8 @@ type Subcase struct {
 	Dir         string // work directory of the subcase
 	DataDir     string // empty data directory for its first instance
 	ArtifactDir string
+
+	nodeNames map[string]bool // guarded by c.mu
 }
 
 // NewCase validates cfg and creates the case's work directory, which must
@@ -244,11 +246,23 @@ func (c *Case) WriteTrace() (string, error) {
 
 // NewNode creates an instance named name in subcase s over dataDir ("" is
 // s.DataDir). A second instance over the same directory gets its own ports
-// and config (MDL-002 startup guard).
+// and config (MDL-002 startup guard). A name can be used once per subcase:
+// its config and logs live in the subcase's artifact directory, so a
+// second node of the same name would overwrite them.
 func (c *Case) NewNode(s *Subcase, name, dataDir string) (*ChildProcess, error) {
 	if !validName(name) {
 		return nil, fmt.Errorf("harness: invalid node name %q", name)
 	}
+	c.mu.Lock()
+	if s.nodeNames[name] {
+		c.mu.Unlock()
+		return nil, fmt.Errorf("harness: node %q exists in subcase %q", name, s.Name)
+	}
+	if s.nodeNames == nil {
+		s.nodeNames = map[string]bool{}
+	}
+	s.nodeNames[name] = true // reserved before any file is written
+	c.mu.Unlock()
 	if dataDir == "" {
 		dataDir = s.DataDir
 	}
@@ -268,6 +282,9 @@ func (c *Case) NewNode(s *Subcase, name, dataDir string) (*ChildProcess, error) 
 		Gate:           c.gate,
 	})
 	if err != nil {
+		c.mu.Lock()
+		delete(s.nodeNames, name)
+		c.mu.Unlock()
 		return nil, err
 	}
 	c.mu.Lock()
