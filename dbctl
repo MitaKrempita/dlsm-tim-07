@@ -11,19 +11,43 @@ set -eu
 
 cd "$(dirname "$0")"
 
+# The project is always "dlsm" (the "name:" in docker-compose.yml) with the
+# profiles dbctl passes explicitly: reset and inspect address the standalone
+# volume by its fixed name, so an inherited project name, file list or
+# profile set must not redirect them to another project.
+unset COMPOSE_PROJECT_NAME COMPOSE_FILE COMPOSE_PROFILES
+
+standalone_image=dlsm-standalone:local
+# Compose names a declared volume <project>_<volume>.
+standalone_volume=dlsm_standalone-data
+# Readiness budget for the standalone profile (spec File 01 §26.1).
+up_wait_seconds=20
+# dbctl's own failure in inspect (Docker, snapshot, unpause), distinct from
+# the inspector's 0..3 (DESIGN.md, "dbctl, Docker i Compose").
+inspect_infra_status=4
+
 compose() {
 	docker compose "$@"
+}
+
+# compose_all addresses every service of the project, whatever its profile.
+compose_all() {
+	compose --profile standalone --profile tests "$@"
 }
 
 usage() {
 	cat >&2 <<'EOF'
 usage: ./dbctl <command>
   build                   build all images without starting services
-  up standalone           start the standalone profile and wait for readiness
-  down                    stop containers, keep volumes
-  reset                   stop and remove project volumes and temporary reports
-  status                  machine-readable service status
-  logs                    print service logs
+  up standalone           start the standalone profile and wait until /health/ready
+                          is 200 (at most 20 s); builds the image only if it is missing
+  down                    stop and remove containers of every profile, keep volumes
+  reset                   down, then remove project volumes and every file in reports/
+                          that git does not track
+  status                  one JSON object per project container (docker compose ps),
+                          nothing when none exists; exit 0 whether or not it runs
+  logs [compose logs options]
+                          print service logs, e.g. ./dbctl logs -f standalone
   test checkpoint-1 ...   run the scenario suite (--list | --seed N | --case ID --seed N)
                           [--param [ID.]name=value]... overrides a scenario parameter default;
                           writes reports/checkpoint-1-<seed>.json
@@ -31,13 +55,117 @@ usage: ./dbctl <command>
   inspect wal             classify and decode the standalone WAL segments
   inspect sstable <file-or-tableId>
                           check and decode one standalone SSTable
+                          inspect reads a stopped service's volume read-only, or a copy
+                          taken while the running service is paused; exit status is the
+                          inspector's (0 VALID/TORN_TAIL, 1 CORRUPT or missing, 2 usage,
+                          3 not implemented), 4 when dbctl itself fails
   check                   gofmt -l, go vet, go test -race in the Dockerfile's Go image
 EOF
 }
 
-not_implemented() {
-	echo "dbctl: '$1' is not implemented yet" >&2
-	exit 2
+# new_run_id prints <UTC time>-<8 hex from /dev/urandom>, the ID that names
+# the Docker resources of one test run or inspect snapshot.
+new_run_id() {
+	stamp=$(date -u +%Y%m%dt%H%M%S)
+	rnd=$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')
+	if [ -z "$rnd" ]; then
+		echo "dbctl: cannot read /dev/urandom for a run ID" >&2
+		return 1
+	fi
+	echo "$stamp-$rnd"
+}
+
+# ensure_standalone_image builds the standalone image only when it does not
+# exist, so "up" and "inspect" work from a clean checkout without "build"
+# but never rebuild behind the caller's back (team choice, DESIGN.md).
+ensure_standalone_image() {
+	if ! docker image inspect "$standalone_image" >/dev/null 2>&1; then
+		echo "dbctl: image $standalone_image is missing, building it" >&2
+		compose --profile standalone build standalone >&2
+	fi
+}
+
+# standalone_container prints the ID of the project's standalone container,
+# running or not, or nothing when there is none.
+standalone_container() {
+	compose --profile standalone ps --all --quiet standalone
+}
+
+# up_standalone starts the profile and waits for the image HEALTHCHECK
+# ("dlsm healthcheck": /health/ready returns 200) through Docker. No sleep:
+# compose polls the container health and stops early when it exits. On
+# failure the container is left as it is for status and logs.
+up_standalone() {
+	ensure_standalone_image
+	if compose --profile standalone up --detach --no-build --pull never \
+		--wait --wait-timeout "$up_wait_seconds" standalone; then
+		return 0
+	fi
+	echo "dbctl: standalone did not become ready (budget ${up_wait_seconds} s)" >&2
+	cid=$(standalone_container) || cid=
+	if [ -n "$cid" ]; then
+		# Container state, health and the last probes (Docker keeps five).
+		docker inspect --format \
+			'state={{.State.Status}} exitCode={{.State.ExitCode}} health={{if .State.Health}}{{.State.Health.Status}}{{range .State.Health.Log}}{{println}}probe exit={{.ExitCode}} output={{printf "%q" .Output}}{{end}}{{else}}none{{end}}' \
+			"$cid" >&2 || true
+	fi
+	echo "dbctl: last standalone logs:" >&2
+	compose --profile standalone logs --no-color --tail 50 standalone >&2 || true
+	exit 1
+}
+
+# reset_project removes the project's containers and volumes and the
+# untracked files in reports/. Only resources with dlsm labels are touched.
+reset_project() {
+	reset_status=0
+	compose_all down --volumes --remove-orphans
+	# Leftovers that "down" does not know: per-run test volumes, inspect
+	# copies of an interrupted dbctl, and any other volume of project dlsm.
+	for filter in dlsm.test-run dlsm.inspect-copy com.docker.compose.project=dlsm; do
+		for vol in $(docker volume ls --quiet --filter "label=$filter"); do
+			if ! docker volume rm "$vol" >/dev/null; then
+				echo "dbctl: could not remove volume $vol" >&2
+				reset_status=1
+			fi
+		done
+	done
+	clean_reports || reset_status=1
+	return "$reset_status"
+}
+
+# clean_reports deletes everything under reports/ that git does not track;
+# tracked files (.gitkeep, a final report added with git add -f) stay. A
+# short-lived container of the project image deletes them, because on a
+# Linux host the runner container creates reports/artifacts as root.
+clean_reports() {
+	if ! untracked=$(git ls-files --others --directory -- reports/); then
+		echo "dbctl: git cannot list reports/; nothing deleted there" >&2
+		return 1
+	fi
+	if [ -z "$untracked" ]; then
+		return 0
+	fi
+	# Unquoted names, so a tracked name with non-ASCII bytes still matches.
+	if ! tracked=$(git -c core.quotePath=false ls-files -- reports/); then
+		echo "dbctl: git cannot list reports/; nothing deleted there" >&2
+		return 1
+	fi
+	keep=$(printf '%s\n' "$tracked" | sed 's|^reports/||')
+	ensure_standalone_image
+	printf '%s\n' "$keep" | docker run --rm --interactive --network none --no-healthcheck \
+		--mount "type=bind,source=$PWD/reports,target=/reports" \
+		--entrypoint /bin/sh "$standalone_image" -euc '
+			cat > /tmp/keep
+			cd /reports
+			find . -mindepth 1 ! -type d -exec sh -c "
+				for p do
+					if ! grep -Fxq -e \"\${p#./}\" /tmp/keep; then
+						rm -f -- \"\$p\"
+					fi
+				done
+			" sh {} +
+			find . -mindepth 1 -type d -empty -delete
+		'
 }
 
 # run_tests runs dlsm-tests in the student-tests image (spec File 01 §25.2).
@@ -50,13 +178,7 @@ not_implemented() {
 # delete only resources with the run's generated ID). The runner's exit
 # status is passed on unchanged. No Docker socket is mounted (File 01 §26.2).
 run_tests() {
-	stamp=$(date -u +%Y%m%dt%H%M%S)
-	rnd=$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')
-	if [ -z "$rnd" ]; then
-		echo "dbctl: cannot read /dev/urandom for a run ID" >&2
-		exit 1
-	fi
-	test_run_id="$stamp-$rnd"
+	test_run_id=$(new_run_id)
 	test_volume="dlsm-tests-$test_run_id"
 	test_container="dlsm-tests-$test_run_id"
 
@@ -83,6 +205,122 @@ cleanup_test_run() {
 	fi
 }
 
+# run_inspector runs "dlsm inspect" in a short-lived container of the
+# project image over volume $1 mounted read-only at /var/lib/dlsm; the
+# remaining arguments are the inspector's. Its exit status is returned
+# unchanged (docker run itself fails with 125..127).
+run_inspector() {
+	inspect_source=$1
+	shift
+	inspect_kind=$1
+	shift
+	docker run --rm --network none --no-healthcheck \
+		--mount "type=volume,source=$inspect_source,target=/var/lib/dlsm,readonly" \
+		"$standalone_image" inspect "$inspect_kind" --data-dir=/var/lib/dlsm "$@"
+}
+
+# inspect_standalone implements "dbctl inspect" (spec CP1 §25, DESIGN.md
+# "dbctl, Docker i Compose"). It never writes the standalone volume and never
+# stops or restarts the service: a stopped service's volume is mounted
+# read-only; a running service is paused, its volume is copied read-only into
+# a fresh labelled volume, the service is unpaused (always, also when the
+# copy fails or dbctl is interrupted), and the inspector reads the copy,
+# which is then removed.
+inspect_standalone() {
+	if [ "$#" -eq 0 ]; then
+		usage
+		exit 2
+	fi
+	case "$1" in
+		manifest|wal|sstable) ;;
+		*)
+			usage
+			exit 2
+			;;
+	esac
+	if ! docker volume inspect "$standalone_volume" >/dev/null 2>&1; then
+		echo "dbctl: volume $standalone_volume does not exist; start the standalone profile first" >&2
+		exit 1
+	fi
+	ensure_standalone_image || exit "$inspect_infra_status"
+	cid=$(standalone_container) || exit "$inspect_infra_status"
+	state=none
+	if [ -n "$cid" ]; then
+		state=$(docker inspect --format '{{.State.Status}}' "$cid") || exit "$inspect_infra_status"
+	fi
+	case "$state" in
+		running|paused) ;;
+		restarting)
+			echo "dbctl: standalone is restarting; try again when it is running or stopped" >&2
+			exit "$inspect_infra_status"
+			;;
+		*)
+			# created, exited, dead or no container: no process uses the volume.
+			inspect_status=0
+			run_inspector "$standalone_volume" "$@" || inspect_status=$?
+			exit "$inspect_status"
+			;;
+	esac
+
+	inspect_id=$(new_run_id) || exit "$inspect_infra_status"
+	inspect_copy="dlsm-inspect-$inspect_id"
+	paused_by_us=0
+	# The traps come first, so an interrupt at any later point removes the
+	# copy and undoes the pause. The shell runs a trap only after the
+	# foreground command returns, so an interrupted copy finishes first.
+	trap 'inspect_status=$?; cleanup_inspect; exit "$inspect_status"' EXIT
+	trap 'exit 130' INT
+	trap 'exit 143' TERM
+	docker volume create --label "dlsm.inspect-copy=$inspect_id" "$inspect_copy" >/dev/null ||
+		exit "$inspect_infra_status"
+
+	# A service someone else paused (e.g. a test) stays paused: dbctl only
+	# undoes its own pause. The flag is set before the call, because a signal
+	# that arrives while compose is still returning runs the trap after the
+	# container is already paused.
+	if [ "$state" = running ]; then
+		paused_by_us=1
+		compose --profile standalone pause standalone >/dev/null || exit "$inspect_infra_status"
+	fi
+	copy_status=0
+	docker run --rm --network none --no-healthcheck \
+		--mount "type=volume,source=$standalone_volume,target=/src,readonly" \
+		--mount "type=volume,source=$inspect_copy,target=/dst" \
+		--entrypoint /bin/cp "$standalone_image" -a /src/. /dst/ || copy_status=$?
+	unpause_standalone || exit "$inspect_infra_status"
+	if [ "$copy_status" -ne 0 ]; then
+		echo "dbctl: copying $standalone_volume failed" >&2
+		exit "$inspect_infra_status"
+	fi
+	inspect_status=0
+	run_inspector "$inspect_copy" "$@" || inspect_status=$?
+	exit "$inspect_status"
+}
+
+# unpause_standalone undoes dbctl's own pause, at most once. A container
+# that is not paused (the pause failed, or it is already undone) needs
+# nothing.
+unpause_standalone() {
+	if [ "$paused_by_us" -ne 1 ]; then
+		return 0
+	fi
+	now=$(docker inspect --format '{{.State.Status}}' "$cid" 2>/dev/null) || now=gone
+	if [ "$now" = paused ] &&
+		! compose --profile standalone unpause standalone >/dev/null; then
+		echo "dbctl: could not unpause standalone; run: docker compose --profile standalone unpause standalone" >&2
+		return 1
+	fi
+	paused_by_us=0
+}
+
+cleanup_inspect() {
+	unpause_standalone || inspect_status=$inspect_infra_status
+	if docker volume inspect "$inspect_copy" >/dev/null 2>&1 &&
+		! docker volume rm "$inspect_copy" >/dev/null; then
+		echo "dbctl: could not remove volume $inspect_copy" >&2
+	fi
+}
+
 if [ "$#" -eq 0 ]; then
 	usage
 	exit 2
@@ -93,7 +331,7 @@ shift
 
 case "$cmd" in
 	build)
-		compose --profile standalone --profile tests build
+		compose_all build
 		;;
 	check)
 		# Linux and Go 1.26.5 from the same tag@digest as the Dockerfile build
@@ -122,8 +360,52 @@ case "$cmd" in
 	test)
 		run_tests "$@"
 		;;
-	up|down|reset|status|logs|inspect)
-		not_implemented "$cmd"
+	up)
+		if [ "$#" -ne 1 ]; then
+			usage
+			exit 2
+		fi
+		case "$1" in
+			standalone)
+				up_standalone
+				;;
+			cluster)
+				echo "dbctl: the cluster profile does not exist in checkpoint 1" >&2
+				exit 2
+				;;
+			*)
+				usage
+				exit 2
+				;;
+		esac
+		;;
+	down)
+		if [ "$#" -ne 0 ]; then
+			usage
+			exit 2
+		fi
+		# Never --volumes: the volume is the database (spec File 01 §23.1).
+		compose_all down --remove-orphans
+		;;
+	reset)
+		if [ "$#" -ne 0 ]; then
+			usage
+			exit 2
+		fi
+		reset_project
+		;;
+	status)
+		if [ "$#" -ne 0 ]; then
+			usage
+			exit 2
+		fi
+		compose_all ps --all --format json
+		;;
+	logs)
+		compose_all logs "$@"
+		;;
+	inspect)
+		inspect_standalone "$@"
 		;;
 	*)
 		usage
