@@ -73,13 +73,16 @@ type ChildProcess struct {
 	publicPort int
 	adminPort  int
 
-	mu      sync.Mutex
-	cmd     *exec.Cmd
-	done    chan struct{}
-	exit    Exit
-	starts  int
-	killed  bool
-	release func()
+	mu     sync.Mutex
+	cmd    *exec.Cmd
+	done   chan struct{}
+	exit   Exit
+	starts int
+	killed bool
+
+	// beforeWait, if set, runs in reap before the process is waited for.
+	// Tests use it to hold an exited child unreaped while Kill runs.
+	beforeWait func()
 }
 
 var closedChan = func() chan struct{} {
@@ -247,7 +250,6 @@ func (p *ChildProcess) Start(ctx context.Context, opts StartOptions) error {
 	p.starts = start
 	p.cmd = cmd
 	p.killed = false
-	p.release = release
 	done := make(chan struct{})
 	p.done = done
 	if p.cfg.OnArtifact != nil {
@@ -266,16 +268,25 @@ func (p *ChildProcess) Start(ctx context.Context, opts StartOptions) error {
 
 // reap waits for the process, records its exit and frees the directory.
 func (p *ChildProcess) reap(cmd *exec.Cmd, start int, done chan struct{}, release func()) {
+	if p.beforeWait != nil {
+		p.beforeWait()
+	}
 	_ = cmd.Wait() // the exit status is read from ProcessState
 	exit := Exit{Start: start, PID: cmd.Process.Pid, Code: -1}
+	bySIGKILL := false
 	if ps := cmd.ProcessState; ps != nil {
 		exit.Code = ps.ExitCode()
 		if ws, ok := ps.Sys().(syscall.WaitStatus); ok && ws.Signaled() {
 			exit.Signal = ws.Signal().String()
+			bySIGKILL = ws.Signal() == syscall.SIGKILL
 		}
 	}
 	p.mu.Lock()
-	exit.Killed = p.killed
+	// Kill of a child that already exited but was not yet reaped returns
+	// nil (the signal goes to the zombie), so p.killed alone does not prove
+	// the harness ended the process: only an exit by SIGKILL does.
+	exit.Killed = p.killed && bySIGKILL
+	exit.KillAfterExit = p.killed && !bySIGKILL
 	p.exit = exit
 	p.mu.Unlock()
 	release()
@@ -296,7 +307,9 @@ func (p *ChildProcess) Kill() error {
 	if errors.Is(err, os.ErrProcessDone) {
 		// The process ended on its own (e.g. a CRASH failpoint) and was
 		// already waited for: no signal was sent, so the exit must not
-		// claim the harness killed it.
+		// claim the harness killed it. If it ended but was not yet reaped,
+		// Kill returns nil; reap then sees no SIGKILL exit and records
+		// killSentAfterExit instead of killedByHarness.
 		return nil
 	}
 	if err != nil {
@@ -360,8 +373,9 @@ func isClosed(c chan struct{}) bool {
 }
 
 // writeInstanceConfig copies template to dst with standalone.publicPort
-// and standalone.adminPort replaced. Every other value is kept byte for
-// byte (json.RawMessage), so the copy differs only in the two ports.
+// and standalone.adminPort replaced. Every other value is semantically the
+// same (json.RawMessage); the copy is re-encoded, so key order, indentation
+// and line breaks may differ from the template.
 func writeInstanceConfig(template, dst string, public, admin int) error {
 	data, err := os.ReadFile(template)
 	if err != nil {

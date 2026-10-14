@@ -22,6 +22,7 @@ import (
 // behaves according to --node-id:
 //
 //	exit-7   exit with code 7 at once
+//	exit-99  exit with code 99 at once (like a CRASH failpoint)
 //	failed   ready 503, status lifecycle FAILED with lastFatalError
 //	other    ready 200, status lifecycle READY
 //
@@ -52,8 +53,11 @@ func fakeServe(args []string) int {
 		}
 	}
 	_ = out.Encode(env)
-	if *nodeID == "exit-7" {
+	switch *nodeID {
+	case "exit-7":
 		return 7
+	case "exit-99":
+		return 99
 	}
 
 	lock, err := os.OpenFile(filepath.Join(*dataDir, "LOCK"), os.O_RDWR|os.O_CREATE, 0o644)

@@ -43,8 +43,14 @@ type Exit struct {
 	PID    int    `json:"pid"`
 	Code   int    `json:"code"` // -1 when ended by a signal
 	Signal string `json:"signal,omitempty"`
-	// Killed is true when the harness sent SIGKILL.
+	// Killed is true when the harness sent SIGKILL and the process ended
+	// by that signal. A process that exited on its own (e.g. a CRASH
+	// failpoint) is never Killed, even if Kill ran before it was reaped.
 	Killed bool `json:"killedByHarness"`
+	// KillAfterExit is true when the harness sent SIGKILL, but the process
+	// had already exited on its own: the process.kill event in the trace
+	// then did not end it.
+	KillAfterExit bool `json:"killSentAfterExit,omitempty"`
 }
 
 func (e Exit) String() string {
