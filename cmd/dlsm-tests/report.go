@@ -18,7 +18,6 @@ package main
 import (
 	"encoding/json"
 	"fmt"
-	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -150,23 +149,12 @@ func (r *Report) allPassed() bool {
 	return len(r.Cases) > 0 && r.Summary.Passed == len(r.Cases)
 }
 
-// write stores the report through a temporary file and a rename in the
-// same directory, so a reader never sees half a report.
+// write stores the report through harness.WriteJSONFile (a temporary file
+// and a rename in the same directory), so a reader never sees half a report.
 func (r *Report) write(path string) error {
 	r.summarize()
-	data, err := json.MarshalIndent(r, "", "  ")
-	if err != nil {
-		return fmt.Errorf("encode report: %w", err)
-	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		return fmt.Errorf("report directory: %w", err)
-	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, append(data, '\n'), 0o644); err != nil {
-		return fmt.Errorf("write report: %w", err)
-	}
-	if err := os.Rename(tmp, path); err != nil {
-		return fmt.Errorf("publish report: %w", err)
+	if err := harness.WriteJSONFile(path, r); err != nil {
+		return fmt.Errorf("report: %w", err)
 	}
 	return nil
 }

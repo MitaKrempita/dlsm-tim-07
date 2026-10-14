@@ -13,10 +13,7 @@
 package harness
 
 import (
-	"encoding/json"
 	"fmt"
-	"os"
-	"path/filepath"
 	"strconv"
 	"sync"
 	"time"
@@ -44,12 +41,14 @@ const (
 // Trace is the ordered operation log of one scenario. It is safe for use
 // by several goroutines (asynchronous calls complete on their own).
 type Trace struct {
-	mu     sync.Mutex
-	caseID string
-	seed   uint64
-	runID  string
-	events []Event
-	calls  int
+	// writeMu serializes WriteFile; it is taken before mu, never after.
+	writeMu sync.Mutex
+	mu      sync.Mutex
+	caseID  string
+	seed    uint64
+	runID   string
+	events  []Event
+	calls   int
 }
 
 // TraceFile is the JSON document written to trace.json.
@@ -164,9 +163,15 @@ func (t *Trace) Events() []Event {
 	return append([]Event(nil), t.events...)
 }
 
-// WriteFile writes the trace as JSON to path through a temporary file in
-// the same directory and a rename, so a reader never sees half a trace.
+// WriteFile writes the trace as JSON to path through WriteJSONFile, so a
+// reader never sees half a trace. Writes of one trace are serialized from
+// the snapshot to the rename: two cleanups of the same case (the scenario's
+// and the runner's after the budget) never collide, and the file ends with
+// the snapshot of the write that ran last, never an older one.
 func (t *Trace) WriteFile(path string) error {
+	t.writeMu.Lock()
+	defer t.writeMu.Unlock()
+
 	t.mu.Lock()
 	doc := TraceFile{
 		SchemaVersion: TraceSchemaVersion,
@@ -177,19 +182,8 @@ func (t *Trace) WriteFile(path string) error {
 	}
 	t.mu.Unlock()
 
-	data, err := json.MarshalIndent(doc, "", "  ")
-	if err != nil {
-		return fmt.Errorf("harness: encode trace: %w", err)
-	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		return fmt.Errorf("harness: trace directory: %w", err)
-	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, append(data, '\n'), 0o644); err != nil {
-		return fmt.Errorf("harness: write trace: %w", err)
-	}
-	if err := os.Rename(tmp, path); err != nil {
-		return fmt.Errorf("harness: publish trace: %w", err)
+	if err := WriteJSONFile(path, doc); err != nil {
+		return fmt.Errorf("harness: trace: %w", err)
 	}
 	return nil
 }
