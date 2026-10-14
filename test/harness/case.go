@@ -7,15 +7,20 @@
 //	<artifacts root>/<case id>/<subcase>/...        instance config, stdout
 //	                                                and stderr per start,
 //	                                                saved artifacts
+//	<artifacts root>/<case id>/data-snapshot[.json] data of a failed case
+//
+// The runner sets the artifacts root to reports/artifacts/<seed>/<run id>,
+// so a later run never overwrites what an earlier report names.
 //
 // The work root is the mounted volume (never a container layer or /tmp:
 // spec §3 grades sync on the mounted file system). Every scenario and
 // subcase starts from its own empty directory (spec §29, "Zajednička
 // pravila"; CLAUDE.md §10-K8). Cleanup is idempotent, bounded and removes
 // only this run's case directory: it deletes all failpoints (which also
-// releases pauses), kills the processes, writes the trace and removes the
-// work directory (spec File 01 §25.2, §25.5; CLAUDE.md §10-K9). Artifacts
-// stay for the report.
+// releases pauses), kills the processes, copies the data of a failed case
+// into its artifacts, writes the trace and removes the work directory
+// (spec File 01 §25.2, §25.5; CLAUDE.md §10-K9). Artifacts stay for the
+// report.
 
 package harness
 
@@ -52,6 +57,9 @@ type CaseConfig struct {
 	ArtifactsRoot  string
 	DlsmBinary     string
 	ConfigTemplate string
+	// MaxSnapshotBytes bounds the copy of a failed case's data
+	// (snapshot.go); 0 means DefaultMaxSnapshotBytes.
+	MaxSnapshotBytes int64
 }
 
 // Case is one scenario run.
@@ -71,6 +79,9 @@ type Case struct {
 	// process and creates no node or subcase.
 	closed  bool
 	removed bool
+	failed  bool // MarkFailed: save the data before removing it
+	saved   bool // the data was saved (or saving was attempted)
+	keep    bool // saving failed: the work directory is not removed
 }
 
 // ErrCaseClosed is returned by Start, NewNode and Subcase after Cleanup.
@@ -339,12 +350,13 @@ func (s *Subcase) record(edit FileEdit, err error) (FileEdit, error) {
 }
 
 // Cleanup releases and deletes all failpoints of running instances, kills
-// them, waits for their exit, writes the trace and removes the case work
-// directory. It runs after success and failure, may be called again, and
-// keeps the work directory if a process could not be stopped. From its
-// start the case is closed: no node, subcase or process start succeeds,
-// so a scenario still running after its deadline cannot leave a process
-// behind (CLAUDE.md §10-K9).
+// them, waits for their exit, saves the data of a failed case
+// (snapshot.go), writes the trace and removes the case work directory. It
+// runs after success and failure, may be called again, and keeps the work
+// directory if a process could not be stopped or the data could not be
+// saved. From its start the case is closed: no node, subcase or process
+// start succeeds, so a scenario still running after its deadline cannot
+// leave a process behind (CLAUDE.md §10-K9).
 func (c *Case) Cleanup(ctx context.Context) error {
 	ctx, cancel := withDefaultTimeout(ctx, DefaultCleanupTimeout)
 	defer cancel()
@@ -374,13 +386,30 @@ func (c *Case) Cleanup(ctx context.Context) error {
 			stopped = false
 		}
 	}
+	// A failed case (or one whose cleanup already failed and so will be
+	// reported FAILED) keeps a copy of its data for review; only once
+	// every process has exited, so the copy is of a stopped directory.
+	c.mu.Lock()
+	save := stopped && !c.removed && !c.saved && (c.failed || len(errs) > 0)
+	if save {
+		c.saved = true
+	}
+	c.mu.Unlock()
+	if save {
+		if err := c.saveWorkDir(); err != nil {
+			errs = append(errs, fmt.Errorf("harness: save data of failed case: %w", err))
+			c.mu.Lock()
+			c.keep = true
+			c.mu.Unlock()
+		}
+	}
 	if _, err := c.WriteTrace(); err != nil {
 		errs = append(errs, err)
 	}
 
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if stopped && !c.removed {
+	if stopped && !c.removed && !c.keep {
 		if err := os.RemoveAll(c.workDir); err != nil {
 			errs = append(errs, err)
 		} else {

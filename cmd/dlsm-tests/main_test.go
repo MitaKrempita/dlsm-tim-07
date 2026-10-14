@@ -140,7 +140,7 @@ func TestOneCaseNotImplemented(t *testing.T) {
 	if !strings.Contains(c.Diagnostic, "Paja") || c.BudgetMs != 90000 || c.Parameters == nil {
 		t.Fatalf("case %+v", c)
 	}
-	trace := filepath.Join(opts.ReportsDir, "artifacts", "CP1-WAL-005", "trace.json")
+	trace := filepath.Join(opts.ReportsDir, "artifacts", "12345", "test-run", "CP1-WAL-005", "trace.json")
 	if len(c.ArtifactPaths) == 0 || c.ArtifactPaths[0] != trace || !fileExists(trace) {
 		t.Fatalf("artifactPaths %v", c.ArtifactPaths)
 	}
@@ -507,6 +507,88 @@ func TestReproduceCommand(t *testing.T) {
 	want := "./dbctl test checkpoint-1 --case CP1-MDL-002 --seed 12345 --param CP1-MDL-002.a=x --param CP1-MDL-002.cycles=60"
 	if got != want {
 		t.Fatalf("got  %s\nwant %s", got, want)
+	}
+}
+
+// writeData puts one file into a new subcase's data directory, as a
+// scenario does before a crash.
+func writeData(env *scenarios.Env) error {
+	sub, err := env.Case.Subcase("main")
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(filepath.Join(sub.DataDir, "node.json"), []byte(`{"nodeId":"standalone"}`), 0o644)
+}
+
+func TestFailedCaseKeepsItsData(t *testing.T) {
+	failing := sc("CP1-TST-001", func(_ context.Context, env *scenarios.Env) error {
+		if err := writeData(env); err != nil {
+			return err
+		}
+		return errors.New("value mismatch")
+	})
+	slow := sc("CP1-TST-002", func(ctx context.Context, env *scenarios.Env) error {
+		if err := writeData(env); err != nil {
+			return err
+		}
+		<-ctx.Done()
+		return ctx.Err()
+	})
+	slow.Budget = 50 * time.Millisecond
+	panicking := sc("CP1-TST-003", func(_ context.Context, env *scenarios.Env) error {
+		if err := writeData(env); err != nil {
+			return err
+		}
+		panic("boom")
+	})
+	passing := sc("CP1-TST-004", func(_ context.Context, env *scenarios.Env) error { return writeData(env) })
+	opts := testOptions(t)
+	if code, _, _ := runT(t, []scenarios.Scenario{failing, slow, panicking, passing}, opts, "checkpoint-1", "--seed", "11"); code != 1 {
+		t.Fatalf("exit %d", code)
+	}
+	r := readReport(t, filepath.Join(opts.ReportsDir, "checkpoint-1-11.json"))
+	for _, c := range r.Cases[:3] {
+		var index string
+		for _, p := range c.ArtifactPaths {
+			if strings.HasSuffix(p, "data-snapshot.json") {
+				index = p
+			}
+		}
+		if c.Status != StatusFailed || index == "" {
+			t.Errorf("%s: status %s, artifactPaths %v", c.ID, c.Status, c.ArtifactPaths)
+			continue
+		}
+		copied := filepath.Join(filepath.Dir(index), "data-snapshot", "main", "data", "node.json")
+		if data, err := os.ReadFile(copied); err != nil || string(data) != `{"nodeId":"standalone"}` {
+			t.Errorf("%s: copy %q, %v", c.ID, data, err)
+		}
+	}
+	if c := r.Cases[3]; c.Status != StatusPassed || len(c.ArtifactPaths) != 1 {
+		t.Errorf("passed entry %+v", c)
+	}
+	if fileExists(filepath.Join(opts.WorkRoot, "test-run")) {
+		t.Error("work directory of the run was not removed")
+	}
+}
+
+func TestEarlierReportKeepsItsOwnTrace(t *testing.T) {
+	opts := testOptions(t)
+	reg := []scenarios.Scenario{sc("CP1-TST-001", pass)}
+	runT(t, reg, opts, "checkpoint-1", "--seed", "1")
+	opts.RunID = "test-run-2"
+	runT(t, reg, opts, "checkpoint-1", "--seed", "2")
+	for _, seed := range []string{"1", "2"} {
+		c := readReport(t, filepath.Join(opts.ReportsDir, "checkpoint-1-"+seed+".json")).Cases[0]
+		data, err := os.ReadFile(c.ArtifactPaths[0])
+		if err != nil {
+			t.Fatal(err)
+		}
+		var trace struct {
+			Seed string `json:"seed"`
+		}
+		if err := json.Unmarshal(data, &trace); err != nil || trace.Seed != seed {
+			t.Fatalf("report of seed %s names %s with seed %q (%v)", seed, c.ArtifactPaths[0], trace.Seed, err)
+		}
 	}
 }
 

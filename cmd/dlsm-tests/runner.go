@@ -58,10 +58,18 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer, registry 
 		registry:      registry,
 		stdout:        stdout,
 		stderr:        stderr,
-		artifactsRoot: filepath.Join(inv.Opts.ReportsDir, "artifacts"),
+		artifactsRoot: artifactsRoot(inv.Opts.ReportsDir, inv.Seed, inv.Opts.RunID),
 		path:          reportPath(inv.Opts.ReportsDir, inv.Seed),
 	}
 	return r.execute(args)
+}
+
+// artifactsRoot is reports/artifacts/<seed>/<run id>: every run writes its
+// traces and artifacts to its own directory, so a later run (another seed,
+// or the same seed again) never overwrites what an earlier report names
+// (spec File 01 §25.3). Old runs are removed by ./dbctl reset.
+func artifactsRoot(reportsDir string, seed uint64, runID string) string {
+	return filepath.Join(reportsDir, "artifacts", harness.FormatSeed(seed), runID)
 }
 
 type runner struct {
@@ -391,6 +399,11 @@ func (r *runner) runCase(p plan) (res CaseResult) {
 	timedOut := budgetOver && (!returned || runErr != nil)
 	interrupted := r.ctx.Err() != nil && (!returned || runErr != nil)
 	cancel()
+	if !returned || runErr != nil {
+		// Error, panic, timeout or interrupt: Cleanup copies the data
+		// directory into the artifacts before removing it.
+		c.MarkFailed()
+	}
 
 	cleanupErr := c.Cleanup(context.Background())
 	abandoned := false
