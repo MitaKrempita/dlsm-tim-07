@@ -292,6 +292,7 @@ func (p *ChildProcess) reap(cmd *exec.Cmd, start int, done chan struct{}, releas
 	// the harness ended the process: only an exit by SIGKILL does.
 	exit.Killed = p.killed && bySIGKILL
 	exit.KillAfterExit = p.killed && !bySIGKILL
+	exit.Kind = ExitKindOf(exit)
 	p.exit = exit
 	p.mu.Unlock()
 	release()

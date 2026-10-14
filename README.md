@@ -27,8 +27,6 @@ Mehanizam (`internal/engine`, Boki) i inspektori formata (Paja, Dimi, Mita) još
 | `./dbctl inspect manifest\|wal\|sstable` | dispečer radi, a svaka vrsta vraća 3 („inspektor još ne postoji“) | vlasnik formata registruje svoj inspektor |
 | `./dbctl smoke` | pada u koraku 1 (čvor ne postaje `READY`) | prolazi ceo tok |
 
-Napomena za tim: deo opisanog je još na granama koje čekaju spajanje u `main` (`fica/feat/dbctl-lifecycle`, `fica/feat/smoke-test`, `fica/feat/dlsm-serve`, `fica/test/cp1-mdl-002`). Dok se ne spoje, `main` ima samo `build`, `check` i `test`, a ostale komande `dbctl` izlaze sa 2 („not implemented yet“). Kad se sve spoji, ovu napomenu treba ukloniti.
-
 ## Preduslovi na domaćinu
 
 Potrebni su samo (PI §14.3):

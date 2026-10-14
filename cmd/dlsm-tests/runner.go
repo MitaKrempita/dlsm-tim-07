@@ -34,6 +34,9 @@ import (
 
 // run is main without the process: it returns the exit status.
 func run(ctx context.Context, args []string, stdout, stderr io.Writer, registry []scenarios.Scenario, def options) int {
+	if len(args) > 0 && args[0] == SmokeCommand {
+		return runSmoke(ctx, args[1:], stdout, stderr)
+	}
 	if err := scenarios.Validate(registry); err != nil {
 		fmt.Fprintf(stderr, "dlsm-tests: invalid scenario registry: %v\n", err)
 		return 2

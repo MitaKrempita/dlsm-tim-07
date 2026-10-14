@@ -109,7 +109,18 @@ type FailpointEvent struct {
 	Token string         `json:"token"`
 	Rule  *FailpointRule `json:"rule,omitempty"`
 	State *TokenStatus   `json:"state,omitempty"`
+	// Source says where State came from: EvidenceStatus (the token API)
+	// or EvidenceLog (the activation line of a crashed process, crash.go).
+	Source string `json:"source,omitempty"`
+	// Exit is the CRASH exit that, with the log line, proves the hook.
+	Exit *Exit `json:"exit,omitempty"`
 }
+
+// Evidence sources.
+const (
+	EvidenceStatus = "status"
+	EvidenceLog    = "log"
+)
 
 // WaitEvent records the end of one bounded wait.
 type WaitEvent struct {

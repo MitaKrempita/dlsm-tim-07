@@ -29,6 +29,12 @@ import (
 const (
 	StatusPassed = "PASSED"
 	StatusFailed = "FAILED"
+	// StatusSkipped is never written by this runner: a scenario that did
+	// not run or has no body is FAILED. It is named so that a report entry
+	// with it (e.g. from another tool) is counted and fails the suite
+	// (spec File 01 §25.3: a skipped mandatory scenario fails the whole
+	// suite; CLAUDE.md §10-K6).
+	StatusSkipped = "SKIPPED"
 )
 
 // Runner phases; a scenario adds its own through Env.Phase.

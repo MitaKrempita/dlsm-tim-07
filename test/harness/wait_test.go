@@ -108,8 +108,11 @@ func TestWaitTokenUnknownFailsAtOnce(t *testing.T) {
 	if _, err := WaitToken(ctx, cl, rt, "x"); err == nil || !strings.Contains(err.Error(), "UNKNOWN") {
 		t.Fatalf("err = %v", err)
 	}
-	if _, err := WaitToken(ctx, cl, rt, ".."); err == nil {
-		t.Fatal("token .. accepted")
+	for _, tok := range []string{"..", "catalog"} {
+		// Refused before any request: the stub would answer UNKNOWN.
+		if _, err := WaitToken(ctx, cl, rt, tok); err == nil || !strings.Contains(err.Error(), "invalid failpoint token") {
+			t.Fatalf("token %s: err = %v", tok, err)
+		}
 	}
 }
 
