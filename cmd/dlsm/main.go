@@ -1,18 +1,30 @@
-// Command dlsm runs the storage service ("serve") and the offline
-// inspectors ("inspect manifest|wal|sstable").
+// Command dlsm runs the storage service ("serve"), the readiness probe of
+// the standalone image ("healthcheck") and the offline inspectors
+// ("inspect manifest|wal|sstable").
 //
-// Owner: Fića. The subcommands are not implemented yet; this entry point
-// exists so the image builds and the serve and inspect command lines are
-// fixed early. A readiness probe subcommand is still missing: the standalone
-// image has no curl or wget, so "./dbctl up standalone" needs one to wait for
-// /health/ready through Docker, e.g. from a HEALTHCHECK (CLAUDE.md §10-L5).
+// Owner: Fića. serve.go starts the process (spec §3, §26.3; PI §20, §21.2),
+// healthcheck.go is the Docker HEALTHCHECK (the image has no curl or wget,
+// CLAUDE.md §10-L5), inspect.go dispatches to the inspectors the format
+// owners register (spec §25). DESIGN.md, "cmd/dlsm", has the decisions.
 package main
 
 import (
-	"flag"
+	"context"
 	"fmt"
 	"io"
 	"os"
+	"os/signal"
+	"syscall"
+)
+
+// Exit codes shared by the subcommands. serve also exits with
+// failpoint.CrashExitCode (99) on a CRASH failpoint; inspect returns 3 for
+// an inspector that does not exist yet (inspect.go); healthcheck uses only
+// 0 and 1, because Docker reserves 2 (healthcheck.go).
+const (
+	exitOK    = 0
+	exitFail  = 1
+	exitUsage = 2
 )
 
 // inspect takes --data-dir so the child-process runner in student-tests, which
@@ -21,38 +33,36 @@ import (
 // before <file-or-tableId>.
 const usage = `usage:
   dlsm serve --node-id=<id> --data-dir=<dir> --config=<cluster.json>
+  dlsm healthcheck [--config=<cluster.json>]
   dlsm inspect manifest [--data-dir=<dir>]
   dlsm inspect wal [--data-dir=<dir>]
   dlsm inspect sstable [--data-dir=<dir>] <file-or-tableId>
-inspect reads /var/lib/dlsm unless --data-dir is given.
+healthcheck reads /etc/dlsm/cluster.json and inspect reads /var/lib/dlsm
+unless the flag is given.
 `
 
 func main() {
-	os.Exit(run(os.Args[1:], os.Stderr))
+	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
 }
 
-func run(args []string, stderr io.Writer) int {
+func run(args []string, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
 		fmt.Fprint(stderr, usage)
-		return 2
+		return exitUsage
 	}
 	switch args[0] {
 	case "serve":
-		fs := flag.NewFlagSet("serve", flag.ContinueOnError)
-		fs.SetOutput(stderr)
-		fs.String("node-id", "", "configured node identity")
-		fs.String("data-dir", "", "root of the persistent state")
-		fs.String("config", "", "path to cluster.json")
-		if err := fs.Parse(args[1:]); err != nil {
-			return 2
-		}
-		fmt.Fprintln(stderr, "dlsm serve: not implemented yet")
-		return 1
+		// Without NotifyContext a Go process ends abruptly on SIGTERM, in
+		// the middle of started requests (DESIGN.md, "cmd/dlsm").
+		ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
+		defer stop()
+		return serve(ctx, args[1:], stdout, stderr, defaultServeDeps())
+	case "healthcheck":
+		return healthcheck(args[1:], stderr, healthcheckTimeout)
 	case "inspect":
-		fmt.Fprintln(stderr, "dlsm inspect: not implemented yet")
-		return 1
+		return runInspect(args[1:], stdout, stderr, inspectors)
 	default:
 		fmt.Fprint(stderr, usage)
-		return 2
+		return exitUsage
 	}
 }
