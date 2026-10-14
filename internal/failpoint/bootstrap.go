@@ -55,27 +55,32 @@ func ParseBootstrap(value string, testMode bool) ([]TokenRule, error) {
 	rules := make([]TokenRule, 0, len(items))
 	seen := make(map[string]bool, len(items))
 	for i, item := range items {
-		var t struct {
-			Token *string `json:"token"`
-		}
-		if err := json.Unmarshal(item, &t); err != nil {
-			return nil, invalid(BootstrapEnv, "rule %d: not a JSON object", i)
-		}
-		if t.Token == nil {
-			return nil, invalid(BootstrapEnv, "rule %d: token is required", i)
-		}
-		if err := ValidateToken(*t.Token); err != nil {
+		// Exact, case-sensitive keys as in ParseRule: "Token" is not token.
+		m, err := decodeObject(item, "rule")
+		if err != nil {
 			return nil, invalid(BootstrapEnv, "rule %d: %v", i, err)
 		}
-		if seen[*t.Token] {
-			return nil, invalid(BootstrapEnv, "rule %d: duplicate token %q", i, *t.Token)
+		var token *string
+		if v, ok := m["token"]; ok {
+			if err := json.Unmarshal(v, &token); err != nil {
+				return nil, invalid(BootstrapEnv, "rule %d: token must be a string", i)
+			}
 		}
-		seen[*t.Token] = true
+		if token == nil {
+			return nil, invalid(BootstrapEnv, "rule %d: token is required", i)
+		}
+		if err := ValidateToken(*token); err != nil {
+			return nil, invalid(BootstrapEnv, "rule %d: %v", i, err)
+		}
+		if seen[*token] {
+			return nil, invalid(BootstrapEnv, "rule %d: duplicate token %q", i, *token)
+		}
+		seen[*token] = true
 		r, err := ParseRule(item)
 		if err != nil {
-			return nil, invalid(BootstrapEnv, "rule %d (token %s): %v", i, *t.Token, err)
+			return nil, invalid(BootstrapEnv, "rule %d (token %s): %v", i, *token, err)
 		}
-		rules = append(rules, TokenRule{Token: *t.Token, Rule: r})
+		rules = append(rules, TokenRule{Token: *token, Rule: r})
 	}
 	return rules, nil
 }

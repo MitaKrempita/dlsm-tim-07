@@ -6,7 +6,8 @@
 // HTTP layer maps to 400 INVALID_REQUEST. Unknown top-level fields are
 // ignored (File 01 §17.4), but an unknown key in filters is rejected: an
 // ignored filter would fire on the first operation instead of the
-// intended one.
+// intended one. Keys match exactly (case-sensitive), and a duplicate key
+// in the body, in filters or in parameters is rejected.
 
 package failpoint
 
@@ -86,8 +87,10 @@ func invalid(field, format string, args ...any) *ValidationError {
 	return &ValidationError{Field: field, Reason: fmt.Sprintf(format, args...)}
 }
 
-// ruleWire decodes the PUT body. Pointers and raw messages tell an
-// omitted or null field apart from a zero value (CLAUDE.md §10-E14).
+// ruleWire holds the PUT body fields. Pointers and raw messages tell an
+// omitted or null field apart from a zero value (CLAUDE.md §10-E14). It is
+// filled by exact key from decodeObject, never by json.Unmarshal of the
+// whole body, whose field matching ignores case.
 type ruleWire struct {
 	Name           *string         `json:"name"`
 	Action         *string         `json:"action"`
@@ -100,16 +103,67 @@ type ruleWire struct {
 }
 
 // ParseRule decodes and validates a PUT body and applies defaults. The
-// whole body must be one JSON object with nothing after it.
+// whole body must be one JSON object with nothing after it. Field names
+// are exact and case-sensitive: "Name" or "AfterHits" is an unknown field
+// and is ignored. A duplicate key is rejected.
 func ParseRule(body []byte) (Rule, error) {
+	m, err := decodeObject(body, "body")
+	if err != nil {
+		return Rule{}, err
+	}
 	var w ruleWire
-	if err := json.Unmarshal(body, &w); err != nil {
-		return Rule{}, invalid("body", "%v", err)
+	for _, f := range []struct {
+		key string
+		dst any
+	}{
+		{"name", &w.Name},
+		{"action", &w.Action},
+		{"afterHits", &w.AfterHits},
+		{"maxTriggers", &w.MaxTriggers},
+		{"errorCode", &w.ErrorCode},
+		{"pauseTimeoutMs", &w.PauseTimeoutMs},
+	} {
+		if v, ok := m[f.key]; ok {
+			if err := json.Unmarshal(v, f.dst); err != nil {
+				return Rule{}, invalid(f.key, "%v", err)
+			}
+		}
 	}
-	if bytes.Equal(bytes.TrimSpace(body), []byte("null")) {
-		return Rule{}, invalid("body", "must be a JSON object")
-	}
+	w.Filters, w.Parameters = m["filters"], m["parameters"]
 	return w.rule()
+}
+
+// decodeObject decodes one JSON object into its members keyed by the
+// exact (unescaped) key. A key that appears twice is rejected instead of
+// the last occurrence silently winning. field names the object in errors.
+func decodeObject(raw []byte, field string) (map[string]json.RawMessage, error) {
+	if !json.Valid(raw) {
+		return nil, invalid(field, "is not valid JSON")
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	if tok, err := dec.Token(); err != nil || tok != json.Delim('{') {
+		return nil, invalid(field, "must be a JSON object")
+	}
+	m := make(map[string]json.RawMessage)
+	for dec.More() {
+		tok, err := dec.Token()
+		if err != nil {
+			return nil, invalid(field, "%v", err)
+		}
+		key, ok := tok.(string)
+		if !ok {
+			return nil, invalid(field, "must be a JSON object")
+		}
+		var v json.RawMessage
+		if err := dec.Decode(&v); err != nil {
+			return nil, invalid(field, "%v", err)
+		}
+		if _, dup := m[key]; dup {
+			return nil, invalid(field, "duplicate key %q", key)
+		}
+		m[key] = v
+	}
+	return m, nil
 }
 
 // absent reports whether a raw field was omitted or null. JSON null means
@@ -167,9 +221,9 @@ func (w ruleWire) rule() (Rule, error) {
 // parseFilters accepts only the CP1 filter keys; null for a key means the
 // filter is omitted.
 func parseFilters(raw json.RawMessage) (Filters, error) {
-	var m map[string]json.RawMessage
-	if err := json.Unmarshal(raw, &m); err != nil {
-		return Filters{}, invalid("filters", "must be a JSON object")
+	m, err := decodeObject(raw, "filters")
+	if err != nil {
+		return Filters{}, err
 	}
 	var f Filters
 	for k, v := range m {
@@ -205,9 +259,9 @@ func parseFilters(raw json.RawMessage) (Filters, error) {
 
 // parseParameters reads prefixBytes and ignores other keys.
 func parseParameters(raw json.RawMessage) (Parameters, error) {
-	var m map[string]json.RawMessage
-	if err := json.Unmarshal(raw, &m); err != nil {
-		return Parameters{}, invalid("parameters", "must be a JSON object")
+	m, err := decodeObject(raw, "parameters")
+	if err != nil {
+		return Parameters{}, err
 	}
 	var p Parameters
 	if v, ok := m["prefixBytes"]; ok && !absent(v) {

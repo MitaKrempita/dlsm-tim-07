@@ -93,6 +93,18 @@ func TestParseRuleDefaults(t *testing.T) {
 	if err != nil || r.MaxTriggers != 1 {
 		t.Fatalf("%+v %v", r, err)
 	}
+	// Field names are case-sensitive: "AfterHits", "MaxTriggers",
+	// "Filters" and "Parameters" are unknown fields and are ignored.
+	r, err = failpoint.ParseRule([]byte(`{"name":"wal.before-append","action":"CRASH","AfterHits":3,
+		"MaxTriggers":5,"Filters":{"requestId":"x"},"PauseTimeoutMs":0}`))
+	if err != nil || r.AfterHits != 0 || r.MaxTriggers != 1 || r.Filters.RequestID != nil || r.PauseTimeoutMs != 30000 {
+		t.Fatalf("case-insensitive field match: %+v %v", r, err)
+	}
+	// "PrefixBytes" in parameters is an unknown key, so the prefix is missing.
+	if _, err := failpoint.ParseRule([]byte(`{"name":"wal.after-record-prefix","action":"CRASH",
+		"parameters":{"PrefixBytes":4}}`)); !failpoint.IsValidation(err) {
+		t.Fatalf("PrefixBytes accepted: %v", err)
+	}
 	// A long pause is accepted (FLS-007).
 	if _, err := failpoint.ParseRule([]byte(`{"name":"rotation.after-switch.before-flush","action":"PAUSE","pauseTimeoutMs":600000}`)); err != nil {
 		t.Fatal(err)
@@ -130,6 +142,16 @@ func TestParseRuleRejects(t *testing.T) {
 		"prefix zero":           `{"name":"wal.after-record-prefix","action":"CRASH","parameters":{"prefixBytes":0}}`,
 		"prefix above max":      `{"name":"wal.after-record-prefix","action":"CRASH","parameters":{"prefixBytes":262302}}`,
 		"parameters not object": `{"name":"wal.after-record-prefix","action":"CRASH","parameters":5}`,
+		// Field names are case-sensitive: "Name" is an unknown field.
+		"Name without name":     `{"Name":"wal.before-append","action":"PAUSE"}`,
+		"ACTION without action": `{"name":"wal.before-append","ACTION":"PAUSE"}`,
+		"duplicate name":        `{"name":"wal.before-append","name":"wal.before-append","action":"PAUSE"}`,
+		"duplicate afterHits":   `{"name":"wal.before-append","action":"PAUSE","afterHits":1,"afterHits":2}`,
+		"duplicate unknown key": `{"name":"wal.before-append","action":"PAUSE","x":1,"x":2}`,
+		"escaped duplicate":     `{"name":"wal.before-append","na\u006de":"wal.before-append","action":"PAUSE"}`,
+		"duplicate filter key":  `{"name":"wal.before-append","action":"PAUSE","filters":{"requestId":"a","requestId":"b"}}`,
+		"filter key case":       `{"name":"wal.before-append","action":"PAUSE","filters":{"RequestId":"a"}}`,
+		"duplicate prefixBytes": `{"name":"wal.after-record-prefix","action":"CRASH","parameters":{"prefixBytes":1,"prefixBytes":2}}`,
 	}
 	for name, body := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -192,6 +214,8 @@ func TestParseBootstrap(t *testing.T) {
 		"element not obj":  b64(`[1]`),
 		"unknown filter":   b64(`[{"token":"t","name":"recovery.after-manifest-load","action":"CRASH","filters":{"x":1}}]`),
 		"prefix w/o bytes": b64(`[{"token":"t","name":"wal.after-record-prefix","action":"CRASH"}]`),
+		"Token w/o token":  b64(`[{"Token":"t","name":"wal.before-append","action":"PAUSE"}]`),
+		"duplicate key":    b64(`[{"token":"t","token":"u","name":"wal.before-append","action":"PAUSE"}]`),
 	}
 	for name, v := range bad {
 		t.Run(name, func(t *testing.T) {
