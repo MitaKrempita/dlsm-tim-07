@@ -244,8 +244,10 @@ type CompactResult struct {
 // memtable, WAL segment, table or maintenance job. Identifiers and
 // counts are 0, which is never a valid ID or sequence and so cannot be
 // mistaken for a real one; nextSequence is 0 rather than null, because
-// null would claim the sequence space is exhausted (§24). The
-// memtable's sequences are null, as for any empty memtable.
+// null would claim the sequence space is exhausted (§24). §24 has no
+// value for an unknown nextSequence, so 0 is an assumption pending open
+// question 4 in CLAUDE.md §11, not a settled choice. The memtable's
+// sequences are null, as for any empty memtable.
 type PendingEngine struct {
 	nodeID string
 	fatal  atomic.Pointer[FatalError]
