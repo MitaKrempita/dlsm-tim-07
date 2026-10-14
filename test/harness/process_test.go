@@ -507,3 +507,38 @@ func TestPortsStayReservedUntilCleanup(t *testing.T) {
 		}
 	}
 }
+
+// TestNewNodeReleasesPortsWhenCaseClosesMeanwhile covers Cleanup starting
+// while NewNode runs: the node is never added to the case, so Cleanup does
+// not release its ports and NewNode must.
+func TestNewNodeReleasesPortsWhenCaseClosesMeanwhile(t *testing.T) {
+	c := newTestCase(t, "CP1-TEST-012")
+	sub, _ := c.Subcase("main")
+
+	// Cleanup begins after the gate passed, while the ports are chosen.
+	orig := listenLoopback
+	t.Cleanup(func() { listenLoopback = orig })
+	var got []int
+	listenLoopback = func() (net.Listener, error) {
+		c.mu.Lock()
+		c.closed = true
+		c.mu.Unlock()
+		l, err := orig()
+		if err == nil {
+			got = append(got, l.Addr().(*net.TCPAddr).Port)
+		}
+		return l, err
+	}
+	n, err := c.NewNode(sub, "a", "")
+	if !errors.Is(err, ErrCaseClosed) {
+		t.Fatalf("NewNode after close: node %v, err %v", n, err)
+	}
+	if len(got) < 2 {
+		t.Fatalf("ports were not chosen: %v", got)
+	}
+	for _, p := range got {
+		if portReserved(p) {
+			t.Fatalf("port %d still reserved after NewNode returned ErrCaseClosed", p)
+		}
+	}
+}

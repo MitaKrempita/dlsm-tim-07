@@ -290,7 +290,10 @@ func (c *Case) NewNode(s *Subcase, name, dataDir string) (*ChildProcess, error) 
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.closed {
-		return nil, ErrCaseClosed // never started, so nothing to stop
+		// Never started, so nothing to stop; Cleanup will not see p, so
+		// its ports are released here.
+		p.releasePorts()
+		return nil, ErrCaseClosed
 	}
 	c.nodes = append(c.nodes, p)
 	return p, nil
