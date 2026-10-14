@@ -137,6 +137,12 @@ func (r *runner) execute(args []string) int {
 		r.writeReport()
 		return 2
 	}
+	// Every entry names a trace from the first write on, so a runner that
+	// dies mid-suite leaves a trace for each unrun entry too (CLAUDE.md §6,
+	// "Izveštaj"). A scenario's own trace replaces it when the scenario runs.
+	for i, p := range plans {
+		r.report.Cases[i].ArtifactPaths = r.stubTrace(p.id, r.report.Cases[i].Diagnostic)
+	}
 	r.writeReport()
 
 	if err := checkWorkRoot(r.inv.Opts.WorkRoot); err != nil {

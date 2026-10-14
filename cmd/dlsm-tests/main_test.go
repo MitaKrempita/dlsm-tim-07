@@ -343,6 +343,10 @@ func TestReportExistsWhileScenarioRuns(t *testing.T) {
 	if len(during.Cases) != 1 || during.Cases[0].Status != StatusFailed || during.Cases[0].Phase != PhaseNotRun {
 		t.Fatalf("report during the run: %+v", during.Cases)
 	}
+	// A runner that dies now still leaves a trace named by the entry.
+	if p := during.Cases[0].ArtifactPaths; len(p) != 1 || !strings.HasSuffix(p[0], filepath.Join("CP1-TST-001", "trace.json")) {
+		t.Fatalf("artifactPaths during the run: %v", p)
+	}
 }
 
 func TestUnknownCaseWritesReportAndRunsNothing(t *testing.T) {

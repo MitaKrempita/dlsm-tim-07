@@ -10,9 +10,10 @@
 // fresh volume at the work root and ./reports at /work/reports. Exit
 // status: 0 only when every selected scenario PASSED; 1 when a run ended
 // with a scenario not PASSED; 2 for an invalid invocation or a report that
-// could not be written. Whenever the seed is valid the report is written
-// before the exit, also when the invocation is rejected or the setup
-// fails (spec File 01 §25.3).
+// could not be written. Whenever the command line parses and names a seed
+// the report is written before the exit, also when the selection or a
+// parameter is rejected or the setup fails (spec File 01 §25.3); a usage
+// error (bad syntax, no seed, invalid run ID) exits 2 without a report.
 package main
 
 import (
