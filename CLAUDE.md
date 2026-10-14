@@ -155,6 +155,7 @@ Kad zadatak odgovara jednoj od ovih procedura, prati je korak po korak.
 - Commit poruke i PR opisi **bez** `Co-Authored-By`, bez „Generated with Claude Code“, bez linkova sesije. `.claude/settings.json` u repou to isključuje (`"attribution": {"commit": "", "pr": ""}`); ovo pravilo važi i ako podešavanje zakaže.
 - Format poruke: `<oblast>: <šta> (<ID scenarija ako postoji>)`, npr. `wal: odsecanje nepotpunog završnog okvira (CP1-WAL-002)`.
 - Grana po zadatku, bez `push --force` na `main`, bez commit-a koji obara postojeće scenarije.
+- Ime grane: `<ime>/<vrsta>/<kratak-opis>`, uvek od najnovijeg `main`. `<ime>` je član koji pravi granu i za koga agent radi: `paja`, `dimi`, `mita`, `boki`, `fica`. `<vrsta>`: `feat` (nova funkcionalnost), `fix` (ispravka), `test` (scenario ili test), `docs` (dokumenti), `chore` (build, alati, održavanje). `<kratak-opis>` malim slovima, reči spojene crticom. Primeri: `paja/feat/wal-writer`, `fica/test/cp1-mdl-002`, `mita/fix/manifest-dir-sync`. Agent ne pravi granu dok ne zna za kog člana radi.
 - `AI_USAGE.md` je obavezan deo predaje: posle svakog značajnog zadatka red sa alatom, komponentom ili testom, načinom pregleda i validacije, poznatim slabostima.
 - `DESIGN.md` (granice modula, linearizacija, brave i redosled, rotacija i backpressure, čitanje i merge, objavljivanje, oporavak i politika oštećenja, svako odstupanje od preporuke) i `FORMAT.md` (tačni bajtovi, kontrolne sume, granice dužina, polja manifesta, hex primer WAL zapisa i male SSTable) menjaju se u istom commit-u kad i kod.
 - U `reports/` se commit-uje samo završni izveštaj za predaju.
@@ -358,6 +359,7 @@ Kad zadatak odgovara jednoj od ovih procedura, prati je korak po korak.
 | Organizacija testova | Proces dete u `student-tests` + dimni test na pravom kontejneru | Fića |
 | `LOCK` je zauzet | Drugi proces ne dira fajlove, ispisuje grešku i završava | Boki |
 | Jezik | Kod i komentari na engleskom; dokumenti i commit poruke na srpskom | svi |
+| Imena grana | `<ime>/<vrsta>/<kratak-opis>` (§9) | svi |
 
 Svaka promena ide u `DESIGN.md` i u ovu tabelu.
 
