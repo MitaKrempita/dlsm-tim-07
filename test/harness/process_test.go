@@ -8,6 +8,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"net"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -434,5 +435,75 @@ func TestEndedContextStartsNothing(t *testing.T) {
 	}
 	if node.Running() || node.Starts() != 0 || countKind(c.Trace, EventProcessStart) != 0 {
 		t.Fatalf("a process was started: running %v, starts %d", node.Running(), node.Starts())
+	}
+}
+
+// A stopped node keeps its ports until Cleanup: the kernel may offer them
+// again, but a node created meanwhile must not get them, or the stopped
+// node could not restart (code review).
+func TestPortsStayReservedUntilCleanup(t *testing.T) {
+	ctx := testCtx(t)
+	c := newTestCase(t, "CP1-TEST-011")
+	sub, _ := c.Subcase("main")
+	a, err := c.NewNode(sub, "a", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cl := c.NewClient(sub, a)
+	if err := a.Start(ctx, StartOptions{TestMode: true}); err != nil {
+		t.Fatal(err)
+	}
+	if err := WaitReady(ctx, cl, a); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Kill(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := WaitExit(ctx, a); err != nil {
+		t.Fatal(err)
+	}
+	pa, aa := a.Ports()
+
+	// The kernel hands A's now free ports out first.
+	orig := listenLoopback
+	t.Cleanup(func() { listenLoopback = orig })
+	offered := []int{pa, aa}
+	listenLoopback = func() (net.Listener, error) {
+		if len(offered) > 0 {
+			p := offered[0]
+			offered = offered[1:]
+			return net.Listen("tcp", "127.0.0.1:"+strconv.Itoa(p))
+		}
+		return orig()
+	}
+	b, err := c.NewNode(sub, "b", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(offered) != 0 {
+		t.Fatalf("A's ports were not offered: %v", offered)
+	}
+	pb, ab := b.Ports()
+	for _, p := range []int{pb, ab} {
+		if p == pa || p == aa {
+			t.Fatalf("B got A's port: A %d/%d, B %d/%d", pa, aa, pb, ab)
+		}
+	}
+
+	// A still restarts on its own ports.
+	if err := a.Start(ctx, StartOptions{TestMode: true}); err != nil {
+		t.Fatal(err)
+	}
+	if err := WaitReady(ctx, cl, a); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := c.Cleanup(ctx); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []int{pa, aa, pb, ab} {
+		if portReserved(p) {
+			t.Fatalf("port %d still reserved after cleanup", p)
+		}
 	}
 }

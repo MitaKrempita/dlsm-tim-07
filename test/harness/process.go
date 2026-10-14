@@ -72,6 +72,9 @@ type ChildProcess struct {
 	configPath string // absolute
 	publicPort int
 	adminPort  int
+	// releasePorts ends the ports' reservation; Case.Cleanup calls it once
+	// the instance has exited for good.
+	releasePorts func()
 
 	mu     sync.Mutex
 	cmd    *exec.Cmd
@@ -104,17 +107,19 @@ func NewChildProcess(cfg ChildConfig) (*ChildProcess, error) {
 	if err != nil {
 		return nil, err
 	}
-	public, admin, err := freePorts()
+	public, admin, releasePorts, err := freePorts()
 	if err != nil {
 		return nil, err
 	}
 	if err := writeInstanceConfig(cfg.ConfigTemplate, configPath, public, admin); err != nil {
+		releasePorts()
 		return nil, err
 	}
 	if cfg.OnArtifact != nil {
 		cfg.OnArtifact(cfg.ConfigPath)
 	}
-	return &ChildProcess{cfg: cfg, dataDir: dataDir, configPath: configPath, publicPort: public, adminPort: admin}, nil
+	return &ChildProcess{cfg: cfg, dataDir: dataDir, configPath: configPath,
+		publicPort: public, adminPort: admin, releasePorts: releasePorts}, nil
 }
 
 // PublicBaseURL implements Endpoints.

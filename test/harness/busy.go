@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"net"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 )
@@ -82,19 +83,73 @@ func within(path, dir string) bool {
 	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }
 
-// freePorts returns two distinct free TCP ports on the loopback interface.
-// Another process could take a port before dlsm binds it; dlsm then exits
-// and the wait reports that exit instead of timing out.
-func freePorts() (public, admin int, err error) {
-	l1, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		return 0, 0, err
+// reservedPorts holds the ports of every instance of this runner process
+// from its creation until Case.Cleanup, also while the instance is
+// stopped: a stopped node restarts on the same ports, so the kernel
+// offering them again must not give them to another node.
+var reservedPorts = struct {
+	sync.Mutex
+	set map[int]bool
+}{set: map[int]bool{}}
+
+// listenLoopback asks the kernel for a free loopback port (a test seam).
+var listenLoopback = func() (net.Listener, error) {
+	return net.Listen("tcp", "127.0.0.1:0")
+}
+
+// maxPortAttempts bounds the listens freePorts makes to skip reserved ports.
+const maxPortAttempts = 64
+
+// portReserved reports whether port belongs to an instance of this runner.
+func portReserved(port int) bool {
+	reservedPorts.Lock()
+	defer reservedPorts.Unlock()
+	return reservedPorts.set[port]
+}
+
+// freePorts returns two distinct free TCP ports on the loopback interface
+// that no instance of this runner holds, reserved until release is called.
+// Listeners stay open until both ports are chosen, so the kernel does not
+// offer a skipped port twice. Another process could take a port before
+// dlsm binds it; dlsm then exits and the wait reports that exit instead of
+// timing out.
+func freePorts() (public, admin int, release func(), err error) {
+	reservedPorts.Lock()
+	defer reservedPorts.Unlock()
+	var held []net.Listener
+	defer func() {
+		for _, l := range held {
+			_ = l.Close()
+		}
+	}()
+	var ports []int
+	for len(ports) < 2 {
+		if len(held) == maxPortAttempts {
+			return 0, 0, nil, errors.New("harness: no free unreserved loopback port")
+		}
+		l, err := listenLoopback()
+		if err != nil {
+			return 0, 0, nil, err
+		}
+		held = append(held, l)
+		port := l.Addr().(*net.TCPAddr).Port
+		if reservedPorts.set[port] || slices.Contains(ports, port) {
+			continue
+		}
+		ports = append(ports, port)
 	}
-	defer l1.Close()
-	l2, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		return 0, 0, err
+	for _, p := range ports {
+		reservedPorts.set[p] = true
 	}
-	defer l2.Close()
-	return l1.Addr().(*net.TCPAddr).Port, l2.Addr().(*net.TCPAddr).Port, nil
+	var once sync.Once
+	release = func() {
+		once.Do(func() {
+			reservedPorts.Lock()
+			defer reservedPorts.Unlock()
+			for _, p := range ports {
+				delete(reservedPorts.set, p)
+			}
+		})
+	}
+	return ports[0], ports[1], release, nil
 }

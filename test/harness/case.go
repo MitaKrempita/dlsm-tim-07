@@ -401,7 +401,9 @@ func (c *Case) Cleanup(ctx context.Context) error {
 		if _, err := n.WaitExit(ctx); err != nil && !errors.Is(err, ErrNotStarted) {
 			errs = append(errs, err)
 			stopped = false
+			continue
 		}
+		n.releasePorts() // reserved until now, also while the node was stopped
 	}
 	// A failed case (or one whose cleanup already failed and so will be
 	// reported FAILED) keeps a copy of its data for review; only once
