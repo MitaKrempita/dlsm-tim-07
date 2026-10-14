@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -14,16 +16,67 @@ import (
 	"dlsm/test/harness"
 )
 
-// TestMain doubles as "dlsm serve" the way it is today, before the
-// storage engine exists: it prints that serve is not implemented and
-// exits 1 (cmd/dlsm/main.go). The campaign must then fail early, in its
-// "start" phase, with a clear diagnostic and a full report of the holes.
+// fakeServeEnv selects how TestMain plays "dlsm serve": unset, it exits
+// like a build without serve; "recovering", it stays alive in RECOVERING
+// like "dlsm serve" before the storage engine exists (cmd/dlsm/serve.go).
+const fakeServeEnv = "DLSM_MDL002_TEST_SERVE"
+
+// TestMain doubles as "dlsm serve" before the storage engine exists. By
+// default it prints that serve is not implemented and exits 1; with
+// fakeServeEnv=recovering it answers /health/live 200 and every other
+// admin request 503, forever. Either way the campaign must fail early, in
+// its "start" phase, with a clear diagnostic and a full report of holes.
 func TestMain(m *testing.M) {
 	if len(os.Args) > 1 && os.Args[1] == "serve" {
+		if os.Getenv(fakeServeEnv) == "recovering" {
+			os.Exit(fakeRecoveringServe(os.Args[2:]))
+		}
 		fmt.Fprintln(os.Stderr, "dlsm serve: not implemented yet")
 		os.Exit(1)
 	}
 	os.Exit(m.Run())
+}
+
+// fakeRecoveringServe listens on standalone.adminPort of --config and
+// never becomes ready.
+func fakeRecoveringServe(args []string) int {
+	var cfgPath string
+	for _, a := range args {
+		if v, ok := strings.CutPrefix(a, "--config="); ok {
+			cfgPath = v
+		}
+	}
+	data, err := os.ReadFile(cfgPath)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 2
+	}
+	var cfg struct {
+		Standalone struct {
+			AdminPort int `json:"adminPort"`
+		} `json:"standalone"`
+	}
+	if err := json.Unmarshal(data, &cfg); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 2
+	}
+	ln, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", cfg.Standalone.AdminPort))
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 2
+	}
+	fmt.Println(`{"level":"WARN","event":"engine.unavailable","lifecycle":"RECOVERING"}`)
+	h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/health/live" {
+			_, _ = w.Write([]byte(`{"protocolVersion":1,"status":"OK","lifecycle":"RECOVERING"}`))
+			return
+		}
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = w.Write([]byte(`{"status":"ERROR","code":"NODE_NOT_READY","lifecycle":"RECOVERING"}`))
+	})
+	_ = http.Serve(ln, h)
+	return 1
 }
 
 func newMDLCase(t *testing.T) *harness.Case {
@@ -116,6 +169,42 @@ func TestMDL002FailsEarlyWithoutEngine(t *testing.T) {
 	}
 	if !found {
 		t.Fatalf("campaign.json not in artifactPaths %v", c.ArtifactPaths())
+	}
+}
+
+// "dlsm serve" that stays alive in RECOVERING (the build before the
+// engine exists) fails the campaign in phase "start" after the readiness
+// budget, not after the whole campaign budget, and names the state.
+func TestMDL002FailsEarlyWhenServeStaysRecovering(t *testing.T) {
+	t.Setenv(fakeServeEnv, "recovering")
+	old := mdlReadyWait
+	mdlReadyWait = 2 * time.Second
+	t.Cleanup(func() { mdlReadyWait = old })
+
+	c := newMDLCase(t)
+	sc, _ := Lookup(All(), "CP1-MDL-002")
+	params, err := ResolveParams(sc.Params, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	env := NewEnv(c, 12345, params)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	began := time.Now()
+	err = sc.Run(ctx, env)
+
+	var f *Failure
+	if !errors.As(err, &f) {
+		t.Fatalf("Run = %v, want a *Failure", err)
+	}
+	if f.Phase != "start" || !strings.Contains(f.Diagnostic, "HTTP 503") || !strings.Contains(f.Diagnostic, "engine.unavailable") {
+		t.Fatalf("failure %q: %q", f.Phase, f.Diagnostic)
+	}
+	if ctx.Err() != nil || time.Since(began) > 30*time.Second {
+		t.Fatalf("the start waited %v, not the readiness budget", time.Since(began))
+	}
+	if rep := readCampaign(t, c); rep.Result != resultFailed || !strings.Contains(rep.Failure, "start") {
+		t.Fatalf("report result %s failure %q", rep.Result, rep.Failure)
 	}
 }
 

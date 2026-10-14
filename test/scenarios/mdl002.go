@@ -279,16 +279,43 @@ func (r *mdlRun) newRecord(s mdlStep, row string) *cycleRecord {
 	return rec
 }
 
+// mdlReadyWait bounds every wait for READY by the standalone readiness
+// budget (spec File 01 §26.1), not by the whole campaign budget: a process
+// that stays alive in RECOVERING (e.g. "dlsm serve" before the engine
+// exists) fails the start at once with its last log lines. A variable only
+// so the test can shorten it.
+var mdlReadyWait = 20 * time.Second
+
 // startReady starts p and waits for READY; a process that ends first is
-// reported with its exit and the start of its stderr.
+// reported with its exit and the start of its stderr, one that is still
+// not READY after mdlReadyWait with the end of its stdout log.
 func (r *mdlRun) startReady(p *harness.ChildProcess, cl *harness.Client, opts harness.StartOptions) error {
 	if err := p.Start(r.ctx, opts); err != nil {
 		return err
 	}
-	if err := harness.WaitReady(r.ctx, cl, p); err != nil {
-		return fmt.Errorf("%w%s", err, stderrTail(p))
+	ctx, cancel := context.WithTimeout(r.ctx, mdlReadyWait)
+	defer cancel()
+	if err := harness.WaitReady(ctx, cl, p); err != nil {
+		return fmt.Errorf("%w%s%s", err, stderrTail(p), stdoutTail(p))
 	}
 	return nil
+}
+
+// stdoutTail returns the last lines (at most 600 bytes) of the latest
+// start's stdout log, e.g. the lifecycle and engine.unavailable events.
+func stdoutTail(p *harness.ChildProcess) string {
+	data, err := os.ReadFile(p.StdoutPath(p.Starts()))
+	data = bytes.TrimSpace(data)
+	if err != nil || len(data) == 0 {
+		return ""
+	}
+	if len(data) > 600 {
+		data = data[len(data)-600:]
+		if i := bytes.IndexByte(data, '\n'); i >= 0 {
+			data = data[i+1:]
+		}
+	}
+	return "; stdout: " + string(data)
 }
 
 // stderrTail returns the first bytes of the latest start's stderr.
