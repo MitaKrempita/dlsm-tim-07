@@ -22,6 +22,18 @@ FROM debian:trixie-20261005-slim@sha256:a29215f6a35e51e22adffa17f89e9d2ef06214e6
 COPY --from=build /out/dlsm /usr/local/bin/dlsm
 COPY config/cluster.json /etc/dlsm/cluster.json
 EXPOSE 8080 8082
+# Ready means GET /health/ready returns 200 (spec File 01 §20.1); the image
+# has no curl, so the probe is the dlsm binary itself. "./dbctl up standalone"
+# waits for "healthy" through "docker compose up --wait", never through a
+# host port (CLAUDE.md §10-L5). A probe runs every second, so readiness is
+# seen about a second after it happens, well inside the 20 s budget (File 01
+# §26.1). Failures in the 20 s start period do not count; afterwards three
+# failures in a row mark the container unhealthy (RECOVERING or FAILED).
+# No --start-interval: the Dockerfile frontend before 1.6 (Docker Engine
+# before 25) rejects the flag and the whole build fails, and File 01 §14.3
+# names no minimum Docker version.
+HEALTHCHECK --interval=1s --timeout=3s --start-period=20s --retries=3 \
+    CMD ["/usr/local/bin/dlsm", "healthcheck"]
 ENTRYPOINT ["/usr/local/bin/dlsm"]
 CMD ["serve", "--node-id=standalone", "--data-dir=/var/lib/dlsm", "--config=/etc/dlsm/cluster.json"]
 
