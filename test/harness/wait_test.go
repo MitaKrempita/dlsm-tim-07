@@ -66,7 +66,7 @@ func TestWaitTokenReturnsEvidence(t *testing.T) {
 		if polls.Add(1) >= 3 {
 			state = TokenTriggered
 		}
-		jsonReply(w, 200, fmt.Sprintf(`{"token":"put-42","state":%q,"name":"wal.after-sync.before-memtable","action":"PAUSE","hits":1,"triggers":1}`, state))
+		jsonReply(w, 200, fmt.Sprintf(`{"token":"put-42","state":%q,"name":"wal.after-sync.before-memtable","action":"PAUSE","hits":1,"triggerCount":1}`, state))
 	})
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()

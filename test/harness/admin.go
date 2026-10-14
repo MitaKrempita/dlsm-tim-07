@@ -68,14 +68,14 @@ type FailpointParameters struct {
 // names are the harness's expectation of internal/failpoint (DESIGN.md,
 // "test/harness").
 type TokenStatus struct {
-	Token       string `json:"token"`
-	State       string `json:"state"`
-	Name        string `json:"name"`
-	Action      string `json:"action"`
-	Hits        int64  `json:"hits"`
-	Triggers    int64  `json:"triggers"`
-	PrefixBytes *int64 `json:"prefixBytes,omitempty"`
-	FrameLength *int64 `json:"frameLength,omitempty"`
+	Token        string `json:"token"`
+	State        string `json:"state"`
+	Name         string `json:"name"`
+	Action       string `json:"action"`
+	Hits         int64  `json:"hits"`
+	TriggerCount int64  `json:"triggerCount"`
+	PrefixBytes  *int64 `json:"prefixBytes,omitempty"`
+	FrameLength  *int64 `json:"frameLength,omitempty"`
 }
 
 // Reached reports whether the state proves the hook was reached.
