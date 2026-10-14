@@ -115,16 +115,16 @@ func reportPath(reportsDir string, seed uint64) string {
 
 // reproduceCommand is the dbctl command that repeats one scenario with
 // the same seed and parameter values.
-func reproduceCommand(id string, seed uint64, params map[string]string) string {
+func reproduceCommand(caseID string, seed uint64, params map[string]string) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "./dbctl test %s --case %s --seed %s", Suite, id, harness.FormatSeed(seed))
+	fmt.Fprintf(&b, "./dbctl test %s --case %s --seed %s", Suite, caseID, harness.FormatSeed(seed))
 	names := make([]string, 0, len(params))
 	for name := range params {
 		names = append(names, name)
 	}
 	slices.Sort(names)
 	for _, name := range names {
-		fmt.Fprintf(&b, " --param %s.%s=%s", id, name, params[name])
+		fmt.Fprintf(&b, " --param %s.%s=%s", caseID, name, params[name])
 	}
 	return b.String()
 }

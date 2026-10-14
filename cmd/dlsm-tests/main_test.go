@@ -61,8 +61,8 @@ func fileExists(path string) bool {
 	return err == nil
 }
 
-func sc(id string, run scenarios.RunFunc) scenarios.Scenario {
-	return scenarios.Scenario{ID: id, Title: "test " + id, Owner: "Fića", Run: run}
+func sc(caseID string, run scenarios.RunFunc) scenarios.Scenario {
+	return scenarios.Scenario{ID: caseID, Title: "test " + caseID, Owner: "Fića", Run: run}
 }
 
 func pass(context.Context, *scenarios.Env) error { return nil }
@@ -381,10 +381,10 @@ func TestDuplicateCaseRunsOnce(t *testing.T) {
 }
 
 func paramRegistry(got map[string]int64) []scenarios.Scenario {
-	mk := func(id string, specs ...scenarios.ParamSpec) scenarios.Scenario {
-		s := sc(id, func(_ context.Context, env *scenarios.Env) error {
+	mk := func(caseID string, specs ...scenarios.ParamSpec) scenarios.Scenario {
+		s := sc(caseID, func(_ context.Context, env *scenarios.Env) error {
 			for _, p := range specs {
-				got[id+"."+p.Name] = env.Params.Int(p.Name)
+				got[caseID+"."+p.Name] = env.Params.Int(p.Name)
 			}
 			return nil
 		})

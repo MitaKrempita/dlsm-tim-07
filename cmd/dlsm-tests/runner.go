@@ -86,7 +86,7 @@ type runner struct {
 
 // plan is one selected ID.
 type plan struct {
-	id     string
+	caseID string
 	sc     scenarios.Scenario
 	known  bool
 	params scenarios.Params
@@ -94,20 +94,20 @@ type plan struct {
 
 func (r *runner) execute(args []string) int {
 	seed := harness.FormatSeed(r.inv.Seed)
-	ids := slices.Clone(r.inv.Cases)
-	if len(ids) == 0 {
+	caseIDs := slices.Clone(r.inv.Cases)
+	if len(caseIDs) == 0 {
 		for _, s := range r.registry {
-			ids = append(ids, s.ID)
+			caseIDs = append(caseIDs, s.ID)
 		}
 	}
-	plans, errs := r.plan(ids)
+	plans, errs := r.plan(caseIDs)
 
 	r.report = &Report{
 		SchemaVersion:   1,
 		Suite:           Suite,
 		Seed:            seed,
 		RunID:           r.inv.Opts.RunID,
-		SelectedCaseIDs: ids,
+		SelectedCaseIDs: caseIDs,
 		Configuration: RunConfig{
 			Arguments:          append([]string{}, args...),
 			WorkRoot:           r.inv.Opts.WorkRoot,
@@ -139,7 +139,7 @@ func (r *runner) execute(args []string) int {
 			}
 			res.Phase = PhaseConfiguration
 			res.Diagnostic = "invocation rejected before any scenario ran: " + strings.Join(errs, "; ")
-			res.ArtifactPaths = r.stubTrace(p.id, res.Diagnostic)
+			res.ArtifactPaths = r.stubTrace(p.caseID, res.Diagnostic)
 			res.Configuration = r.caseConfig(p)
 		}
 		r.writeReport()
@@ -149,7 +149,7 @@ func (r *runner) execute(args []string) int {
 	// dies mid-suite leaves a trace for each unrun entry too (CLAUDE.md §6,
 	// "Izveštaj"). A scenario's own trace replaces it when the scenario runs.
 	for i, p := range plans {
-		r.report.Cases[i].ArtifactPaths = r.stubTrace(p.id, r.report.Cases[i].Diagnostic)
+		r.report.Cases[i].ArtifactPaths = r.stubTrace(p.caseID, r.report.Cases[i].Diagnostic)
 	}
 	r.writeReport()
 
@@ -159,7 +159,7 @@ func (r *runner) execute(args []string) int {
 			res := &r.report.Cases[i]
 			res.Phase = PhaseSetup
 			res.Diagnostic = err.Error()
-			res.ArtifactPaths = r.stubTrace(p.id, err.Error())
+			res.ArtifactPaths = r.stubTrace(p.caseID, err.Error())
 			res.Configuration = r.caseConfig(p)
 		}
 		r.writeReport()
@@ -170,7 +170,7 @@ func (r *runner) execute(args []string) int {
 		if r.ctx.Err() != nil {
 			res := &r.report.Cases[i]
 			res.Diagnostic = "the runner was interrupted before this scenario ran"
-			res.ArtifactPaths = r.stubTrace(p.id, res.Diagnostic)
+			res.ArtifactPaths = r.stubTrace(p.caseID, res.Diagnostic)
 			res.Configuration = r.caseConfig(p)
 			continue
 		}
@@ -213,28 +213,28 @@ func (r *runner) writeReport() {
 // "name=value", applied to every selected scenario that declares name,
 // or "ID.name=value" for one selected scenario. Every error is collected,
 // and none of them lets a scenario run.
-func (r *runner) plan(ids []string) ([]plan, []string) {
+func (r *runner) plan(caseIDs []string) ([]plan, []string) {
 	var errs []string
-	plans := make([]plan, len(ids))
+	plans := make([]plan, len(caseIDs))
 	index := map[string]int{}
-	for i, id := range ids {
-		sc, ok := scenarios.Lookup(r.registry, id)
-		plans[i] = plan{id: id, sc: sc, known: ok}
-		index[id] = i
+	for i, caseID := range caseIDs {
+		sc, ok := scenarios.Lookup(r.registry, caseID)
+		plans[i] = plan{caseID: caseID, sc: sc, known: ok}
+		index[caseID] = i
 		if !ok {
-			errs = append(errs, fmt.Sprintf("unknown scenario ID %q (see --list)", id))
+			errs = append(errs, fmt.Sprintf("unknown scenario ID %q (see --list)", caseID))
 		}
 	}
 	overrides := map[string]map[string]string{}
-	add := func(raw, id, name, value string) {
-		if overrides[id] == nil {
-			overrides[id] = map[string]string{}
+	add := func(raw, caseID, name, value string) {
+		if overrides[caseID] == nil {
+			overrides[caseID] = map[string]string{}
 		}
-		if _, dup := overrides[id][name]; dup {
-			errs = append(errs, fmt.Sprintf("--param %q: %s.%s is given twice", raw, id, name))
+		if _, dup := overrides[caseID][name]; dup {
+			errs = append(errs, fmt.Sprintf("--param %q: %s.%s is given twice", raw, caseID, name))
 			return
 		}
-		overrides[id][name] = value
+		overrides[caseID][name] = value
 	}
 	for _, raw := range r.inv.Params {
 		key, value, ok := strings.Cut(raw, "=")
@@ -242,18 +242,18 @@ func (r *runner) plan(ids []string) ([]plan, []string) {
 			errs = append(errs, fmt.Sprintf("--param %q: expected [ID.]name=value", raw))
 			continue
 		}
-		if id, name, scoped := strings.Cut(key, "."); scoped {
-			if _, sel := index[id]; !sel {
-				errs = append(errs, fmt.Sprintf("--param %q: scenario %s is not selected", raw, id))
+		if caseID, name, scoped := strings.Cut(key, "."); scoped {
+			if _, sel := index[caseID]; !sel {
+				errs = append(errs, fmt.Sprintf("--param %q: scenario %s is not selected", raw, caseID))
 				continue
 			}
-			add(raw, id, name, value)
+			add(raw, caseID, name, value)
 			continue
 		}
 		applied := false
 		for _, p := range plans {
 			if p.known && slices.ContainsFunc(p.sc.Params, func(s scenarios.ParamSpec) bool { return s.Name == key }) {
-				add(raw, p.id, key, value)
+				add(raw, p.caseID, key, value)
 				applied = true
 			}
 		}
@@ -265,9 +265,9 @@ func (r *runner) plan(ids []string) ([]plan, []string) {
 		if !p.known {
 			continue
 		}
-		params, err := scenarios.ResolveParams(p.sc.Params, overrides[p.id])
+		params, err := scenarios.ResolveParams(p.sc.Params, overrides[p.caseID])
 		if err != nil {
-			errs = append(errs, fmt.Sprintf("%s: %v", p.id, err))
+			errs = append(errs, fmt.Sprintf("%s: %v", p.caseID, err))
 			params, _ = scenarios.ResolveParams(p.sc.Params, nil) // defaults for the report
 		}
 		plans[i].params = params
@@ -278,7 +278,7 @@ func (r *runner) plan(ids []string) ([]plan, []string) {
 // newResult is the entry of p before it runs.
 func (r *runner) newResult(p plan) CaseResult {
 	res := CaseResult{
-		ID:            p.id,
+		ID:            p.caseID,
 		Status:        StatusFailed,
 		Seed:          harness.FormatSeed(r.inv.Seed),
 		ArtifactPaths: []string{},
@@ -300,21 +300,21 @@ func (r *runner) caseConfig(p plan) *CaseConfig {
 		RunID:          r.inv.Opts.RunID,
 		BudgetMs:       p.sc.EffectiveBudget().Milliseconds(),
 		Parameters:     values,
-		WorkDir:        filepath.Join(r.inv.Opts.WorkRoot, r.inv.Opts.RunID, p.id),
+		WorkDir:        filepath.Join(r.inv.Opts.WorkRoot, r.inv.Opts.RunID, p.caseID),
 		DlsmBinary:     r.inv.Opts.DlsmBinary,
 		ConfigTemplate: r.inv.Opts.ConfigTemplate,
-		Reproduce:      reproduceCommand(p.id, r.inv.Seed, values),
+		Reproduce:      reproduceCommand(p.caseID, r.inv.Seed, values),
 	}
 }
 
 // stubTrace writes a trace with one note for a scenario that never got a
 // harness.Case, so its artifactPaths still name a trace.
-func (r *runner) stubTrace(id, note string) []string {
-	path := filepath.Join(r.artifactsRoot, id, "trace.json")
-	t := harness.NewTrace(id, r.inv.Seed, r.inv.Opts.RunID)
+func (r *runner) stubTrace(caseID, note string) []string {
+	path := filepath.Join(r.artifactsRoot, caseID, "trace.json")
+	t := harness.NewTrace(caseID, r.inv.Seed, r.inv.Opts.RunID)
 	t.Note("", note)
 	if err := t.WriteFile(path); err != nil {
-		fmt.Fprintf(r.stderr, "dlsm-tests: %s: %v\n", id, err)
+		fmt.Fprintf(r.stderr, "dlsm-tests: %s: %v\n", caseID, err)
 		return []string{}
 	}
 	return []string{path}
@@ -379,7 +379,7 @@ func (r *runner) runCase(p plan) (res CaseResult) {
 	}
 
 	c, err := harness.NewCase(harness.CaseConfig{
-		CaseID:         p.id,
+		CaseID:         p.caseID,
 		Seed:           r.inv.Seed,
 		RunID:          r.inv.Opts.RunID,
 		WorkRoot:       r.inv.Opts.WorkRoot,
@@ -388,13 +388,13 @@ func (r *runner) runCase(p plan) (res CaseResult) {
 		ConfigTemplate: r.inv.Opts.ConfigTemplate,
 	})
 	if err != nil {
-		res.ArtifactPaths = r.stubTrace(p.id, "setup failed: "+err.Error())
+		res.ArtifactPaths = r.stubTrace(p.caseID, "setup failed: "+err.Error())
 		fail(PhaseSetup, err.Error(), scenarios.Progress{})
 		return res
 	}
 	budget := p.sc.EffectiveBudget()
 	env := scenarios.NewEnv(c, r.inv.Seed, p.params)
-	c.Trace.Note("", fmt.Sprintf("scenario %s seed %s run %s budget %s", p.id, harness.FormatSeed(r.inv.Seed), r.inv.Opts.RunID, budget))
+	c.Trace.Note("", fmt.Sprintf("scenario %s seed %s run %s budget %s", p.caseID, harness.FormatSeed(r.inv.Seed), r.inv.Opts.RunID, budget))
 
 	ctx, cancel := context.WithTimeout(r.ctx, budget)
 	defer cancel()
@@ -447,7 +447,7 @@ func (r *runner) runCase(p plan) (res CaseResult) {
 	case interrupted:
 		fail(prog.Phase, fmt.Sprintf("runner interrupted in phase %q", prog.Phase), prog)
 	case errors.Is(runErr, scenarios.ErrNotImplemented):
-		fail(PhaseNotImplemented, fmt.Sprintf("%s is not implemented yet (owner: %s)", p.id, p.sc.Owner), prog)
+		fail(PhaseNotImplemented, fmt.Sprintf("%s is not implemented yet (owner: %s)", p.caseID, p.sc.Owner), prog)
 	case errors.As(runErr, &pe):
 		fail(prog.Phase, pe.Error()+" (stack in panic.txt)", prog)
 	case errors.As(runErr, &f):

@@ -133,9 +133,9 @@ func parseArgs(args []string, def options, stderr io.Writer) (invocation, error)
 	if fs.NArg() > 0 {
 		return inv, fmt.Errorf("unexpected argument %q", fs.Arg(0))
 	}
-	for _, id := range cases {
-		if !slices.Contains(inv.Cases, id) {
-			inv.Cases = append(inv.Cases, id)
+	for _, caseID := range cases {
+		if !slices.Contains(inv.Cases, caseID) {
+			inv.Cases = append(inv.Cases, caseID)
 		}
 	}
 	if inv.List {
@@ -148,11 +148,11 @@ func parseArgs(args []string, def options, stderr io.Writer) (invocation, error)
 		return inv, errors.New("--seed N is required to run scenarios (--list needs none)")
 	}
 	if inv.Opts.RunID == "" {
-		id, err := newRunID()
+		runID, err := newRunID()
 		if err != nil {
 			return inv, err
 		}
-		inv.Opts.RunID = id
+		inv.Opts.RunID = runID
 	}
 	if !harness.ValidRequestID(inv.Opts.RunID) || inv.Opts.RunID == "." || inv.Opts.RunID == ".." {
 		return inv, fmt.Errorf("invalid run id %q", inv.Opts.RunID)
