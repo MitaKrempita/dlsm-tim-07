@@ -324,6 +324,8 @@ func TestPutBodyValidation(t *testing.T) {
 		"value null":             `{"value":null}`,
 		"value missing":          `{"other":"QQ=="}`,
 		"value not a string":     `{"value":5}`,
+		"value in other case":    `{"Value":"QQ=="}`,
+		"value in upper case":    `{"VALUE":"QQ=="}`,
 		"body null":              `null`,
 		"body array":             `["QQ=="]`,
 		"body empty":             ``,
@@ -571,6 +573,40 @@ func TestDeadlineExceeded(t *testing.T) {
 	r := h.do("PUT", "/v1/kv/k", `{"value":"QQ=="}`, map[string]*string{"X-Request-Timeout-Ms": ptr("100")})
 	r.wantError(t, 504, "DEADLINE_EXCEEDED")
 	r.wantRetryable(t, true)
+}
+
+// slowBody delivers its content only after wait, like a client that sends
+// the body slowly. The wait is the stimulus, not the proof: the proof is
+// that the budget spent on reading the body is not granted again.
+type slowBody struct {
+	wait <-chan time.Time
+	r    io.Reader
+}
+
+func (b *slowBody) Read(p []byte) (int, error) {
+	if b.wait != nil {
+		<-b.wait
+		b.wait = nil
+	}
+	return b.r.Read(p)
+}
+
+// TestDeadlineStartsAtReceipt checks that the X-Request-Timeout-Ms budget
+// is measured from receipt, so time spent reading the body counts (PI
+// §17.3), and that an exhausted budget never reaches the engine.
+func TestDeadlineStartsAtReceipt(t *testing.T) {
+	h := newHarness(t)
+	body := &slowBody{wait: time.After(300 * time.Millisecond), r: strings.NewReader(`{"value":"QQ=="}`)}
+	req := httptest.NewRequest("PUT", "/v1/kv/k", body)
+	req.Header.Set("X-Request-Id", goodID)
+	req.Header.Set("X-Request-Timeout-Ms", "100")
+	rec := httptest.NewRecorder()
+	h.h.ServeHTTP(rec, req)
+	r := checkEnvelope(t, rec.Code, rec.Header(), rec.Body.Bytes())
+	r.wantError(t, 504, "DEADLINE_EXCEEDED")
+	if h.store.callCount() != 0 {
+		t.Fatal("store called after the budget was spent")
+	}
 }
 
 func TestLifecycleNotReady(t *testing.T) {

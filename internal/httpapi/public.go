@@ -131,15 +131,17 @@ type outcome struct {
 }
 
 func (h *publicHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	// The budget starts at receipt, before the body is read (PI §17.3);
+	// time.Now carries a monotonic reading, so the deadline does too.
+	received := time.Now()
 	tw := &trackingWriter{ResponseWriter: w}
 	requestID, idOK := h.ids.requestID(r)
 	defer recoverPanic(r.Context(), h.logger, tw, requestID, true)
-	start := time.Now()
-	out := h.serve(tw, r, requestID, idOK)
-	h.logRequest(r.Context(), requestID, out, time.Since(start))
+	out := h.serve(tw, r, requestID, idOK, received)
+	h.logRequest(r.Context(), requestID, out, time.Since(received))
 }
 
-func (h *publicHandler) serve(w http.ResponseWriter, r *http.Request, requestID string, idOK bool) outcome {
+func (h *publicHandler) serve(w http.ResponseWriter, r *http.Request, requestID string, idOK bool, received time.Time) outcome {
 	op := operationName(r)
 	fail := func(e *apiError) outcome {
 		writeError(w, requestID, true, e)
@@ -192,13 +194,13 @@ func (h *publicHandler) serve(w http.ResponseWriter, r *http.Request, requestID 
 	if e := h.notReady(); e != nil {
 		return fail(e)
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), time.Duration(timeoutMs)*time.Millisecond)
+	ctx, cancel := context.WithDeadline(r.Context(), received.Add(time.Duration(timeoutMs)*time.Millisecond))
 	defer cancel()
 	if h.withRequest != nil {
 		ctx = h.withRequest(ctx, requestID, standalonePartitionID)
 	}
-	// The engine checks the deadline again before it assigns a sequence
-	// (CLAUDE.md §10-B9); this check only spares it a hopeless call.
+	// The budget may already be spent reading a slow body. The engine checks
+	// the deadline again before it assigns a sequence (CLAUDE.md §10-B9).
 	if ctx.Err() != nil {
 		return fail(h.engineError(ctx.Err()))
 	}
@@ -351,10 +353,13 @@ func validKey(key string) bool {
 
 // readPutValue reads {"value":"<Base64>"} and returns the decoded bytes.
 // The whole body is decoded with one json.Unmarshal, which rejects anything
-// after the object; unknown fields are ignored (PI §17.4). value is a
-// *string, so a missing field and null are both rejected. CR and LF are
-// rejected explicitly, because the Base64 decoder skips them even in strict
-// mode; Strict also rejects non-zero padding bits (CLAUDE.md §10-I6).
+// after the object; unknown fields are ignored (PI §17.4). The object is
+// decoded into a map, not a struct, because struct decoding matches field
+// names case-insensitively and would accept "Value" or "VALUE" in place of
+// the missing required "value". value is a *string, so a missing field and
+// null are both rejected. CR and LF are rejected explicitly, because the
+// Base64 decoder skips them even in strict mode; Strict also rejects
+// non-zero padding bits (CLAUDE.md §10-I6).
 func readPutValue(w http.ResponseWriter, r *http.Request) ([]byte, *apiError) {
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxPutBody))
 	if err != nil {
@@ -364,19 +369,19 @@ func readPutValue(w http.ResponseWriter, r *http.Request) ([]byte, *apiError) {
 		}
 		return nil, invalidRequest("The request body could not be read.")
 	}
-	var req struct {
-		Value *string `json:"value"`
-	}
-	if err := json.Unmarshal(body, &req); err != nil {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(body, &fields); err != nil {
 		return nil, invalidRequest(`The body must be a JSON object {"value":"<Base64>"}.`)
 	}
-	if req.Value == nil {
+	var encoded *string
+	raw, ok := fields["value"]
+	if !ok || json.Unmarshal(raw, &encoded) != nil || encoded == nil {
 		return nil, invalidRequest(`The field "value" is required and must be a string.`)
 	}
-	if strings.ContainsAny(*req.Value, "\r\n") {
+	if strings.ContainsAny(*encoded, "\r\n") {
 		return nil, invalidRequest("The value must be standard padded Base64 without line breaks.")
 	}
-	value, err := base64.StdEncoding.Strict().DecodeString(*req.Value)
+	value, err := base64.StdEncoding.Strict().DecodeString(*encoded)
 	if err != nil {
 		return nil, invalidRequest("The value must be standard padded Base64 without line breaks.")
 	}
