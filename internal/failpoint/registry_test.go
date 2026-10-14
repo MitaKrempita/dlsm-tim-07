@@ -376,10 +376,67 @@ func TestCrashLogsThenExits(t *testing.T) {
 	if err == nil {
 		t.Fatal("Hit returned nil after a returning exit function")
 	}
-	for _, want := range []string{`"event":"failpoint.triggered"`, `"failpoint":"recovery.after-manifest-load"`,
+	for _, want := range []string{`"msg":"failpoint.triggered"`, `"failpoint":"recovery.after-manifest-load"`,
 		`"action":"CRASH"`, `"token":"c"`, `"requestId":"r1"`} {
 		if !strings.Contains(logAtExit, want) {
 			t.Fatalf("log before exit lacks %s: %s", want, logAtExit)
+		}
+	}
+}
+
+// TestLogMessageIsStableEventName covers every registry log line: the
+// message is the stable event name from DESIGN.md and no record carries an
+// "event" attribute, because the cmd/dlsm handler renames msg to event
+// (CLAUDE.md §10-I15) and a second "event" key would duplicate it.
+func TestLogMessageIsStableEventName(t *testing.T) {
+	var buf bytes.Buffer
+	var mu sync.Mutex
+	logger := slog.New(slog.NewJSONHandler(&lockedWriter{w: &buf, mu: &mu}, nil))
+	r := failpoint.New(failpoint.Options{TestMode: true, Logger: logger, Exit: func(int) {}})
+	ctx := context.Background()
+
+	put(t, r, "io", `{"name":"wal.before-append","action":"IO_ERROR"}`)
+	_ = r.Hit(ctx, "wal.before-append")
+	put(t, r, "p", `{"name":"rotation.after-switch.before-flush","action":"PAUSE"}`)
+	done := make(chan error, 1)
+	go func() { done <- r.Hit(ctx, "rotation.after-switch.before-flush") }()
+	waitState(t, r, "p", failpoint.StateTriggered)
+	if _, err := r.Release("p"); err != nil {
+		t.Fatal(err)
+	}
+	<-done
+	put(t, r, "to", `{"name":"wal.after-sync.before-memtable","action":"PAUSE","pauseTimeoutMs":1}`)
+	_ = r.Hit(ctx, "wal.after-sync.before-memtable")
+	put(t, r, "c", `{"name":"recovery.after-manifest-load","action":"CRASH"}`)
+	_ = r.Hit(ctx, "recovery.after-manifest-load")
+	r.Delete("io")
+	r.DeleteAll()
+
+	allowed := map[string]bool{"failpoint.armed": true, "failpoint.triggered": true,
+		"failpoint.released": true, "failpoint.pause-timeout": true,
+		"failpoint.deleted": true, "failpoint.deleted-all": true}
+	seen := map[string]bool{}
+	mu.Lock()
+	lines := strings.Split(strings.TrimSpace(buf.String()), "\n")
+	mu.Unlock()
+	for _, line := range lines {
+		var rec map[string]json.RawMessage
+		if err := json.Unmarshal([]byte(line), &rec); err != nil {
+			t.Fatalf("log line is not JSON: %s", line)
+		}
+		if _, ok := rec["event"]; ok {
+			t.Errorf("log line has an event attribute: %s", line)
+		}
+		var msg string
+		_ = json.Unmarshal(rec["msg"], &msg)
+		if !allowed[msg] {
+			t.Errorf("message %q is not a stable event name: %s", msg, line)
+		}
+		seen[msg] = true
+	}
+	for name := range allowed {
+		if !seen[name] {
+			t.Errorf("no log line with event %s", name)
 		}
 	}
 }

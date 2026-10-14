@@ -89,8 +89,10 @@ type Options struct {
 	// TestMode enables failpoints (TEST_MODE=true). Without it Hit has no
 	// effect and Put is refused.
 	TestMode bool
-	// Logger receives one event per activation, release and timeout. Nil
-	// discards.
+	// Logger receives one event per activation, release and timeout. The
+	// message is the stable event name (e.g. "failpoint.triggered"); no
+	// "event" attribute is added, since the cmd/dlsm handler renames the
+	// message key to event. Nil discards.
 	Logger *slog.Logger
 	// Exit ends the process for CRASH. Nil means os.Exit.
 	Exit func(code int)
@@ -185,7 +187,7 @@ func (r *Registry) Put(token string, spec Rule) (TokenStatus, error) {
 	r.armed.Add(1)
 	st := rl.status()
 	r.mu.Unlock()
-	r.log.Info("failpoint armed", "event", "failpoint.armed", "failpoint", spec.Name,
+	r.log.Info("failpoint.armed", "failpoint", spec.Name,
 		"action", string(spec.Action), "token", token)
 	return st, nil
 }
@@ -221,7 +223,7 @@ func (r *Registry) Release(token string) (TokenStatus, error) {
 	st := rl.status()
 	r.mu.Unlock()
 	if released {
-		r.log.Info("failpoint released", "event", "failpoint.released", "failpoint", rl.spec.Name,
+		r.log.Info("failpoint.released", "failpoint", rl.spec.Name,
 			"action", string(rl.spec.Action), "token", token)
 	}
 	return st, nil
@@ -234,7 +236,7 @@ func (r *Registry) Delete(token string) bool {
 	rl := r.deleteLocked(token)
 	r.mu.Unlock()
 	if rl != nil {
-		r.log.Info("failpoint deleted", "event", "failpoint.deleted", "failpoint", rl.spec.Name,
+		r.log.Info("failpoint.deleted", "failpoint", rl.spec.Name,
 			"action", string(rl.spec.Action), "token", token)
 	}
 	return rl != nil
@@ -250,7 +252,7 @@ func (r *Registry) DeleteAll() {
 	}
 	r.mu.Unlock()
 	if n > 0 {
-		r.log.Info("failpoints deleted", "event", "failpoint.deleted-all", "count", n)
+		r.log.Info("failpoint.deleted-all", "count", n)
 	}
 }
 
@@ -357,7 +359,7 @@ func (rl *rule) activateLocked(hit int64) activation {
 // perform logs the activation and carries out its action without mu.
 func (r *Registry) perform(ctx context.Context, a activation) error {
 	spec, token := a.rl.spec, a.rl.token
-	attrs := []any{"event", "failpoint.triggered", "failpoint", spec.Name,
+	attrs := []any{"failpoint", spec.Name,
 		"action", string(spec.Action), "token", token, "hit", a.hit, "trigger", a.trigger}
 	if spec.Name == PrefixFailpoint {
 		attrs = append(attrs, "prefixBytes", a.prefixBytes, "frameLength", a.frameLength)
@@ -374,14 +376,14 @@ func (r *Registry) perform(ctx context.Context, a activation) error {
 
 	switch spec.Action {
 	case ActionCrash:
-		r.log.Warn("failpoint triggered", attrs...)
+		r.log.Warn("failpoint.triggered", attrs...)
 		r.exit(CrashExitCode)
 		return errCrashReturned
 	case ActionIOError:
-		r.log.Warn("failpoint triggered", attrs...)
+		r.log.Warn("failpoint.triggered", attrs...)
 		return &InjectedError{Failpoint: spec.Name, Token: token, ErrorCode: spec.ErrorCode}
 	case ActionPause:
-		r.log.Info("failpoint triggered", attrs...)
+		r.log.Info("failpoint.triggered", attrs...)
 		return r.wait(a)
 	}
 	return nil
@@ -410,7 +412,7 @@ func (r *Registry) wait(a activation) error {
 		return nil // released concurrently with the timer
 	}
 	spec := a.rl.spec
-	r.log.Warn("failpoint pause timed out", "event", "failpoint.pause-timeout", "failpoint", spec.Name,
+	r.log.Warn("failpoint.pause-timeout", "failpoint", spec.Name,
 		"action", string(spec.Action), "token", a.rl.token, "pauseTimeoutMs", spec.PauseTimeoutMs)
 	if e, _ := lookup(spec.Name); e.ioError {
 		return &PauseTimeoutError{Failpoint: spec.Name, Token: a.rl.token}
