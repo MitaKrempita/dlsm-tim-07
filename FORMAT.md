@@ -1,6 +1,19 @@
 # FORMAT
 
-Tačan binarni format na disku. Sadržaj: spec §31.2.
+Tačan format fajlova koje dlsm trajno čuva (PI §24.1). Sadržaj: §31.2. „§N“ upućuje na `docs/spec/Checkpoint_1.md`, „PI §N“ na `docs/spec/Project_Info.md`.
+
+## Verzije formata
+
+Svaki format iz ovog fajla nosi eksplicitnu verziju (§15). Writer piše samo podržanu verziju, a reader odbija svaku drugu: oporavak prelazi u `FAILED` (§21.4), a `inspect` završava sa izlazom različitim od 0 (§25). Verzija 1 nema migraciju, a nepodržana verzija se ne tumači po pretpostavci. Nova verzija nastaje samo procedurom `CLAUDE.md` §8.3 (nov odeljak ovde, sa pravilom kompatibilnosti ili migracije, i koder, dekoder i inspektor u istom commit-u); postojeća verzija se ne menja.
+
+| Fajl | Polje | Podržano |
+|---|---|---|
+| WAL segment | u16 na offsetu 8 zaglavlja | 1 |
+| WAL zapis | u16 na offsetu 8 okvira | 1 |
+| `MANIFEST.json` | `formatVersion` | 1 |
+| `node.json` | `formatVersion` | 1 |
+
+Red za SSTable (verzija formata, §17.2) i identifikator Bloom heša (§17.5) dodaje Dimi zajedno sa formatom.
 
 ## WAL
 
@@ -13,6 +26,8 @@ Kontrolna suma je CRC32C (Castagnoli, polinom 0x82F63B78); provera: `"123456789"
 
 `lsm/wal/wal-<walSegmentId>.log`, ID kao tačno 20 decimalnih cifara dopunjenih nulama, opseg 1..2^63−1.
 
+Privremeno ime pri stvaranju (polazna vrednost, Paja): `lsm/tmp/wal-<walSegmentId>.log.tmp`, isti 20-cifreni ID. Alokator WAL ID-jeva čita ID iz oba oblika imena, pre čišćenja (§16.1). Oporavak ovaj fajl klasifikuje kao privremen i briše ga (§21.1, koraci 5–6).
+
 ### Zaglavlje segmenta (24 B)
 
 | Offset | Veličina | Polje | Validacija |
@@ -24,6 +39,8 @@ Kontrolna suma je CRC32C (Castagnoli, polinom 0x82F63B78); provera: `"123456789"
 | 20 | 4 | CRC32C bajtova 0..19 | proverava se prvo |
 
 Segment kraći od 24 B u `wal/` je CORRUPT, ne nepotpun završetak: segment ulazi u `wal/` tek posle sync-a celog zaglavlja i rename-a (§16.1).
+
+Kategorije oštećenja zaglavlja (§27): CRC → `CHECKSUM`; segment kraći od 24 B, magic, verzija, rezervisano i ID različit od imena fajla → `WAL_FRAME`. CRC se proverava prvo, a CRC32C otkriva svaku izmenu jednog bajta, pa jedan promenjen bajt u 0..23 uvek daje `CHECKSUM` (WAL-003, podslučaj d); `WAL_FRAME` nastaje samo za segment kraći od 24 B ili za zaglavlje sa ispravnim CRC-om i pogrešnim poljem (npr. ID različit od imena fajla, verzija 2).
 
 Primer, walSegmentId = 1:
 
@@ -38,15 +55,15 @@ magic            ver  rez. walSegmentId     CRC32C(bajtovi 0..19)
 |---:|---:|---|---|
 | 0 | 4 | totalFrameLength (u32) = 30 + k + v | 31..262302 |
 | 4 | 4 | totalFrameLength XOR 0xFFFFFFFF | mora se slagati |
-| 8 | 2 | verzija zapisa (u16) = 1 | |
-| 10 | 1 | vrsta: 1 = PUT, 2 = DELETE | |
-| 11 | 1 | rezervisano = 0 | |
+| 8 | 2 | verzija zapisa (u16) = 1 | druga vrednost → CORRUPT |
+| 10 | 1 | vrsta: 1 = PUT, 2 = DELETE | druga vrednost → CORRUPT |
+| 11 | 1 | rezervisano = 0 | različito od 0 → CORRUPT |
 | 12 | 8 | mutationSequence (u64) | 1..2^63−1, strogo rastući u segmentu |
 | 20 | 2 | k (u16) | 1..128 |
 | 22 | 4 | v (u32) | 0..262144; DELETE tačno 0 |
 | 26 | k | ključ | `[A-Za-z0-9._~-]` |
 | 26+k | v | vrednost | prazan PUT ima v = 0 |
-| 26+k+v | 4 | CRC32C bajtova 8..25+k+v | |
+| 26+k+v | 4 | CRC32C bajtova 8..25+k+v | neslaganje → CORRUPT |
 
 TEAM CHOICE: CRC ne pokriva prefiks dužine (bajtove 0..7); prefiks štiti komplement.
 
@@ -63,21 +80,29 @@ Oba primera su zakucana testovima (`TestHeaderExample`, `TestFrameExample`) i pr
 
 ### Redosled provera pri čitanju i klasifikacija
 
-| Korak | Provera | Ishod ako ne prođe |
-|---|---|---|
-| 1 | preostalo 0 B | kraj, segment VALID |
-| 2 | preostalo < 8 B | TORN_TAIL na početku okvira |
-| 3 | komplement dužine | CORRUPT (i u poslednjem okviru) |
-| 4 | dužina u 31..262302 | CORRUPT |
-| 5 | dužina > preostalo | TORN_TAIL na početku okvira |
-| 6 | unutrašnje dužine, verzija, vrsta, rezervisano, sequence, ključ | CORRUPT |
-| 7 | CRC32C | CORRUPT (i neposredno pre EOF-a) |
-| 8 | sequence > prethodni u segmentu | CORRUPT |
+| Korak | Provera | Ishod ako ne prođe | Kategorija |
+|---|---|---|---|
+| 1 | preostalo 0 B | kraj, segment VALID | — |
+| 2 | preostalo < 8 B | TORN_TAIL na početku okvira | — |
+| 3 | komplement dužine | CORRUPT (i u poslednjem okviru) | `WAL_LENGTH_GUARD` |
+| 4 | dužina u 31..262302 | CORRUPT | `WAL_LENGTH_GUARD` |
+| 5 | dužina > preostalo | TORN_TAIL na početku okvira | — |
+| 6 | opseg k i v, unutrašnje dužine, verzija, vrsta, rezervisano, DELETE sa v ≠ 0, opseg sequence, ključ | CORRUPT | `WAL_FRAME` |
+| 7 | CRC32C | CORRUPT (i neposredno pre EOF-a) | `CHECKSUM` |
+| 8 | sequence > prethodni u segmentu | CORRUPT | `WAL_SEQUENCE_ORDER` |
 
-Samo koraci 2 i 5 dozvoljavaju odsecanje, i to tačno do početka nepotpunog okvira. Memorija za okvir se dodeljuje tek posle koraka 4. Redosled između segmenata (prvi sequence segmenta veći od poslednjeg u prethodnom) proverava oporavak.
+Samo koraci 2 i 5 dozvoljavaju odsecanje, i to tačno do početka nepotpunog okvira. Memorija za okvir se dodeljuje tek posle koraka 4.
+
+Redosled između segmenata proverava oporavak. Segmenti se čitaju rastuće po `walSegmentId`; prvi `mutationSequence` svakog nepraznog segmenta mora biti veći od najvećeg `mutationSequence` svih ranijih segmenata, ne samo neposredno prethodnog. Prazan segment (`Records == 0`, `FirstSequence = LastSequence = 0`) ne pomera tu granicu. Kršenje je CORRUPT tog segmenta na offsetu 24 (prvi okvir), uz njegov ID i kategoriju `WAL_SEQUENCE_ORDER`.
+
+Kategorija mora biti stabilna i mašinski čitljiva (§27, WAL-003): CORRUPT je nosi uz offset, `inspect wal` je ispisuje, a oporavak je prenosi u `lastFatalError` i log. Kolona „Kategorija“ je cilj Pajinog zadatka 5 (`docs/tim/paja.md`): `internal/wal` danas vraća samo offset i `Reason`, a polje kategorije dodaje se u istom commit-u kao ovo mapiranje u kodu i testovima. `WAL_FRAME`, `WAL_LENGTH_GUARD` i `CHECKSUM` su imena iz WAL-003; `WAL_SEQUENCE_ORDER` (WAL-007) je ime tima, polazna vrednost do saglasnosti Bokija, Paje, Dimija i Mite (`CLAUDE.md` §10-G13).
+
+**Verzije** (vidi „Verzije formata“). Writer piše verziju fajla 1 i verziju zapisa 1; druga vrednost je CORRUPT (razlog `unsupported segment format version` ili `unsupported record version`), a okvir se ne preskače. Verzija fajla se proverava tek posle CRC-a zaglavlja. Granice 31..262302 i `totalFrameLength = 30 + k + v` važe za verziju zapisa 1, a čitač ih proverava pre verzije (korak 4, pa unutrašnje dužine u koraku 6). Nova polja, i buduća polja replikacije, ulaze samo kroz novu verziju zapisa ili fajla; verzija 1 se ne menja.
 
 ## SSTable
 
 ## MANIFEST.json
 
 ## node.json
+
+Vlasnik: Boki. Kod: `internal/engine/init.go`. Popunjava se u istom commit-u kao prva inicijalizacija (§14.1, §14.2, §21.4). Privremeno ime pri objavi (polazna vrednost, Boki): `lsm/tmp/node.json.tmp`.
