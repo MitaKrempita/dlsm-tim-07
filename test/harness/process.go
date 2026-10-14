@@ -60,6 +60,9 @@ type ChildConfig struct {
 	Trace  *Trace
 	// OnArtifact, if set, is told about every file written to LogDir.
 	OnArtifact func(path string)
+	// Gate, if set, is asked under the process lock right before every
+	// start; an error refuses the start (a cleaned-up case).
+	Gate func() error
 }
 
 // ChildProcess is the Runtime for a dlsm child process.
@@ -188,12 +191,22 @@ type ProcessEvent struct {
 	Exit             *Exit   `json:"exit,omitempty"`
 }
 
-// Start implements Runtime.
-func (p *ChildProcess) Start(opts StartOptions) error {
+// Start implements Runtime. The gate is checked and the process started
+// under p.mu, which Kill also takes: a start either completes before a
+// cleanup's Kill (and is killed by it) or sees the closed gate.
+func (p *ChildProcess) Start(ctx context.Context, opts StartOptions) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.cmd != nil && !isClosed(p.done) {
 		return fmt.Errorf("harness: %s is already running", p.cfg.Name)
+	}
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("harness: start %s: %w", p.cfg.Name, err)
+	}
+	if p.cfg.Gate != nil {
+		if err := p.cfg.Gate(); err != nil {
+			return err
+		}
 	}
 	nodeID := opts.NodeID
 	if nodeID == "" {

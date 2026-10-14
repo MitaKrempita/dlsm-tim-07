@@ -67,8 +67,14 @@ type Case struct {
 	subcases  map[string]*Subcase
 	nodes     []*ChildProcess
 	artifacts []string
-	removed   bool
+	// closed is set when Cleanup begins; after it the case starts no
+	// process and creates no node or subcase.
+	closed  bool
+	removed bool
 }
+
+// ErrCaseClosed is returned by Start, NewNode and Subcase after Cleanup.
+var ErrCaseClosed = errors.New("harness: case was cleaned up")
 
 // Subcase is one isolated part of a scenario with its own directories.
 type Subcase struct {
@@ -159,8 +165,8 @@ func (c *Case) Subcase(name string) (*Subcase, error) {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.removed {
-		return nil, errors.New("harness: case was cleaned up")
+	if c.closed {
+		return nil, ErrCaseClosed
 	}
 	if _, ok := c.subcases[name]; ok {
 		return nil, fmt.Errorf("harness: subcase %q exists", name)
@@ -235,6 +241,9 @@ func (c *Case) NewNode(s *Subcase, name, dataDir string) (*ChildProcess, error) 
 	if dataDir == "" {
 		dataDir = s.DataDir
 	}
+	if err := c.gate(); err != nil {
+		return nil, err
+	}
 	p, err := NewChildProcess(ChildConfig{
 		Name:           name,
 		Subcase:        s.Name,
@@ -245,14 +254,28 @@ func (c *Case) NewNode(s *Subcase, name, dataDir string) (*ChildProcess, error) 
 		LogDir:         s.ArtifactDir,
 		Trace:          c.Trace,
 		OnArtifact:     c.addArtifact,
+		Gate:           c.gate,
 	})
 	if err != nil {
 		return nil, err
 	}
 	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed {
+		return nil, ErrCaseClosed // never started, so nothing to stop
+	}
 	c.nodes = append(c.nodes, p)
-	c.mu.Unlock()
 	return p, nil
+}
+
+// gate refuses new nodes and starts once Cleanup has begun.
+func (c *Case) gate() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed {
+		return ErrCaseClosed
+	}
+	return nil
 }
 
 // NewClient returns a client for ep that records into the case trace
@@ -318,12 +341,16 @@ func (s *Subcase) record(edit FileEdit, err error) (FileEdit, error) {
 // Cleanup releases and deletes all failpoints of running instances, kills
 // them, waits for their exit, writes the trace and removes the case work
 // directory. It runs after success and failure, may be called again, and
-// keeps the work directory if a process could not be stopped.
+// keeps the work directory if a process could not be stopped. From its
+// start the case is closed: no node, subcase or process start succeeds,
+// so a scenario still running after its deadline cannot leave a process
+// behind (CLAUDE.md §10-K9).
 func (c *Case) Cleanup(ctx context.Context) error {
 	ctx, cancel := withDefaultTimeout(ctx, DefaultCleanupTimeout)
 	defer cancel()
 
 	c.mu.Lock()
+	c.closed = true
 	nodes := slices.Clone(c.nodes)
 	c.mu.Unlock()
 

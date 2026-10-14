@@ -57,8 +57,9 @@ func (e Exit) String() string {
 // Runtime starts, crashes and restarts one dlsm instance.
 type Runtime interface {
 	Endpoints
-	// Start launches a new process; it fails if one is running.
-	Start(opts StartOptions) error
+	// Start launches a new process; it fails if one is running, if ctx
+	// has ended or if the owning case was cleaned up.
+	Start(ctx context.Context, opts StartOptions) error
 	// Kill sends SIGKILL to the running process; no-op if none runs.
 	Kill() error
 	// WaitExit blocks until the current process has ended or ctx ends.
@@ -85,8 +86,13 @@ func (e *ExitedError) Error() string {
 var ErrNotStarted = errors.New("harness: process was not started")
 
 // Restart kills the running process (if any), waits for it to end and
-// starts a new one over the same data directory.
+// starts a new one over the same data directory. An ended ctx starts
+// nothing: a scenario woken by the runner's cleanup must not leave a new
+// process behind (CLAUDE.md §10-K9).
 func Restart(ctx context.Context, rt Runtime, opts StartOptions) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if rt.Running() {
 		if err := rt.Kill(); err != nil {
 			return err
@@ -95,5 +101,5 @@ func Restart(ctx context.Context, rt Runtime, opts StartOptions) error {
 			return err
 		}
 	}
-	return rt.Start(opts)
+	return rt.Start(ctx, opts)
 }

@@ -18,8 +18,8 @@ type stubRuntime struct {
 	exit chan struct{}
 }
 
-func (s *stubRuntime) Start(StartOptions) error { return nil }
-func (s *stubRuntime) Kill() error              { return nil }
+func (s *stubRuntime) Start(context.Context, StartOptions) error { return nil }
+func (s *stubRuntime) Kill() error                               { return nil }
 func (s *stubRuntime) WaitExit(ctx context.Context) (Exit, error) {
 	select {
 	case <-s.exit:

@@ -397,7 +397,12 @@ func (r *runner) runCase(p plan) (res CaseResult) {
 	if !returned {
 		select {
 		case runErr = <-done:
-			_, _ = c.WriteTrace() // events added after the cleanup
+			// Late return: clean up again (idempotent) so nothing the
+			// scenario did after the first cleanup outlives it; this
+			// also rewrites the trace.
+			if err := c.Cleanup(context.Background()); err != nil {
+				cleanupErr = errors.Join(cleanupErr, err)
+			}
 		case <-time.After(r.inv.Opts.Grace):
 			abandoned = true
 		}

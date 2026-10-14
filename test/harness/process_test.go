@@ -91,13 +91,13 @@ func TestChildProcessReadyKillAndExplicitEnv(t *testing.T) {
 	}
 	cl := c.NewClient(sub, node)
 
-	if err := node.Start(StartOptions{TestMode: true, MemtableMaxBytes: 4096}); err != nil {
+	if err := node.Start(ctx, StartOptions{TestMode: true, MemtableMaxBytes: 4096}); err != nil {
 		t.Fatal(err)
 	}
 	if err := WaitReady(ctx, cl, node); err != nil {
 		t.Fatal(err)
 	}
-	if err := node.Start(StartOptions{}); err == nil {
+	if err := node.Start(ctx, StartOptions{}); err == nil {
 		t.Fatal("second Start while running succeeded")
 	}
 
@@ -157,7 +157,7 @@ func TestChildProcessRestartAndBootstrapEnv(t *testing.T) {
 		t.Fatal(err)
 	}
 	cl := c.NewClient(sub, node)
-	if err := node.Start(StartOptions{TestMode: true}); err != nil {
+	if err := node.Start(ctx, StartOptions{TestMode: true}); err != nil {
 		t.Fatal(err)
 	}
 	if err := WaitReady(ctx, cl, node); err != nil {
@@ -206,7 +206,7 @@ func TestChildProcessExitCodeEndsWaitAtOnce(t *testing.T) {
 	sub, _ := c.Subcase("main")
 	node, _ := c.NewNode(sub, "node", "")
 	cl := c.NewClient(sub, node)
-	if err := node.Start(StartOptions{NodeID: "exit-7"}); err != nil {
+	if err := node.Start(ctx, StartOptions{NodeID: "exit-7"}); err != nil {
 		t.Fatal(err)
 	}
 	began := time.Now()
@@ -238,13 +238,13 @@ func TestSecondProcessOwnPortsFailsOnLock(t *testing.T) {
 		t.Fatalf("ports overlap: %d/%d and %d/%d", p1, a1, p2, a2)
 	}
 	cl := c.NewClient(sub, first)
-	if err := first.Start(StartOptions{TestMode: true}); err != nil {
+	if err := first.Start(ctx, StartOptions{TestMode: true}); err != nil {
 		t.Fatal(err)
 	}
 	if err := WaitReady(ctx, cl, first); err != nil {
 		t.Fatal(err)
 	}
-	if err := second.Start(StartOptions{TestMode: true}); err != nil {
+	if err := second.Start(ctx, StartOptions{TestMode: true}); err != nil {
 		t.Fatal(err)
 	}
 	exit, err := WaitExit(ctx, second)
@@ -273,7 +273,7 @@ func TestWaitFailedChildProcess(t *testing.T) {
 	sub, _ := c.Subcase("main")
 	node, _ := c.NewNode(sub, "node", "")
 	cl := c.NewClient(sub, node)
-	if err := node.Start(StartOptions{NodeID: "failed", TestMode: true}); err != nil {
+	if err := node.Start(ctx, StartOptions{NodeID: "failed", TestMode: true}); err != nil {
 		t.Fatal(err)
 	}
 	st, err := WaitFailed(ctx, cl, node)
@@ -294,7 +294,7 @@ func TestCleanupIsIdempotentAndKeepsArtifacts(t *testing.T) {
 	sub, _ := c.Subcase("main")
 	node, _ := c.NewNode(sub, "node", "")
 	cl := c.NewClient(sub, node)
-	if err := node.Start(StartOptions{TestMode: true}); err != nil {
+	if err := node.Start(ctx, StartOptions{TestMode: true}); err != nil {
 		t.Fatal(err)
 	}
 	if err := WaitReady(ctx, cl, node); err != nil {
@@ -343,5 +343,58 @@ func TestCleanupIsIdempotentAndKeepsArtifacts(t *testing.T) {
 		if _, err := os.Stat(p); err != nil {
 			t.Errorf("artifact %s: %v", p, err)
 		}
+	}
+}
+
+func TestCleanupClosesCase(t *testing.T) {
+	ctx := testCtx(t)
+	c := newTestCase(t, "CP1-TEST-007")
+	sub, _ := c.Subcase("main")
+	node, err := c.NewNode(sub, "node", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := node.Start(ctx, StartOptions{TestMode: true}); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Cleanup(ctx); err != nil {
+		t.Fatal(err)
+	}
+	// A scenario woken by the cleanup (its process was killed) must not
+	// leave a new process behind, even with a live context.
+	if err := Restart(context.Background(), node, StartOptions{TestMode: true}); !errors.Is(err, ErrCaseClosed) {
+		t.Fatalf("Restart after cleanup = %v, want ErrCaseClosed", err)
+	}
+	if err := node.Start(context.Background(), StartOptions{}); !errors.Is(err, ErrCaseClosed) {
+		t.Fatalf("Start after cleanup = %v, want ErrCaseClosed", err)
+	}
+	if node.Running() || node.Starts() != 1 {
+		t.Fatalf("after cleanup: running %v, starts %d", node.Running(), node.Starts())
+	}
+	if _, err := c.NewNode(sub, "late", ""); !errors.Is(err, ErrCaseClosed) {
+		t.Fatalf("NewNode after cleanup = %v, want ErrCaseClosed", err)
+	}
+	if _, err := c.Subcase("late"); !errors.Is(err, ErrCaseClosed) {
+		t.Fatalf("Subcase after cleanup = %v, want ErrCaseClosed", err)
+	}
+}
+
+func TestEndedContextStartsNothing(t *testing.T) {
+	c := newTestCase(t, "CP1-TEST-008")
+	sub, _ := c.Subcase("main")
+	node, err := c.NewNode(sub, "node", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := node.Start(ctx, StartOptions{TestMode: true}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Start with ended ctx = %v, want context.Canceled", err)
+	}
+	if err := Restart(ctx, node, StartOptions{TestMode: true}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Restart with ended ctx = %v, want context.Canceled", err)
+	}
+	if node.Running() || node.Starts() != 0 || countKind(c.Trace, EventProcessStart) != 0 {
+		t.Fatalf("a process was started: running %v, starts %d", node.Running(), node.Starts())
 	}
 }
