@@ -124,6 +124,15 @@ type notReadyErr struct{}
 func (notReadyErr) Error() string  { return "engine is FAILED" }
 func (notReadyErr) NotReady() bool { return true }
 
+// ioFailedErr is an engine error that carries both behaviours: the request
+// hit an I/O failure that also moved the engine to FAILED. The request that
+// hit it must see 500 STORAGE_IO (CLAUDE.md §10-I13).
+type ioFailedErr struct{}
+
+func (ioFailedErr) Error() string   { return "sync /var/lib/dlsm/lsm/wal/wal-1.log: input/output error" }
+func (ioFailedErr) StorageIO() bool { return true }
+func (ioFailedErr) NotReady() bool  { return true }
+
 type harness struct {
 	t     *testing.T
 	store *fakeStore
@@ -675,6 +684,8 @@ func TestEngineErrorClassification(t *testing.T) {
 		{"wrapped storage io", errors.Join(errors.New("put"), ioErr{}), 500, "STORAGE_IO", false},
 		{"raw path error", pathErr, 500, "STORAGE_IO", false},
 		{"not ready", notReadyErr{}, 503, "NODE_NOT_READY", false},
+		{"storage io and not ready", ioFailedErr{}, 500, "STORAGE_IO", false},
+		{"joined not ready and storage io", errors.Join(notReadyErr{}, ioErr{}), 500, "STORAGE_IO", false},
 		{"deadline", context.DeadlineExceeded, 504, "DEADLINE_EXCEEDED", true},
 		{"other", errors.New("boom at /var/lib/dlsm/x"), 500, "INTERNAL_ERROR", false},
 	}

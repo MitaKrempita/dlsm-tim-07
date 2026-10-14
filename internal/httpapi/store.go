@@ -92,17 +92,16 @@ var (
 )
 
 // classify maps an engine error to its API answer. The order is fixed:
-// not ready, storage I/O, deadline, everything else. Raw file-system errors
-// (*fs.PathError, *os.LinkError, *os.SyscallError) count as storage I/O, so
-// an unwrapped fsio failure, including an injected IO_ERROR, still answers
-// STORAGE_IO. context.Canceled (the client went away) is reported like a
-// deadline; nobody reads that answer. The error text never reaches the
-// response: it may hold absolute paths (CLAUDE.md §10-A15).
+// storage I/O, not ready, deadline, everything else. Storage I/O comes
+// first because the request that hit the I/O failure gets 500 STORAGE_IO
+// even when the same failure moved the engine to FAILED (CLAUDE.md
+// §10-I13); only later requests get 503 NODE_NOT_READY. Raw file-system
+// errors (*fs.PathError, *os.LinkError, *os.SyscallError) count as storage
+// I/O, so an unwrapped fsio failure, including an injected IO_ERROR, still
+// answers STORAGE_IO. context.Canceled (the client went away) is reported
+// like a deadline; nobody reads that answer. The error text never reaches
+// the response: it may hold absolute paths (CLAUDE.md §10-A15).
 func classify(err error) errClass {
-	var nr NotReadyError
-	if errors.As(err, &nr) && nr.NotReady() {
-		return classNotReady
-	}
 	var sio StorageIOError
 	if errors.As(err, &sio) && sio.StorageIO() {
 		return classIO
@@ -112,6 +111,10 @@ func classify(err error) errClass {
 	var se *os.SyscallError
 	if errors.As(err, &pe) || errors.As(err, &le) || errors.As(err, &se) {
 		return classIO
+	}
+	var nr NotReadyError
+	if errors.As(err, &nr) && nr.NotReady() {
+		return classNotReady
 	}
 	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
 		return classDeadline
