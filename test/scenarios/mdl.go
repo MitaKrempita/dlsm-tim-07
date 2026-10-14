@@ -23,11 +23,8 @@ func mdlScenarios() []Scenario {
 		{
 			ID: "CP1-MDL-002", Title: "kampanja padova/failpoint-a sa zadatim seed-om", Owner: "Fića",
 			Budget: CampaignBudget,
-			Params: []ParamSpec{
-				{Name: "cycles", Kind: IntParam, Default: "50", Min: 1, Max: 10_000,
-					Help: "broj ciklusa pada i restarta (§29.6 MDL-002: najmanje 50; §30 broj ciklusa)"},
-			},
-			Run: NotImplemented,
+			Params: mdlParams, // mdl002.go
+			Run:    runMDL002,
 		},
 	}
 }
