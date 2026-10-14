@@ -571,6 +571,48 @@ func TestServerAssignedIDsAreDistinct(t *testing.T) {
 	}
 }
 
+// Server IDs must not repeat across restarts or across ports: each process
+// has one generator with a random per-process prefix, shared by both
+// handlers.
+func TestServerAssignedIDsUniqueAcrossProcessesAndPorts(t *testing.T) {
+	// Two generators stand for two processes (a restart). Their counters
+	// both start at 1, so only the per-process prefix keeps them apart.
+	p1, p2 := NewRequestIDs(), NewRequestIDs()
+	a, b := p1.assign(), p2.assign()
+	if a == b {
+		t.Fatalf("two processes assigned the same first id %q", a)
+	}
+	for _, id := range []string{a, b} {
+		if !validRequestID(id) || !strings.HasPrefix(id, "srv-") {
+			t.Fatalf("server id %q is not a valid X-Request-Id", id)
+		}
+	}
+	// A new public handler without a generator (a restart) starts its own,
+	// yet must not reuse the previous process's ids.
+	r1 := newHarness(t).do("GET", "/v1/kv/k", "", map[string]*string{"X-Request-Id": nil}).str("requestId")
+	r2 := newHarness(t).do("GET", "/v1/kv/k", "", map[string]*string{"X-Request-Id": nil}).str("requestId")
+	if r1 == r2 {
+		t.Fatalf("two handler instances assigned the same id %q", r1)
+	}
+	// Two handlers sharing one generator (ports 8080 and 8082 in one
+	// process) never hand out the same id.
+	shared := NewRequestIDs()
+	h1 := NewPublic(PublicConfig{Store: newFakeStore(), RequestIDs: shared})
+	h2 := NewPublic(PublicConfig{Store: newFakeStore(), RequestIDs: shared})
+	seen := map[string]bool{}
+	for i := 0; i < 4; i++ {
+		for _, h := range []http.Handler{h1, h2} {
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, httptest.NewRequest("GET", "/v1/kv/k", nil))
+			id := checkEnvelope(t, rec.Code, rec.Header(), rec.Body.Bytes()).str("requestId")
+			if seen[id] || !validRequestID(id) {
+				t.Fatalf("shared generator gave repeated or invalid id %q", id)
+			}
+			seen[id] = true
+		}
+	}
+}
+
 func TestTimeoutHeader(t *testing.T) {
 	for _, v := range []string{"", "99", "10001", "abc", "+500", "-1", "5000ms", "1e3", " 500", "99999999999999999999"} {
 		h := newHarness(t)

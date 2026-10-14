@@ -13,6 +13,8 @@ package httpapi
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"log/slog"
@@ -62,15 +64,29 @@ func invalidRequest(message string) *apiError {
 	return &apiError{status: http.StatusBadRequest, code: "INVALID_REQUEST", message: message}
 }
 
-// requestIDs assigns IDs to requests that came without a valid
-// X-Request-Id. It is a field of each handler, never a package variable.
-type requestIDs struct {
-	next atomic.Int64
+// RequestIDs assigns IDs to requests that came without a valid
+// X-Request-Id. A process makes one with NewRequestIDs and passes the same
+// pointer to the handlers of both ports, so an ID is never handed out twice
+// within a process; the random prefix keeps IDs of different processes
+// (restarts) apart. It is never a package variable.
+type RequestIDs struct {
+	prefix string // "srv-<16 hex digits>-", random per generator
+	next   atomic.Int64
 }
 
-// assign returns the next server ID, "srv-1", "srv-2", and so on.
-func (g *requestIDs) assign() string {
-	return "srv-" + strconv.FormatInt(g.next.Add(1), 10)
+// NewRequestIDs returns a generator with a fresh random prefix from
+// crypto/rand. IDs look like "srv-3f9c0a1b7e2d4c55-1": at most
+// 4+16+1+19 = 40 characters from [A-Za-z0-9._:-], so a server ID is itself
+// a valid X-Request-Id (PI §17.2).
+func NewRequestIDs() *RequestIDs {
+	var b [8]byte
+	_, _ = rand.Read(b[:]) // never returns an error; it crashes the program instead
+	return &RequestIDs{prefix: "srv-" + hex.EncodeToString(b[:]) + "-"}
+}
+
+// assign returns the next server ID: the prefix, then 1, 2, and so on.
+func (g *RequestIDs) assign() string {
+	return g.prefix + strconv.FormatInt(g.next.Add(1), 10)
 }
 
 // validRequestID reports whether id has 1..64 characters from
@@ -94,7 +110,7 @@ func validRequestID(id string) bool {
 // requestID returns the client's X-Request-Id when exactly one valid value
 // was sent. Otherwise it returns a server-assigned ID and ok == false; the
 // invalid client value is never echoed (CLAUDE.md §10-I9).
-func (g *requestIDs) requestID(r *http.Request) (id string, ok bool) {
+func (g *RequestIDs) requestID(r *http.Request) (id string, ok bool) {
 	vals := r.Header.Values(headerRequestID)
 	if len(vals) == 1 && validRequestID(vals[0]) {
 		return vals[0], true

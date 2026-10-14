@@ -64,13 +64,18 @@ type PublicConfig struct {
 	// wires it to the failpoint package (CLAUDE.md §10-J5). nil leaves the
 	// context unchanged.
 	WithRequest func(ctx context.Context, requestID string, partitionID int64) context.Context
+	// RequestIDs assigns requestId when X-Request-Id is missing or
+	// invalid. cmd/dlsm makes one per process and passes it to both ports,
+	// so server IDs never repeat across 8080 and 8082. nil makes a private
+	// generator, still unique across processes.
+	RequestIDs *RequestIDs
 }
 
 type publicHandler struct {
 	store       Store
 	logger      *slog.Logger
 	withRequest func(ctx context.Context, requestID string, partitionID int64) context.Context
-	ids         requestIDs
+	ids         *RequestIDs
 }
 
 // NewPublic returns the http.Handler for port 8080. It panics if
@@ -83,7 +88,11 @@ func NewPublic(cfg PublicConfig) http.Handler {
 	if logger == nil {
 		logger = slog.New(slog.DiscardHandler)
 	}
-	return &publicHandler{store: cfg.Store, logger: logger, withRequest: cfg.WithRequest}
+	ids := cfg.RequestIDs
+	if ids == nil {
+		ids = NewRequestIDs()
+	}
+	return &publicHandler{store: cfg.Store, logger: logger, withRequest: cfg.WithRequest, ids: ids}
 }
 
 type okResponse struct {
