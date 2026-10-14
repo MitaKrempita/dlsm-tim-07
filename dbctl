@@ -1,0 +1,52 @@
+#!/bin/sh
+# dbctl: build, lifecycle, tests and inspection for dlsm (spec File 01 §24.2).
+# Owner: Fića. POSIX sh only, no bash extensions.
+# Exit status is 0 only on success.
+
+set -eu
+
+cd "$(dirname "$0")"
+
+compose() {
+	docker compose "$@"
+}
+
+usage() {
+	cat >&2 <<'EOF'
+usage: ./dbctl <command>
+  build                   build all images without starting services
+  up standalone           start the standalone profile and wait for readiness
+  down                    stop containers, keep volumes
+  reset                   stop and remove project volumes and temporary reports
+  status                  machine-readable service status
+  logs                    print service logs
+  test checkpoint-1 ...   run the scenario suite (--list | --seed N | --case ID --seed N)
+  inspect manifest|wal|sstable <file-or-tableId>
+EOF
+}
+
+not_implemented() {
+	echo "dbctl: '$1' is not implemented yet" >&2
+	exit 2
+}
+
+if [ "$#" -eq 0 ]; then
+	usage
+	exit 2
+fi
+
+cmd=$1
+shift
+
+case "$cmd" in
+	build)
+		compose --profile standalone --profile tests build
+		;;
+	up|down|reset|status|logs|test|inspect)
+		not_implemented "$cmd"
+		;;
+	*)
+		usage
+		exit 2
+		;;
+esac
