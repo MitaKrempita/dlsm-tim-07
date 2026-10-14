@@ -25,7 +25,8 @@ usage: ./dbctl <command>
   status                  machine-readable service status
   logs                    print service logs
   test checkpoint-1 ...   run the scenario suite (--list | --seed N | --case ID --seed N)
-                          [--param name=value]... overrides a scenario parameter default
+                          [--param [ID.]name=value]... overrides a scenario parameter default;
+                          writes reports/checkpoint-1-<seed>.json
   inspect manifest        decode the standalone manifest
   inspect wal             classify and decode the standalone WAL segments
   inspect sstable <file-or-tableId>
@@ -37,6 +38,49 @@ EOF
 not_implemented() {
 	echo "dbctl: '$1' is not implemented yet" >&2
 	exit 2
+}
+
+# run_tests runs dlsm-tests in the student-tests image (spec File 01 §25.2).
+# Every invocation gets a run ID and a fresh named volume with that ID,
+# mounted at the runner's work root, where every scenario gets its own
+# directory. ./reports is mounted by docker-compose.yml. The image is
+# rebuilt first (a warm cache makes that quick), so a run never uses stale
+# code. The EXIT trap removes only this run's container and volume, after
+# success, failure and interrupt alike (spec File 01 §25.2: cleanup may
+# delete only resources with the run's generated ID). The runner's exit
+# status is passed on unchanged. No Docker socket is mounted (File 01 §26.2).
+run_tests() {
+	stamp=$(date -u +%Y%m%dt%H%M%S)
+	rnd=$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')
+	if [ -z "$rnd" ]; then
+		echo "dbctl: cannot read /dev/urandom for a run ID" >&2
+		exit 1
+	fi
+	test_run_id="$stamp-$rnd"
+	test_volume="dlsm-tests-$test_run_id"
+	test_container="dlsm-tests-$test_run_id"
+
+	mkdir -p reports
+	compose --profile tests build student-tests >&2
+	docker volume create --label "dlsm.test-run=$test_run_id" "$test_volume" >/dev/null
+	trap 'test_status=$?; cleanup_test_run; exit "$test_status"' EXIT
+	trap 'exit 130' INT
+	trap 'exit 143' TERM
+
+	test_status=0
+	compose --profile tests run --rm -T \
+		--name "$test_container" \
+		--env "DLSM_TESTS_RUN_ID=$test_run_id" \
+		--volume "$test_volume:/var/lib/dlsm-tests" \
+		student-tests "$@" || test_status=$?
+	exit "$test_status"
+}
+
+cleanup_test_run() {
+	docker rm -f "$test_container" >/dev/null 2>&1 || true
+	if ! docker volume rm "$test_volume" >/dev/null; then
+		echo "dbctl: could not remove volume $test_volume" >&2
+	fi
 }
 
 if [ "$#" -eq 0 ]; then
@@ -75,7 +119,10 @@ case "$cmd" in
 				go test -race -count=1 ./...
 			'
 		;;
-	up|down|reset|status|logs|test|inspect)
+	test)
+		run_tests "$@"
+		;;
+	up|down|reset|status|logs|inspect)
 		not_implemented "$cmd"
 		;;
 	*)

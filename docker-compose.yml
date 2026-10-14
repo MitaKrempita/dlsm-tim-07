@@ -27,6 +27,9 @@ services:
       - "127.0.0.1:${DLSM_HOST_PUBLIC_PORT:-18080}:8080"
       - "127.0.0.1:${DLSM_HOST_ADMIN_PORT:-18082}:8082"
 
+  # Run only through ./dbctl test: it adds a fresh volume named after the
+  # run ID at /var/lib/dlsm-tests (the runner's work root, deliberately
+  # absent from the image) and removes it afterwards.
   student-tests:
     profiles: ["tests"]
     build:
