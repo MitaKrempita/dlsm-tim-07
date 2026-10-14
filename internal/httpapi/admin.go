@@ -170,8 +170,8 @@ type adminRoute struct {
 }
 
 // matchAdminRoute maps method and path to a route other than /health/*.
-// The path segment "catalog" is the catalog, never a token, so a token
-// named "catalog" could not be read back and is refused.
+// The path segment "catalog" is the catalog, never a token;
+// failpoint.ValidateToken refuses it as a token.
 func matchAdminRoute(method, path string) (adminRoute, *apiError) {
 	only := func(m string, rt adminRoute) (adminRoute, *apiError) {
 		if method != m {
@@ -267,7 +267,7 @@ func (h *adminHandler) serve(w http.ResponseWriter, r *http.Request, requestID s
 		return fail(invalidRequest("This admin control is available only with TEST_MODE=true."))
 	}
 	if rt.hasToken {
-		if err := failpoint.ValidateToken(rt.token); err != nil || rt.token == catalogSegment {
+		if err := failpoint.ValidateToken(rt.token); err != nil {
 			return fail(invalidRequest("The failpoint token must be 1 to 64 characters from [A-Za-z0-9._:-], not . , .. or catalog."))
 		}
 	}

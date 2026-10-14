@@ -183,7 +183,7 @@ func TestValidRequestID(t *testing.T) {
 func TestPutRejectsInvalidToken(t *testing.T) {
 	r := newReg(t)
 	rule := mustRule(t, `{"name":"wal.before-append","action":"PAUSE"}`)
-	for _, tok := range []string{"", ".", "..", "a/b", "a b", string(make([]byte, 65))} {
+	for _, tok := range []string{"", ".", "..", "catalog", "a/b", "a b", string(make([]byte, 65))} {
 		if _, err := r.Put(tok, rule); !failpoint.IsValidation(err) {
 			t.Fatalf("token %q: %v", tok, err)
 		}
@@ -222,6 +222,7 @@ func TestParseBootstrap(t *testing.T) {
 		"null":             b64(`null`),
 		"missing token":    b64(`[{"name":"wal.before-append","action":"PAUSE"}]`),
 		"invalid token":    b64(`[{"token":"a/b","name":"wal.before-append","action":"PAUSE"}]`),
+		"catalog token":    b64(`[{"token":"catalog","name":"recovery.after-manifest-load","action":"PAUSE"}]`),
 		"duplicate token":  b64(`[{"token":"t","name":"wal.before-append","action":"PAUSE"},{"token":"t","name":"wal.before-append","action":"CRASH"}]`),
 		"unknown name":     b64(`[{"token":"t","name":"recovery.nope","action":"CRASH"}]`),
 		"unsupported act":  b64(`[{"token":"t","name":"recovery.after-manifest-load","action":"IO_ERROR"}]`),

@@ -243,9 +243,10 @@ func BootstrapValue(rules []FailpointRule) (string, error) {
 }
 
 // validToken keeps tokens to the request-ID alphabet, so they need no
-// escaping in a path, and rejects "." and ".." which a router would clean.
+// escaping in a path, and rejects "." and ".." which a router would clean
+// and "catalog", the catalog route (same rule as failpoint.ValidateToken).
 func validToken(token string) bool {
-	return ValidRequestID(token) && token != "." && token != ".."
+	return ValidRequestID(token) && token != "." && token != ".." && token != "catalog"
 }
 
 // adminCall sends an admin request and decodes a 200 body into out.
