@@ -338,10 +338,13 @@ func (r Rule) Validate() error {
 }
 
 // ValidateToken checks a caller-chosen token. "." and ".." are refused
-// because HTTP routers and clients rewrite them in a path.
+// because HTTP routers and clients rewrite them in a path, and "catalog"
+// because /admin/v1/failpoints/catalog is the catalog route: a rule under
+// that token, armed by PUT or by bootstrap, could not be read or released
+// through its token endpoint (spec §26.3).
 func ValidateToken(token string) error {
-	if !ValidRequestID(token) || token == "." || token == ".." {
-		return invalid("token", "must match [A-Za-z0-9._:-]{1,64} and not be . or ..")
+	if !ValidRequestID(token) || token == "." || token == ".." || token == "catalog" {
+		return invalid("token", "must match [A-Za-z0-9._:-]{1,64} and not be ., .. or catalog")
 	}
 	return nil
 }

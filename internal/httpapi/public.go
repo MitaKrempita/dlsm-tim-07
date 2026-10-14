@@ -222,28 +222,15 @@ func (h *publicHandler) serve(w http.ResponseWriter, r *http.Request, requestID 
 // snapshot is READY. Only RECOVERING is retryable: FAILED needs a restart
 // (DESIGN.md, "retryable").
 func (h *publicHandler) notReady() *apiError {
-	switch lc := h.store.Lifecycle(); lc {
-	case LifecycleReady:
-		return nil
-	default:
-		return &apiError{
-			status: classNotReady.status, code: classNotReady.code, message: classNotReady.message,
-			retryable: lc == LifecycleRecovering,
-		}
+	if lc := h.store.Lifecycle(); lc != LifecycleReady {
+		return notReadyError(lc)
 	}
+	return nil
 }
 
 // engineError turns an engine error into its answer (store.go, classify).
 func (h *publicHandler) engineError(err error) *apiError {
-	c := classify(err)
-	e := &apiError{status: c.status, code: c.code, message: c.message}
-	switch c.code {
-	case classDeadline.code:
-		e.retryable = true
-	case classNotReady.code:
-		e.retryable = h.store.Lifecycle() == LifecycleRecovering
-	}
-	return e
+	return engineAPIError(err, h.store.Lifecycle)
 }
 
 func (h *publicHandler) put(ctx context.Context, w http.ResponseWriter, requestID, op, key string, value []byte) outcome {

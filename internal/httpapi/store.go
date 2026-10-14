@@ -121,3 +121,27 @@ func classify(err error) errClass {
 	}
 	return classInternal
 }
+
+// notReadyError is 503 NODE_NOT_READY for a lifecycle other than READY.
+// Only RECOVERING is retryable: FAILED needs a restart, and a lifecycle
+// outside the known set is not retryable either (DESIGN.md, "retryable").
+func notReadyError(lifecycle string) *apiError {
+	return &apiError{
+		status: classNotReady.status, code: classNotReady.code, message: classNotReady.message,
+		retryable: lifecycle == LifecycleRecovering,
+	}
+}
+
+// engineAPIError turns an engine error into its answer (classify).
+// lifecycle is read only for NODE_NOT_READY, to decide retryable. Both
+// ports use it, so a storage error means the same on 8080 and 8082.
+func engineAPIError(err error, lifecycle func() string) *apiError {
+	c := classify(err)
+	switch c.code {
+	case classNotReady.code:
+		return notReadyError(lifecycle())
+	case classDeadline.code:
+		return &apiError{status: c.status, code: c.code, message: c.message, retryable: true}
+	}
+	return &apiError{status: c.status, code: c.code, message: c.message}
+}
