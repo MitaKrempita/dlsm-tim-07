@@ -64,7 +64,6 @@ const (
 const (
 	mdlCrashWait   = 15 * time.Second // from the operation to the crash exit
 	mdlStatusWait  = 20 * time.Second // idle, settled lifecycle (spec File 01 §26.1)
-	mdlPrepLimit   = 64               // operations a preparation loop may take
 	mdlScanLimit   = 1000             // spec File 01 §18.1 maximum
 	mdlCampaignArt = "campaign.json"
 )
@@ -403,13 +402,20 @@ func (r *mdlRun) drawMutation(kind string, maxValue int) mutation {
 
 // drawTarget draws the target of a mutation step. A PUT target is never
 // empty (so with and without differ); a prefix target's frame is longer
-// than the cut.
+// than the cut. A prefix target is always a PUT: a DELETE frame is
+// 30+len(key) bytes and carries no value to pad, so a cut at or past its
+// end would never fire wal.after-record-prefix.
 func (r *mdlRun) drawTarget(s mdlStep, maxValue int) mutation {
-	m := r.drawMutation(s.Mutation, maxValue)
+	prefix := s.Hook == failpoint.PrefixFailpoint || s.TornTail
+	kind := s.Mutation
+	if prefix {
+		kind = "PUT"
+	}
+	m := r.drawMutation(kind, maxValue)
 	if m.Kind == "PUT" && len(m.Value) == 0 {
 		m.Value = r.gen.Value(1)
 	}
-	if s.Hook == failpoint.PrefixFailpoint || s.TornTail {
+	if prefix {
 		need := s.PrefixBytes + 1 - walFrameOverhead - int64(len(m.Key))
 		if need > harness.MaxValueLength {
 			m.Key = edgeKeys[3] // the 128-byte key
@@ -661,8 +667,9 @@ func (r *mdlRun) prepareMutations(muts []mutation) error {
 // prepareRotation puts values until a rotation is pending and no
 // immutable MemTable blocks it.
 func (r *mdlRun) prepareRotation() error {
-	size := int(min(int64(harness.MaxValueLength), max(1, r.cfg.MemtableMaxBytes/3)))
-	for i := 0; i < mdlPrepLimit; i++ {
+	start := r.gen.Rand().IntN(len(r.keys))
+	limit := len(r.keys) + 1
+	for i := 0; i < limit; i++ {
 		st, err := r.waitIdle()
 		if err != nil {
 			return err
@@ -670,11 +677,23 @@ func (r *mdlRun) prepareRotation() error {
 		if st.ActiveMemtable.RotationRequired {
 			return nil
 		}
-		if _, err := r.confirm(r.drawMutation("PUT", size)); err != nil {
+		if _, err := r.confirm(r.rotationPut(start + i)); err != nil {
 			return err
 		}
 	}
-	return fmt.Errorf("rotationRequired nije postao true posle %d PUT-ova", mdlPrepLimit)
+	return fmt.Errorf("rotationRequired nije postao true posle %d PUT-ova", limit)
+}
+
+// rotationPut is the i-th PUT of prepareRotation: the keys go round-robin
+// and each value has min(threshold, maximum) bytes. Up to the maximum one
+// PUT reaches the threshold (its entry alone is larger); above it every
+// PUT leaves its key at the largest entry, so the logical bytes never
+// shrink and one pass over the key space reaches any threshold
+// validateMDLConfig accepts (memtable-max-bytes is a staff variation,
+// spec §30).
+func (r *mdlRun) rotationPut(i int) mutation {
+	n := int(min(int64(harness.MaxValueLength), r.cfg.MemtableMaxBytes))
+	return mutation{Kind: "PUT", Key: r.keys[i%len(r.keys)], Value: r.gen.Value(n)}
 }
 
 // prepareFlush leaves at least one entry in the active MemTable.
@@ -887,7 +906,7 @@ func (r *mdlRun) crashStep(s mdlStep) error {
 	cc := &cycleCtx{prefixBytes: s.PrefixBytes}
 	var muts []mutation
 	var target mutation
-	valueCap := int(max(0, r.cfg.MemtableMaxBytes/(4*(s.AfterHits+1))-48))
+	valueCap := mutationValueCap(r.cfg.MemtableMaxBytes, s.AfterHits)
 	switch s.Operation {
 	case opMutation:
 		for i := int64(0); i < s.AfterHits; i++ {

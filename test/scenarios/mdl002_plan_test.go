@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"dlsm/internal/failpoint"
+	"dlsm/test/harness"
 )
 
 func defaultMDLConfig(t *testing.T) mdlConfig {
@@ -166,11 +167,31 @@ func TestMDLPlanRejectsBadConfig(t *testing.T) {
 		"no cycles":   func(c *mdlConfig) { c.Cycles = 0 },
 		"tiny space":  func(c *mdlConfig) { c.KeySpace = 3 },
 		"start state": func(c *mdlConfig) { c.StartState = "other" },
+		// review F2: 44 keys cannot hold a 1 GiB MemTable.
+		"unreachable threshold": func(c *mdlConfig) { c.MemtableMaxBytes = 1 << 30 },
+		// review F2: 7 confirmed mutations of up to 160 B reach 1024 B.
+		"after-hits over threshold": func(c *mdlConfig) { c.MemtableMaxBytes, c.MaxAfterHits = 1024, 16 },
+		"after-hits 7 at 1024":      func(c *mdlConfig) { c.MemtableMaxBytes, c.MaxAfterHits = 1024, 7 },
 	} {
 		cfg := base
 		mutate(&cfg)
 		if _, err := buildMDLPlan(1, cfg); err == nil {
 			t.Errorf("%s accepted", name)
+		}
+	}
+	// The bounds of the staff variations that do work stay accepted: the
+	// production default threshold (CLAUDE.md §6) and the smallest one
+	// with the default and the largest safe max-after-hits.
+	for name, mutate := range map[string]func(*mdlConfig){
+		"production threshold": func(c *mdlConfig) { c.MemtableMaxBytes = 1 << 20 },
+		"smallest threshold":   func(c *mdlConfig) { c.MemtableMaxBytes = 1024 },
+		"after-hits 6 at 1024": func(c *mdlConfig) { c.MemtableMaxBytes, c.MaxAfterHits = 1024, 6 },
+		"after-hits 16":        func(c *mdlConfig) { c.MaxAfterHits = 16 },
+	} {
+		cfg := base
+		mutate(&cfg)
+		if _, err := buildMDLPlan(1, cfg); err != nil {
+			t.Errorf("%s rejected: %v", name, err)
 		}
 	}
 }
@@ -194,6 +215,78 @@ func TestMDLParamsDeclared(t *testing.T) {
 	for _, spec := range sc.Params {
 		if !strings.Contains(spec.Help, "§") {
 			t.Errorf("parameter %s does not name its spec variation", spec.Name)
+		}
+	}
+}
+
+// A torn-tail or prefix target is always a PUT long enough for its cut:
+// a DELETE frame is 30+len(key) bytes, shorter than most body cuts, and
+// wal.after-record-prefix would never fire (review F1).
+func TestMDLPrefixTargetIsALongEnoughPut(t *testing.T) {
+	cfg := defaultMDLConfig(t)
+	all := cfg
+	all.DeletePercent = 100 // every drawn kind would be a DELETE
+	for name, c := range map[string]mdlConfig{"default": cfg, "delete-percent=100": all} {
+		for seed := uint64(0); seed < 200; seed++ {
+			p, err := buildMDLPlan(seed, c)
+			if err != nil {
+				t.Fatal(err)
+			}
+			r := &mdlRun{cfg: c, gen: newGenFor(p)}
+			r.keys = mdlKeySpace(r.gen, c.KeySpace)
+			for _, s := range p.Steps {
+				if s.Hook != failpoint.PrefixFailpoint && !s.TornTail {
+					continue
+				}
+				for _, limit := range []int{-1, mutationValueCap(c.MemtableMaxBytes, s.AfterHits)} {
+					m := r.drawTarget(s, limit)
+					if m.Kind != "PUT" || walFrameLength(m) <= s.PrefixBytes {
+						t.Fatalf("%s seed %d step %d (%s): target %s frame %d, cut %d",
+							name, seed, s.Step, s.Hook, m.Kind, walFrameLength(m), s.PrefixBytes)
+					}
+				}
+			}
+		}
+	}
+}
+
+// prepareRotation reaches any threshold the plan accepts within one pass
+// over the key space, from any active MemTable below the threshold
+// (review F2). The MemTable is simulated with entryBytes (CLAUDE.md §6).
+func TestMDLRotationPutsReachEveryAcceptedThreshold(t *testing.T) {
+	base := defaultMDLConfig(t)
+	most := int64(base.KeySpace+len(edgeKeys)) * (32 + 1 + harness.MaxValueLength)
+	for _, threshold := range []int64{1024, 16384, 45_000, 1 << 20, most} {
+		cfg := base
+		cfg.MemtableMaxBytes = threshold
+		if err := validateMDLConfig(cfg); err != nil {
+			t.Fatalf("threshold %d rejected: %v", threshold, err)
+		}
+		for seed := uint64(0); seed < 20; seed++ {
+			r := &mdlRun{cfg: cfg, gen: harness.NewGen(seed)}
+			r.keys = mdlKeySpace(r.gen, cfg.KeySpace)
+			entries, logical := map[string]int64{}, int64(0)
+			put := func(key string, value int) {
+				e := 32 + int64(len(key)) + int64(value)
+				logical += e - entries[key]
+				entries[key] = e
+			}
+			// A seeded start below the threshold, as an interlude leaves it.
+			g := r.gen.Rand()
+			for _, k := range r.keys {
+				if v := g.IntN(2048); logical+32+int64(len(k))+int64(v) < threshold {
+					put(k, v)
+				}
+			}
+			start, limit, reached := g.IntN(len(r.keys)), len(r.keys)+1, false
+			for i := 0; i < limit && !reached; i++ {
+				m := r.rotationPut(start + i)
+				put(m.Key, len(m.Value))
+				reached = logical >= threshold
+			}
+			if !reached {
+				t.Fatalf("threshold %d seed %d: %d logical bytes after %d PUTs", threshold, seed, logical, limit)
+			}
 		}
 	}
 }

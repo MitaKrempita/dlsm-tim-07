@@ -191,7 +191,33 @@ func validateMDLConfig(cfg mdlConfig) error {
 	case cfg.StartState != startWALOnly && cfg.StartState != startMixed:
 		return fmt.Errorf("start-state %q", cfg.StartState)
 	}
+	// prepareRotation reaches the threshold only if the key space can hold
+	// it: one entry per key, each at most 32 + len(key) + maximum value
+	// (CLAUDE.md §6); mdlKeySpace keys have at least one byte.
+	if most := int64(cfg.KeySpace+len(edgeKeys)) * (32 + 1 + harness.MaxValueLength); cfg.MemtableMaxBytes > most {
+		return fmt.Errorf("memtable-max-bytes %d > %d: %d ključeva ne može da dostigne prag (rotation.* koraci)",
+			cfg.MemtableMaxBytes, most, cfg.KeySpace+len(edgeKeys))
+	}
+	// The afterHits confirmed mutations of a step start from an empty or
+	// roomy active MemTable (prepareMutations) and must stay below the
+	// threshold, or one of them sets rotationRequired and the next mutation
+	// rotates and hands a flush to the worker while the step crashes (spec
+	// §29.6: at most one operation in flight). Worst case: every one with
+	// the longest key and the value cap.
+	for h := int64(1); h <= int64(cfg.MaxAfterHits); h++ {
+		worst := h * (32 + harness.MaxKeyLength + int64(mutationValueCap(cfg.MemtableMaxBytes, h)))
+		if worst >= cfg.MemtableMaxBytes {
+			return fmt.Errorf("max-after-hits %d uz memtable-max-bytes %d: %d potvrđenih mutacija može da dostigne prag (%d B)",
+				cfg.MaxAfterHits, cfg.MemtableMaxBytes, h, worst)
+		}
+	}
 	return nil
+}
+
+// mutationValueCap is the largest value of a mutation in a crash step
+// with afterHits confirmed mutations before its target.
+func mutationValueCap(threshold, afterHits int64) int {
+	return int(max(0, threshold/(4*(afterHits+1))-48))
 }
 
 // buildMDLPlan returns the schedule for seed and cfg.
