@@ -165,9 +165,13 @@ func TestFullSuiteHasAnEntryPerID(t *testing.T) {
 	if len(r.Cases) != 33 || len(r.SelectedCaseIDs) != 33 {
 		t.Fatalf("%d cases, %d selected", len(r.Cases), len(r.SelectedCaseIDs))
 	}
+	// Scenarios with a body fail here in their own early phase (no engine,
+	// no config template); the rest are not implemented yet.
+	implemented := map[string]bool{"CP1-MDL-002": true}
 	for i, s := range scenarios.All() {
 		c := r.Cases[i]
-		if c.ID != s.ID || r.SelectedCaseIDs[i] != s.ID || c.Status != StatusFailed || c.Phase != PhaseNotImplemented {
+		if c.ID != s.ID || r.SelectedCaseIDs[i] != s.ID || c.Status != StatusFailed ||
+			(c.Phase == PhaseNotImplemented) == implemented[s.ID] {
 			t.Errorf("entry %d: %+v", i, c)
 		}
 		if len(c.ArtifactPaths) == 0 || !fileExists(c.ArtifactPaths[0]) {

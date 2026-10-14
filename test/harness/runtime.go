@@ -17,6 +17,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+
+	"dlsm/internal/failpoint"
 )
 
 // StartOptions is the full environment of one start. Every controlled
@@ -51,13 +53,66 @@ type Exit struct {
 	// had already exited on its own: the process.kill event in the trace
 	// then did not end it.
 	KillAfterExit bool `json:"killSentAfterExit,omitempty"`
+	// Kind classifies the end (ExitKind*); reap sets it, ExitKindOf
+	// computes it for any Exit.
+	Kind string `json:"kind"`
+}
+
+// Exit kinds. A CRASH failpoint is the only way a dlsm process exits with
+// failpoint.CrashExitCode (99, DESIGN.md "internal/failpoint"), so that
+// status, not a signal and not the harness's SIGKILL, is the crash
+// evidence a scenario needs before it may treat a hook as reached
+// (CLAUDE.md §10-J2, K3).
+const (
+	// ExitKindCrash: exit status failpoint.CrashExitCode, not by a signal.
+	ExitKindCrash = "CRASH_FAILPOINT"
+	// ExitKindKilled: the SIGKILL the harness sent ended the process.
+	ExitKindKilled = "KILLED_BY_HARNESS"
+	// ExitKindSignal: another signal, or a SIGKILL the harness did not send.
+	ExitKindSignal = "SIGNAL"
+	// ExitKindStatus: any other exit status, 0 included (e.g. a second
+	// process that failed on LOCK, a test-configuration error).
+	ExitKindStatus = "EXIT_STATUS"
+)
+
+// Crashed reports whether the process ended through a CRASH failpoint:
+// exit status failpoint.CrashExitCode and no signal. A process that
+// crashed and then received the harness's SIGKILL before it was reaped
+// (KillAfterExit) still crashed.
+func (e Exit) Crashed() bool {
+	return e.Signal == "" && e.Code == failpoint.CrashExitCode
+}
+
+// ExitKindOf classifies e from its fields.
+func ExitKindOf(e Exit) string {
+	switch {
+	case e.Crashed():
+		return ExitKindCrash
+	case e.Signal != "" && e.Killed:
+		return ExitKindKilled
+	case e.Signal != "":
+		return ExitKindSignal
+	default:
+		return ExitKindStatus
+	}
 }
 
 func (e Exit) String() string {
 	if e.Signal != "" {
-		return fmt.Sprintf("start %d pid %d ended by signal %s", e.Start, e.PID, e.Signal)
+		return fmt.Sprintf("start %d pid %d ended by signal %s (%s)", e.Start, e.PID, e.Signal, ExitKindOf(e))
 	}
-	return fmt.Sprintf("start %d pid %d exited with code %d", e.Start, e.PID, e.Code)
+	return fmt.Sprintf("start %d pid %d exited with code %d (%s)", e.Start, e.PID, e.Code, ExitKindOf(e))
+}
+
+// UnexpectedExitError is returned by a wait that needed one kind of exit
+// (e.g. a CRASH failpoint) and saw another.
+type UnexpectedExitError struct {
+	Exit Exit
+	Want string
+}
+
+func (e *UnexpectedExitError) Error() string {
+	return fmt.Sprintf("harness: want an exit of kind %s, got %s", e.Want, e.Exit)
 }
 
 // Runtime starts, crashes and restarts one dlsm instance.

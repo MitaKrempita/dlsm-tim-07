@@ -22,7 +22,8 @@ import (
 // behaves according to --node-id:
 //
 //	exit-7   exit with code 7 at once
-//	exit-99  exit with code 99 at once (like a CRASH failpoint)
+//	exit-99  log the activation of token "fake-crash" and exit with code
+//	         99 at once (like a CRASH failpoint)
 //	failed   ready 503, status lifecycle FAILED with lastFatalError
 //	other    ready 200, status lifecycle READY
 //
@@ -57,6 +58,10 @@ func fakeServe(args []string) int {
 	case "exit-7":
 		return 7
 	case "exit-99":
+		// Like a CRASH failpoint: the registry's activation line, then 99.
+		_ = out.Encode(map[string]any{"event": TriggerEvent, "failpoint": "wal.after-record-prefix",
+			"action": ActionCrash, "token": "fake-crash", "hit": 2, "trigger": 1,
+			"prefixBytes": 17, "frameLength": 40})
 		return 99
 	}
 
