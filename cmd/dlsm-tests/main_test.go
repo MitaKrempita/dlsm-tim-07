@@ -599,3 +599,23 @@ func TestInvalidRegistryIsRejected(t *testing.T) {
 		t.Fatalf("exit %d", code)
 	}
 }
+
+// TestResultWinsOverExpiredBudget: a scenario that returned exactly when
+// its budget ran out has a result, and that result decides the entry.
+// select picks among ready cases at random, so one try is not enough.
+func TestResultWinsOverExpiredBudget(t *testing.T) {
+	expired := make(chan struct{})
+	close(expired)
+	for i := range 200 {
+		done := make(chan error, 1)
+		done <- nil
+		returned, err := awaitScenario(done, expired)
+		if !returned || err != nil {
+			t.Fatalf("try %d: returned %v, err %v; the result must win", i, returned, err)
+		}
+	}
+	returned, err := awaitScenario(make(chan error, 1), expired)
+	if returned || err != nil {
+		t.Fatalf("no result: returned %v, err %v", returned, err)
+	}
+}

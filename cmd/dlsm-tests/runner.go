@@ -337,6 +337,25 @@ type panicError struct{ value any }
 
 func (p *panicError) Error() string { return fmt.Sprintf("panic: %v", p.value) }
 
+// awaitScenario waits for the scenario's result or for the end of its
+// context and reports whether the scenario returned. When both are ready
+// the result wins: select picks among ready cases at random, and a
+// scenario that returned right at its deadline must not be reported as
+// timed out by chance.
+func awaitScenario(done <-chan error, expired <-chan struct{}) (bool, error) {
+	select {
+	case err := <-done:
+		return true, err
+	case <-expired:
+	}
+	select {
+	case err := <-done:
+		return true, err
+	default:
+		return false, nil
+	}
+}
+
 // runCase runs one known scenario and always cleans up after it.
 func (r *runner) runCase(p plan) (res CaseResult) {
 	start := time.Now()
@@ -388,13 +407,7 @@ func (r *runner) runCase(p plan) (res CaseResult) {
 		done <- p.sc.Run(ctx, env)
 	}()
 
-	var runErr error
-	returned := false
-	select {
-	case runErr = <-done:
-		returned = true
-	case <-ctx.Done():
-	}
+	returned, runErr := awaitScenario(done, ctx.Done())
 	budgetOver := errors.Is(ctx.Err(), context.DeadlineExceeded) && r.ctx.Err() == nil
 	timedOut := budgetOver && (!returned || runErr != nil)
 	interrupted := r.ctx.Err() != nil && (!returned || runErr != nil)
