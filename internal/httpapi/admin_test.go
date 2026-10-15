@@ -332,7 +332,7 @@ func TestAdminStorageStatusPendingEngine(t *testing.T) {
 			`{"generation":0,"nextTableId":0,"flushedThroughSequence":0,"sstableCount":0}`)
 		wantJSON(t, "sstables", r.body["sstables"], "[]")
 		wantJSON(t, "maintenance", r.body["maintenance"],
-			`{"operation":"NONE","phase":"IDLE","targetSequence":null,"inputTableIds":[]}`)
+			`{"operation":"NONE","phase":"IDLE","targetSequence":null,"inputTableIds":[],"autoCompactionQueued":false,"lastError":""}`)
 		wantKeys(t, "stats", r.body["stats"], statsKeys...)
 		var st stats.Snapshot
 		if err := json.Unmarshal(r.body["stats"], &st); err != nil || st.OrphanFilesRemoved != 1 {
@@ -378,7 +378,7 @@ func TestAdminStorageStatusNormalizes(t *testing.T) {
 			{TableID: 11, File: "sst-00000000000000000011.sst", MinKey: "alpha", MaxKey: "omega", MinSequence: 1, MaxSequence: 40, EntryCount: 31, SizeBytes: 28194},
 			{TableID: 2, File: "sst-00000000000000000002.sst", MinKey: "a", MaxKey: "b", MinSequence: 1, MaxSequence: 2, EntryCount: 2, SizeBytes: 100},
 		},
-		Maintenance: MaintenanceStatus{Operation: MaintenanceCompaction, Phase: PhaseWriteOutput, InputTableIDs: []int64{11, 2}},
+		Maintenance: MaintenanceStatus{Operation: MaintenanceCompaction, Phase: PhaseWriteOutput, InputTableIDs: []int64{11, 2}, AutoCompactionQueued: true},
 	}}
 	r := h.do("GET", "/admin/v1/storage/status", "", nil)
 	r.wantOK(t)
@@ -388,7 +388,7 @@ func TestAdminStorageStatusNormalizes(t *testing.T) {
 	wantJSON(t, "manifest", r.body["manifest"],
 		`{"generation":8,"nextTableId":12,"flushedThroughSequence":40,"sstableCount":2}`)
 	wantJSON(t, "maintenance", r.body["maintenance"],
-		`{"operation":"COMPACTION","phase":"WRITE_OUTPUT","targetSequence":null,"inputTableIds":[2,11]}`)
+		`{"operation":"COMPACTION","phase":"WRITE_OUTPUT","targetSequence":null,"inputTableIds":[2,11],"autoCompactionQueued":true,"lastError":""}`)
 	wantJSON(t, "walSegments", r.body["walSegments"],
 		`[{"segmentId":5,"role":"IMMUTABLE","minSequence":null,"maxSequence":null,"sizeBytes":24},`+
 			`{"segmentId":6,"role":"ACTIVE","minSequence":41,"maxSequence":47,"sizeBytes":684}]`)

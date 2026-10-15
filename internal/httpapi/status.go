@@ -176,13 +176,14 @@ type SSTableStatus struct {
 
 // MaintenanceStatus is the maintenance object. TargetSequence is non-null
 // only for a flush; InputTableIDs is non-empty only for a compaction after
-// selection (§24). The field for a queued automatic compaction
-// (CLAUDE.md §10-F6) is added here once Mita names it.
+// selection (§24).
 type MaintenanceStatus struct {
-	Operation      string  `json:"operation"`
-	Phase          string  `json:"phase"`
-	TargetSequence *int64  `json:"targetSequence"`
-	InputTableIDs  []int64 `json:"inputTableIds"`
+	Operation            string  `json:"operation"`
+	Phase                string  `json:"phase"`
+	TargetSequence       *int64  `json:"targetSequence"`
+	InputTableIDs        []int64 `json:"inputTableIds"`
+	AutoCompactionQueued bool    `json:"autoCompactionQueued"`
+	LastError            string  `json:"lastError"`
 }
 
 // Maintenance runs the manual flush and compaction of spec §23.
