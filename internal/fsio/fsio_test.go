@@ -155,6 +155,31 @@ func TestRemove(t *testing.T) {
 	}
 }
 
+// TestMkdir checks that Mkdir creates exactly one level: an existing
+// directory is fs.ErrExist (first initialization may resume after it,
+// spec §14.2) and a missing parent is fs.ErrNotExist, never created the
+// way os.MkdirAll would (CLAUDE.md §10-G9).
+func TestMkdir(t *testing.T) {
+	ctx := context.Background()
+	dir := filepath.Join(t.TempDir(), "lsm")
+	if err := Mkdir(ctx, dir, ""); err != nil {
+		t.Fatal(err)
+	}
+	if st, err := os.Lstat(dir); err != nil || !st.IsDir() {
+		t.Fatalf("not a directory: %v", err)
+	}
+	if err := Mkdir(ctx, dir, ""); !errors.Is(err, fs.ErrExist) {
+		t.Fatalf("existing: err = %v, want fs.ErrExist", err)
+	}
+	deep := filepath.Join(t.TempDir(), "missing", "wal")
+	if err := Mkdir(ctx, deep, ""); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("missing parent: err = %v, want fs.ErrNotExist", err)
+	}
+	if _, err := os.Lstat(filepath.Dir(deep)); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("parent was created: %v", err)
+	}
+}
+
 // guardedOp runs one guarded operation with failpoint fp on fresh files
 // in dir. It returns the operation's error and a check that reports
 // whether the operation's real effect is visible on disk; the check is
@@ -213,6 +238,11 @@ var guardedOps = []guardedOp{
 		t.Cleanup(func() { f.Close() })
 		err = Truncate(context.Background(), f, 1, fp)
 		return func() bool { return len(readFile(t, path)) == 1 }, err
+	}},
+	{"Mkdir", func(t *testing.T, dir, fp string) (func() bool, error) {
+		path := filepath.Join(dir, "d")
+		err := Mkdir(context.Background(), path, fp)
+		return func() bool { _, e := os.Lstat(path); return e == nil }, err
 	}},
 	{"Remove", func(t *testing.T, dir, fp string) (func() bool, error) {
 		path := filepath.Join(dir, "r")
