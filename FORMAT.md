@@ -26,7 +26,7 @@ Kontrolna suma je CRC32C (Castagnoli, polinom 0x82F63B78); provera: `"123456789"
 
 `lsm/wal/wal-<walSegmentId>.log`, ID kao tačno 20 decimalnih cifara dopunjenih nulama, opseg 1..2^63−1.
 
-Privremeno ime pri stvaranju (polazna vrednost, Paja): `lsm/tmp/wal-<walSegmentId>.log.tmp`, isti 20-cifreni ID. Alokator WAL ID-jeva čita ID iz oba oblika imena, pre čišćenja (§16.1). Oporavak ovaj fajl klasifikuje kao privremen i briše ga (§21.1, koraci 5–6).
+Privremeno ime pri stvaranju (polazna vrednost, Paja): `lsm/tmp/wal-<walSegmentId>.log.tmp`, isti 20-cifreni ID. Alokator WAL ID-jeva čita ID iz oba oblika imena, pre čišćenja (§16.1): `wal.NextSegmentID(wal/, tmp/)` vraća `max(1, 1 + najveći ID)`, broji oba oblika u oba direktorijuma (veći početak je uvek bezbedan, praznine su dozvoljene), a ID `2^63−1` na disku je `ErrSegmentIDExhausted`, nikad ponovna upotreba. Nov segment pravi `wal.CreateSegment` redom zaglavlje u `tmp/` → sync fajla → rename bez zamene u `wal/` (postojeće odredište je greška) → sync `wal/`; tek tada segment prima zapise. Oporavak ovaj fajl klasifikuje kao privremen i briše ga (§21.1, koraci 5–6).
 
 ### Zaglavlje segmenta (24 B)
 
