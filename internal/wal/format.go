@@ -64,16 +64,63 @@ func checksum(b []byte) uint32 {
 	return crc32.Checksum(b, castagnoli)
 }
 
-// CorruptionError describes bytes that are present but invalid. It is
-// never used for a torn tail: a torn tail is reported as a scan status,
-// because it is an expected outcome of a crash, not damage.
-type CorruptionError struct {
-	Offset int64  // file offset of the bad header or frame
-	Reason string // stable, human-readable cause for logs and inspect
+// Corruption categories (spec §27, CLAUDE.md §10-G13; mapping in
+// FORMAT.md "Redosled provera pri čitanju i klasifikacija"). They become
+// lastFatalError.code and the log field "category", and tests compare
+// them, so the names never change. WAL_FRAME, WAL_LENGTH_GUARD and
+// CHECKSUM come from CP1-WAL-003; WAL_SEQUENCE_ORDER is the team's name
+// (CP1-WAL-007). internal/engine/errors.go holds the same strings; wal
+// cannot import engine.
+const (
+	// CategoryWALFrame: a field check failed behind a valid length (and,
+	// for a header, a valid CRC), or the segment header is shorter than
+	// 24 bytes.
+	CategoryWALFrame = "WAL_FRAME"
+	// CategoryWALLengthGuard: the protected length failed its complement
+	// or is outside 31..262302.
+	CategoryWALLengthGuard = "WAL_LENGTH_GUARD"
+	// CategoryChecksum: the CRC32C of a segment header or a frame failed.
+	CategoryChecksum = "CHECKSUM"
+	// CategoryWALSequenceOrder: mutationSequence is not strictly
+	// increasing, within a segment (scanner) or across segments
+	// (recovery).
+	CategoryWALSequenceOrder = "WAL_SEQUENCE_ORDER"
+)
+
+// defect is why bytes are invalid: a stable category for machines and a
+// reason for people. The zero value means the bytes passed the check.
+// Each check names its own category, so rewording a reason can never
+// change a category.
+type defect struct {
+	category string
+	reason   string
 }
 
+// CorruptionError describes bytes that are present but invalid. It is
+// never used for a torn tail: a torn tail is reported as a scan status,
+// because it is an expected outcome of a crash, not damage. The engine
+// reads the category through Category(), so wal does not import engine.
+type CorruptionError struct {
+	WalSegmentID int64  // segment that holds the bad bytes
+	Offset       int64  // file offset of the bad header or frame
+	Reason       string // human-readable cause for logs and inspect
+	category     string // one of the Category* constants
+}
+
+// NewCorruption returns a CorruptionError. Recovery uses it for the
+// cross-segment sequence check, with CategoryWALSequenceOrder at the
+// offset of the segment's first frame (FORMAT.md).
+func NewCorruption(walSegmentID, offset int64, category, reason string) *CorruptionError {
+	return &CorruptionError{WalSegmentID: walSegmentID, Offset: offset, Reason: reason, category: category}
+}
+
+// Category returns the stable corruption category.
+func (e *CorruptionError) Category() string { return e.category }
+
+// Error names the segment by ID, never by path (CLAUDE.md §10-A15).
 func (e *CorruptionError) Error() string {
-	return fmt.Sprintf("wal corruption at offset %d: %s", e.Offset, e.Reason)
+	return fmt.Sprintf("wal segment %d corrupt at offset %d: %s: %s",
+		e.WalSegmentID, e.Offset, e.category, e.Reason)
 }
 
 // SegmentFileName returns "wal-<20 digits>.log" for walSegmentId.
@@ -117,28 +164,28 @@ func EncodeHeader(walSegmentID int64) []byte {
 }
 
 // decodeHeader validates a segment header against the walSegmentId taken
-// from the file name. It returns a non-empty reason if the header is
+// from the file name. It returns a non-zero defect if the header is
 // invalid. The CRC is checked before the fields so a damaged byte is
-// reported as a checksum failure rather than a misleading field error.
-func decodeHeader(b []byte, walSegmentID int64) (reason string) {
+// reported as CHECKSUM rather than a misleading field error.
+func decodeHeader(b []byte, walSegmentID int64) defect {
 	if len(b) != HeaderSize {
-		return "segment header incomplete"
+		return defect{CategoryWALFrame, "segment header incomplete"}
 	}
 	if binary.BigEndian.Uint32(b[20:24]) != checksum(b[0:20]) {
-		return "segment header checksum mismatch"
+		return defect{CategoryChecksum, "segment header checksum mismatch"}
 	}
 	if string(b[0:8]) != headerMagic {
-		return "bad segment magic"
+		return defect{CategoryWALFrame, "bad segment magic"}
 	}
 	if binary.BigEndian.Uint16(b[8:10]) != FormatVersion {
-		return "unsupported segment format version"
+		return defect{CategoryWALFrame, "unsupported segment format version"}
 	}
 	if binary.BigEndian.Uint16(b[10:12]) != 0 {
-		return "segment header reserved field not zero"
+		return defect{CategoryWALFrame, "segment header reserved field not zero"}
 	}
 	id := binary.BigEndian.Uint64(b[12:20])
 	if id == 0 || id > math.MaxInt64 || int64(id) != walSegmentID {
-		return "segment id does not match file name"
+		return defect{CategoryWALFrame, "segment id does not match file name"}
 	}
-	return ""
+	return defect{}
 }

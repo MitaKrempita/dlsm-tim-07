@@ -13,6 +13,8 @@ import (
 	"encoding/binary"
 	"errors"
 	"math"
+
+	"dlsm/internal/record"
 )
 
 // Frame layout (spec §16.3.1, FORMAT.md "Okvir zapisa"), k = key
@@ -61,7 +63,7 @@ func EncodeFrame(f Frame) ([]byte, error) {
 	switch {
 	case f.Kind != KindPut && f.Kind != KindDelete,
 		f.MutationSequence < 1,
-		!validKey(f.Key),
+		!record.ValidKey(f.Key),
 		v > MaxValueLen,
 		f.Kind == KindDelete && v != 0:
 		return nil, errInvalidFrame
@@ -85,86 +87,69 @@ func EncodeFrame(f Frame) ([]byte, error) {
 }
 
 // checkLengthPrefix validates the 8-byte protected length header and
-// returns totalFrameLength. A non-empty reason means corruption: the two
-// copies disagree or the length is outside what any valid frame can be.
-// Only after this passes may the caller compare the length to EOF or
-// allocate a buffer of that size.
-func checkLengthPrefix(p []byte) (total uint32, reason string) {
+// returns totalFrameLength. A non-zero defect (WAL_LENGTH_GUARD) means
+// corruption: the two copies disagree or the length is outside what any
+// valid frame can be. Only after this passes may the caller compare the
+// length to EOF or allocate a buffer of that size.
+func checkLengthPrefix(p []byte) (total uint32, d defect) {
 	total = binary.BigEndian.Uint32(p[0:4])
 	if binary.BigEndian.Uint32(p[4:8]) != ^total {
-		return 0, "frame length complement mismatch"
+		return 0, defect{CategoryWALLengthGuard, "frame length complement mismatch"}
 	}
 	if total < MinFrameLen || total > MaxFrameLen {
-		return 0, "frame length out of bounds"
+		return 0, defect{CategoryWALLengthGuard, "frame length out of bounds"}
 	}
-	return total, ""
+	return total, defect{}
 }
 
 // decodeFrame validates a complete frame whose length prefix already
 // passed checkLengthPrefix and whose len(b) == totalFrameLength. Checks
 // run in the order of CLAUDE.md §10-B10 and FORMAT.md: key and value
 // length ranges and inner lengths, then version, kind, reserved byte,
-// DELETE value, sequence range and key, then the CRC last. The returned
-// Key and Value alias b.
-func decodeFrame(b []byte) (f Frame, reason string) {
+// DELETE value, sequence range and key (WAL_FRAME), then the CRC last
+// (CHECKSUM). The returned Key and Value alias b.
+func decodeFrame(b []byte) (f Frame, d defect) {
 	total := len(b)
 	k := int(binary.BigEndian.Uint16(b[20:22]))
 	v := binary.BigEndian.Uint32(b[22:26])
 	if k < 1 || k > MaxKeyLen {
-		return Frame{}, "key length out of range"
+		return Frame{}, defect{CategoryWALFrame, "key length out of range"}
 	}
 	if v > MaxValueLen {
-		return Frame{}, "value length out of range"
+		return Frame{}, defect{CategoryWALFrame, "value length out of range"}
 	}
 	if frameFixedSize+k+int(v) != total {
-		return Frame{}, "inner lengths do not match totalFrameLength"
+		return Frame{}, defect{CategoryWALFrame, "inner lengths do not match totalFrameLength"}
 	}
 
 	kind := Kind(b[10])
 	switch {
 	case binary.BigEndian.Uint16(b[8:10]) != RecordVersion:
-		return Frame{}, "unsupported record version"
+		return Frame{}, defect{CategoryWALFrame, "unsupported record version"}
 	case kind != KindPut && kind != KindDelete:
-		return Frame{}, "unknown record kind"
+		return Frame{}, defect{CategoryWALFrame, "unknown record kind"}
 	case b[11] != 0:
-		return Frame{}, "record reserved byte not zero"
+		return Frame{}, defect{CategoryWALFrame, "record reserved byte not zero"}
 	case kind == KindDelete && v != 0:
-		return Frame{}, "DELETE frame has a value"
+		return Frame{}, defect{CategoryWALFrame, "DELETE frame has a value"}
 	}
 	seq := binary.BigEndian.Uint64(b[12:20])
 	if seq == 0 || seq > math.MaxInt64 {
-		return Frame{}, "mutation sequence out of range"
+		return Frame{}, defect{CategoryWALFrame, "mutation sequence out of range"}
 	}
 	key := b[keyOffset : keyOffset+k]
-	if !validKey(key) {
-		return Frame{}, "invalid key bytes"
+	if !record.ValidKey(key) {
+		return Frame{}, defect{CategoryWALFrame, "invalid key bytes"}
 	}
 
 	crcAt := keyOffset + k + int(v)
 	if binary.BigEndian.Uint32(b[crcAt:]) != checksum(b[bodyOffset:crcAt]) {
-		return Frame{}, "record checksum mismatch"
+		return Frame{}, defect{CategoryChecksum, "record checksum mismatch"}
 	}
 	return Frame{
 		Kind:             kind,
 		MutationSequence: int64(seq),
 		Key:              key,
 		Value:            b[keyOffset+k : crcAt],
-	}, ""
-}
-
-// validKey reports whether key is 1..128 bytes of [A-Za-z0-9._~-].
-// TODO: replace with record.ValidateKey once internal/record exists.
-func validKey(key []byte) bool {
-	if len(key) < 1 || len(key) > MaxKeyLen {
-		return false
-	}
-	for _, c := range key {
-		switch {
-		case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c >= '0' && c <= '9',
-			c == '.', c == '_', c == '~', c == '-':
-		default:
-			return false
-		}
-	}
-	return true
+	}, defect{}
 }
