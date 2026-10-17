@@ -19,9 +19,19 @@
 //     bytes.Compare, and the limit counts live keys only;
 //   - flush, compaction, restart and counter reset do not touch the model.
 //
+// OpGen (gen.go) generates the seeded client operations of MDL-001 over
+// a fixed key space of at least 512 keys, by a configured distribution
+// (default 45% PUT, 20% DELETE, 20% GET, 15% SCAN), with empty, binary,
+// repeated and differently sized values. It draws only from one
+// harness.Gen (rand.NewPCG with harness.PCGStream), never from the global
+// generator or the clock (CLAUDE.md §10-K7). Importing test/harness keeps
+// both dependency tests green: it depends on internal/failpoint only.
+//
 // Unit tests cover the empty value, DELETE of a missing key, the
 // [start,end) bounds, the limit after filtering, and that the digest
-// depends only on the state.
+// depends only on the state; for OpGen, that the same seed gives the
+// same key space and operations and another seed different ones, the
+// configured mix, the key space, and the value and scan shapes.
 //
 // Owner: Boki.
 package model
