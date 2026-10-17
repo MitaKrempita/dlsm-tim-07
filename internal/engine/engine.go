@@ -70,22 +70,33 @@ func New(cfg Config) (*Engine, error) {
 }
 
 // Recover runs startup recovery (spec §21.1, steps 1-15), including first
-// initialization (§14.2), exactly once. Until it returns, Lifecycle
-// reports RECOVERING and status is readable, so the admin server can show
-// a bootstrap PAUSE on a recovery.* hook as TRIGGERED and release it
-// (§26.3).
+// initialization (§14.2), exactly once. A second call returns an error and
+// changes nothing.
+//
+// The production factory openEngine in cmd/dlsm is New followed by
+// Recover, and both ports see httpapi.PendingEngine until it returns, so
+// the engine's own status is not read during recovery. A bootstrap PAUSE
+// on a recovery.* hook is observed and released through the failpoint
+// registry, not through this status (§26.3).
 //
 // nil: lifecycle READY (engineMode SERVING); a recovered immutable
 // MemTable, if any, is already queued for flush (CLAUDE.md §11).
 // LOCK held by another process: an error matching ErrLockHeld; no file was
-// touched and the caller exits non-zero (CLAUDE.md §11).
-// Any other failure: a *FatalError; lifecycle is FAILED with
-// lastFatalError set, and the process stays alive (CLAUDE.md §10-G8).
+// touched. The factory returns it as its error and serve exits non-zero
+// (CLAUDE.md §11, §10-G12).
+// Corruption or storage I/O failure: a *FatalError; lifecycle is FAILED
+// with lastFatalError set. The factory returns the live engine without an
+// error, so the process stays alive in FAILED (CLAUDE.md §10-G8).
+// ctx cancelled: ctx.Err(); lifecycle stays RECOVERING, never READY.
 //
 // ctx carries failpoint attributes to every recovery.* and fsio hook (a
 // later storage node adds the partition with failpoint.WithPartitionID).
-// Cancellation does not stop recovery. A second call returns an error and
-// changes nothing.
+// serve cancels it on shutdown. Recover checks it only between steps:
+// every step survives a crash and a rerun (CLAUDE.md §10-G7), so stopping
+// there leaves nothing the next start cannot recover.
+//
+// The factory contract is aligned with Fića's proposal (cmd/dlsm/engine.go)
+// and waits for confirmation in the PR.
 func (e *Engine) Recover(ctx context.Context) error {
 	return errNotImplemented
 }

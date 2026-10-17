@@ -1,8 +1,9 @@
 // Owner: Boki.
 //
-// state_test.go checks the JSON shape of Status against the examples of
+// state_test.go checks the JSON shape of Status against the example of
 // spec §24: names, nesting, nulls and empty arrays. It fills Status by
-// hand; publishing a real snapshot is task 3.
+// hand; publishing a real snapshot is task 3. protocolVersion and stats
+// are added by the admin layer, so the comparison leaves them out.
 
 package engine_test
 
@@ -13,7 +14,6 @@ import (
 	"testing"
 
 	"dlsm/internal/engine"
-	"dlsm/internal/stats"
 )
 
 // specStorageStatus is the GET /admin/v1/storage/status example of §24,
@@ -93,23 +93,11 @@ const specStorageStatus = `{
   }
 }`
 
-// specStandaloneStorage is the standaloneStorage object of the
-// GET /admin/v1/status example of §24.
-const specStandaloneStorage = `{
-    "engineMode": "SERVING",
-    "manifestGeneration": 8,
-    "flushedThroughSequence": 40,
-    "activeWalSegmentId": 6,
-    "sstableCount": 1,
-    "writeBackpressure": false
-  }`
-
 func ptr(v int64) *int64 { return &v }
 
 // specStatus is Status with the values of the §24 examples.
 func specStatus() engine.Status {
 	return engine.Status{
-		ProtocolVersion:      1,
 		NodeID:               "standalone",
 		Lifecycle:            engine.LifecycleReady,
 		EngineMode:           engine.EngineModeServing,
@@ -158,35 +146,6 @@ func specStatus() engine.Status {
 			TargetSequence: nil,
 			InputTableIDs:  make([]int64, 0),
 		},
-		Stats: stats.Snapshot{
-			ResetEpoch:             0,
-			WALAppendAttempts:      47,
-			WALAppendsCompleted:    47,
-			WALForceAttempts:       47,
-			WALForcesSucceeded:     47,
-			WALBytesWritten:        5221,
-			FlushAttempts:          3,
-			FlushPublications:      3,
-			CompactionAttempts:     1,
-			CompactionPublications: 1,
-			SSTableDataBlocksRead:  12,
-			SSTableDataBytesRead:   49152,
-			BloomNegativeSkips:     9,
-			BloomPositiveProbes:    14,
-			RangeScanBlocksRead:    4,
-			OrphanFilesRemoved:     1,
-			TemporaryFilesRemoved:  2,
-			WALRecordsReplayed:     7,
-			WALTornTailsTruncated:  1,
-		},
-		StandaloneStorage: engine.StandaloneStorageStatus{
-			EngineMode:             engine.EngineModeServing,
-			ManifestGeneration:     8,
-			FlushedThroughSequence: 40,
-			ActiveWalSegmentID:     6,
-			SSTableCount:           1,
-			WriteBackpressure:      false,
-		},
 	}
 }
 
@@ -199,9 +158,9 @@ func decode(t *testing.T, data []byte) map[string]any {
 	return m
 }
 
-// TestStatusJSONMatchesSpec: without the three extra fields, the encoded
-// Status equals the §24 storage status example; standaloneStorage equals
-// the object of the /admin/v1/status example.
+// TestStatusJSONMatchesSpec: without the two extra sequences, the encoded
+// Status equals the §24 storage status example without protocolVersion
+// and stats.
 func TestStatusJSONMatchesSpec(t *testing.T) {
 	data, err := json.Marshal(specStatus())
 	if err != nil {
@@ -213,15 +172,16 @@ func TestStatusJSONMatchesSpec(t *testing.T) {
 		t.Errorf("lastAcceptedSequence, lastDurableSequence = %v, %v, want 47, 47",
 			got["lastAcceptedSequence"], got["lastDurableSequence"])
 	}
-	wantStandalone := decode(t, []byte(specStandaloneStorage))
-	if !reflect.DeepEqual(got["standaloneStorage"], any(wantStandalone)) {
-		t.Errorf("standaloneStorage = %v, want %v", got["standaloneStorage"], wantStandalone)
-	}
-
-	for _, k := range []string{"lastAcceptedSequence", "lastDurableSequence", "standaloneStorage"} {
+	for _, k := range []string{"lastAcceptedSequence", "lastDurableSequence"} {
 		delete(got, k)
 	}
 	want := decode(t, []byte(specStorageStatus))
+	for _, k := range []string{"protocolVersion", "stats"} {
+		if _, ok := want[k]; !ok {
+			t.Fatalf("§24 example lacks %s", k)
+		}
+		delete(want, k)
+	}
 	if !reflect.DeepEqual(got, want) {
 		gotJSON, _ := json.MarshalIndent(got, "", "  ")
 		t.Errorf("storage status differs from §24\ngot:\n%s\nwant:\n%s", gotJSON, specStorageStatus)
@@ -233,12 +193,11 @@ func TestStatusJSONMatchesSpec(t *testing.T) {
 // exactly code and message.
 func TestStatusJSONNulls(t *testing.T) {
 	st := engine.Status{
-		ProtocolVersion: 1,
-		Lifecycle:       engine.LifecycleFailed,
-		EngineMode:      engine.EngineModeFailed,
-		NextSequence:    nil, // exhausted
-		WALSegments:     make([]engine.WALSegmentStatus, 0),
-		SSTables:        make([]engine.SSTableStatus, 0),
+		Lifecycle:    engine.LifecycleFailed,
+		EngineMode:   engine.EngineModeFailed,
+		NextSequence: nil, // exhausted
+		WALSegments:  make([]engine.WALSegmentStatus, 0),
+		SSTables:     make([]engine.SSTableStatus, 0),
 		Maintenance: engine.MaintenanceStatus{
 			Operation:     engine.MaintenanceOperationNone,
 			Phase:         engine.PhaseIdle,

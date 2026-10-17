@@ -3,7 +3,7 @@
 // state.go holds the status snapshot the engine publishes (spec §24) and
 // the names of its states (§22). The admin API serves it as
 // GET /admin/v1/storage/status and builds GET /admin/v1/status from the
-// same snapshot. Only the types and the Status signature are agreed so
+// same snapshot. Only the types and the Status signature are proposed so
 // far; publishing the snapshot comes with task 3.
 //
 // JSON names are exactly those of §24 and are never renamed (CLAUDE.md
@@ -12,8 +12,6 @@
 // slice with make([]T, 0), so an empty array is [] and never null (I4).
 
 package engine
-
-import "dlsm/internal/stats"
 
 // Engine modes (spec §22, §24). SERVING and BACKPRESSURED are both
 // lifecycle READY.
@@ -51,35 +49,39 @@ const (
 )
 
 // Status is one internally consistent status snapshot (spec §24): the
-// body of GET /admin/v1/storage/status. Arrays are ordered by numeric ID.
+// engine's part of GET /admin/v1/storage/status. Arrays are ordered by
+// numeric ID.
 //
-// LastAcceptedSequence, LastDurableSequence and StandaloneStorage belong
-// to GET /admin/v1/status (§24); §24 lets a team add fields, so they ride
-// in the same snapshot and both endpoints agree. LastAcceptedSequence is
-// the highest sequence visible to readers, LastDurableSequence the highest
-// in a synced WAL frame or a published SSTable; both are 0 in a new empty
+// protocolVersion and stats are not here: the admin layer adds them to
+// the body (internal/httpapi/admin.go, storageStatusBody), stats from the
+// *stats.Counters it also resets.
+//
+// LastAcceptedSequence and LastDurableSequence feed partitions[0] of
+// GET /admin/v1/status (§24); §24 lets a team add fields, so they ride in
+// the same snapshot and both endpoints agree. LastAcceptedSequence is the
+// highest sequence visible to readers, LastDurableSequence the highest in
+// a synced WAL frame or a published SSTable; both are 0 in a new empty
 // database.
 //
 // The rest of the GET /admin/v1/status envelope is built by the admin
-// layer from Status, not by the engine (§24; predlog, čeka Fiću): nodeRole
-// (STORAGE in the §24 example), metadataRevision 0, metadataLeaderId null
-// and partitions with exactly one entry: partitionId 0, role PRIMARY,
-// epoch 0, ready = (Lifecycle == READY), lastAcceptedSequence and
-// lastDurableSequence from this snapshot. The engine knows no partitions
-// (CLAUDE.md §1).
+// layer from this snapshot, not by the engine (internal/httpapi/admin.go,
+// nodeStatusBody): nodeRole STORAGE, metadataRevision 0, metadataLeaderId
+// null, partitions with exactly one entry (partitionId 0, role PRIMARY,
+// epoch 0, ready = (Lifecycle == READY), the two sequences above) and
+// standaloneStorage derived from the same fields. The engine knows no
+// partitions (CLAUDE.md §1).
 //
 // Slices that must be built with make: WALSegments, SSTables,
 // Maintenance.InputTableIDs and, when present,
 // ImmutableMemtable.WalSegmentIDs.
 type Status struct {
-	ProtocolVersion      int                      `json:"protocolVersion"` // always 1
 	NodeID               string                   `json:"nodeId"`
 	Lifecycle            string                   `json:"lifecycle"`
 	EngineMode           string                   `json:"engineMode"`
 	WriteBackpressure    bool                     `json:"writeBackpressure"`
 	BackpressuredWriters int64                    `json:"backpressuredWriters"`
 	LastFatalError       *FatalErrorStatus        `json:"lastFatalError"`
-	NextSequence         *int64                   `json:"nextSequence"` // null only after exhaustion (§6)
+	NextSequence         *int64                   `json:"nextSequence"` // null only after exhaustion (§6); before sequences are known: CLAUDE.md §11, question 4
 	LastAcceptedSequence int64                    `json:"lastAcceptedSequence"`
 	LastDurableSequence  int64                    `json:"lastDurableSequence"`
 	ActiveMemtable       ActiveMemtableStatus     `json:"activeMemtable"`
@@ -88,8 +90,6 @@ type Status struct {
 	Manifest             ManifestStatus           `json:"manifest"`
 	SSTables             []SSTableStatus          `json:"sstables"` // ascending tableId; len == Manifest.SSTableCount
 	Maintenance          MaintenanceStatus        `json:"maintenance"`
-	Stats                stats.Snapshot           `json:"stats"`
-	StandaloneStorage    StandaloneStorageStatus  `json:"standaloneStorage"`
 }
 
 // FatalErrorStatus is lastFatalError (§24): the stable category and a
@@ -164,26 +164,16 @@ type MaintenanceStatus struct {
 	InputTableIDs  []int64 `json:"inputTableIds"`  // non-empty only for compaction after selection
 }
 
-// StandaloneStorageStatus is standaloneStorage of GET /admin/v1/status
-// (§24), taken from the same snapshot as the rest of Status.
-type StandaloneStorageStatus struct {
-	EngineMode             string `json:"engineMode"`
-	ManifestGeneration     int64  `json:"manifestGeneration"`
-	FlushedThroughSequence int64  `json:"flushedThroughSequence"`
-	ActiveWalSegmentID     int64  `json:"activeWalSegmentId"`
-	SSTableCount           int64  `json:"sstableCount"`
-	WriteBackpressure      bool   `json:"writeBackpressure"`
-}
-
 // Status returns the engine's last published status snapshot. It never
 // takes engineLock or maintenanceLock (CLAUDE.md §10-H3): it loads an
 // atomically published, immutable snapshot, so a PAUSE inside a critical
-// section cannot block the admin API. Every field except Stats comes from
-// that one snapshot, so the response is internally consistent (§24:
-// sstableCount == len(sstables)); Stats is Config.Stats.Snapshot() taken
-// at the call. The returned slices are shared with the snapshot and must
-// not be modified. It works in every lifecycle, RECOVERING and FAILED
-// included.
+// section cannot block the admin API. Every field comes from that one
+// snapshot, so the response is internally consistent (§24: sstableCount
+// == len(sstables)). The returned slices are shared with the snapshot and
+// must not be modified. It answers in every lifecycle, but during recovery
+// the ports show httpapi.PendingEngine instead (Recover); afterwards it
+// reports the lifecycle Recover left: READY, FAILED, or RECOVERING after a
+// cancelled ctx.
 func (e *Engine) Status() Status {
 	panic("engine: Status not implemented (task 3)")
 }
