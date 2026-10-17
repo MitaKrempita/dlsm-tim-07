@@ -64,8 +64,10 @@ type ScanResult struct {
 	// target, i.e. the start of the incomplete frame. CORRUPT: the start
 	// of the invalid header or frame.
 	ValidEnd int64
-	// Reason is set only for CORRUPT.
-	Reason string
+	// Category and Reason are set only for CORRUPT. Category is one of
+	// the Category* constants (FORMAT.md); Reason is for people.
+	Category string
+	Reason   string
 }
 
 // Corruption returns the result as a *CorruptionError, or nil if the
@@ -74,7 +76,7 @@ func (r ScanResult) Corruption() *CorruptionError {
 	if r.Status != StatusCorrupt {
 		return nil
 	}
-	return &CorruptionError{Offset: r.ValidEnd, Reason: r.Reason}
+	return NewCorruption(r.WalSegmentID, r.ValidEnd, r.Category, r.Reason)
 }
 
 var errNotSegmentName = errors.New("wal: not a segment file name")
@@ -115,14 +117,14 @@ func scan(r io.ReaderAt, size int64, walSegmentID int64, fn func(Frame) error) (
 	// renamed into wal/ (spec §16.1), so a short header is never a torn
 	// tail.
 	if size < HeaderSize {
-		return res.corrupt("segment header incomplete"), nil
+		return res.corrupt(defect{CategoryWALFrame, "segment header incomplete"}), nil
 	}
 	hdr := make([]byte, HeaderSize)
 	if err := readFullAt(r, hdr, 0); err != nil {
 		return res, err
 	}
-	if reason := decodeHeader(hdr, walSegmentID); reason != "" {
-		return res.corrupt(reason), nil
+	if d := decodeHeader(hdr, walSegmentID); d != (defect{}) {
+		return res.corrupt(d), nil
 	}
 	res.ValidEnd = HeaderSize
 
@@ -142,10 +144,10 @@ func scan(r io.ReaderAt, size int64, walSegmentID int64, fn func(Frame) error) (
 		if err := readFullAt(r, prefix[:], off); err != nil {
 			return res, err
 		}
-		total, reason := checkLengthPrefix(prefix[:])
-		if reason != "" {
+		total, d := checkLengthPrefix(prefix[:])
+		if d != (defect{}) {
 			// Corrupt even when this is the last frame in the file.
-			return res.corrupt(reason), nil
+			return res.corrupt(d), nil
 		}
 		// Torn case (b): a valid length header declares a frame that
 		// runs past EOF.
@@ -158,14 +160,14 @@ func scan(r io.ReaderAt, size int64, walSegmentID int64, fn func(Frame) error) (
 		if err := readFullAt(r, buf, off); err != nil {
 			return res, err
 		}
-		frame, reason := decodeFrame(buf)
-		if reason != "" {
+		frame, d := decodeFrame(buf)
+		if d != (defect{}) {
 			// A complete frame that fails any check, including the CRC
 			// right before EOF, is corruption, never a torn tail.
-			return res.corrupt(reason), nil
+			return res.corrupt(d), nil
 		}
 		if frame.MutationSequence <= res.LastSequence {
-			return res.corrupt("mutation sequence not strictly increasing"), nil
+			return res.corrupt(defect{CategoryWALSequenceOrder, "mutation sequence not strictly increasing"}), nil
 		}
 		if fn != nil {
 			if err := fn(frame); err != nil {
@@ -181,9 +183,10 @@ func scan(r io.ReaderAt, size int64, walSegmentID int64, fn func(Frame) error) (
 	}
 }
 
-func (r ScanResult) corrupt(reason string) ScanResult {
+func (r ScanResult) corrupt(d defect) ScanResult {
 	r.Status = StatusCorrupt
-	r.Reason = reason
+	r.Category = d.category
+	r.Reason = d.reason
 	return r
 }
 

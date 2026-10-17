@@ -104,7 +104,8 @@ func TestScanBadCRCOnLastFrameIsCorrupt(t *testing.T) {
 	seg, starts := threeFrames(t)
 	seg[len(seg)-1] ^= 0xff
 	res, frames := scanBytes(t, seg, 1)
-	if res.Status != StatusCorrupt || res.ValidEnd != starts[2] || res.Reason != "record checksum mismatch" {
+	if res.Status != StatusCorrupt || res.ValidEnd != starts[2] ||
+		res.Category != CategoryChecksum || res.Reason != "record checksum mismatch" {
 		t.Fatalf("unexpected result: %+v", res)
 	}
 	if len(frames) != 2 {
@@ -116,7 +117,7 @@ func TestScanBadComplementOnLastFrameIsCorrupt(t *testing.T) {
 	seg, starts := threeFrames(t)
 	seg[starts[2]+5] ^= 0x01
 	res, _ := scanBytes(t, seg, 1)
-	if res.Status != StatusCorrupt || res.ValidEnd != starts[2] {
+	if res.Status != StatusCorrupt || res.ValidEnd != starts[2] || res.Category != CategoryWALLengthGuard {
 		t.Fatalf("unexpected result: %+v", res)
 	}
 }
@@ -132,7 +133,7 @@ func TestScanLengthOutOfBoundsIsCorrupt(t *testing.T) {
 		seg = binary.BigEndian.AppendUint32(seg, total)
 		seg = binary.BigEndian.AppendUint32(seg, ^total)
 		res, frames := scanBytes(t, seg, 1)
-		if res.Status != StatusCorrupt || res.ValidEnd != HeaderSize ||
+		if res.Status != StatusCorrupt || res.ValidEnd != HeaderSize || res.Category != CategoryWALLengthGuard ||
 			res.Reason != "frame length out of bounds" || len(frames) != 0 {
 			t.Fatalf("total %d: unexpected result %+v", total, res)
 		}
@@ -154,7 +155,7 @@ func TestScanSequenceMustIncrease(t *testing.T) {
 		Frame{KindPut, 5, []byte("b"), nil},
 	)
 	res, _ := scanBytes(t, seg, 1)
-	if res.Status != StatusCorrupt || res.ValidEnd != starts[1] ||
+	if res.Status != StatusCorrupt || res.ValidEnd != starts[1] || res.Category != CategoryWALSequenceOrder ||
 		res.Reason != "mutation sequence not strictly increasing" {
 		t.Fatalf("unexpected result: %+v", res)
 	}
@@ -163,23 +164,58 @@ func TestScanSequenceMustIncrease(t *testing.T) {
 // TestScanHeaderCorruption covers CP1-WAL-003 case (d) through the
 // scanner: any changed header byte, a short header, and an ID that
 // disagrees with the name all give CORRUPT at offset 0 with no frames.
+// A changed byte is CHECKSUM (the header CRC is checked first); a short
+// header and a wrong ID behind a valid CRC are WAL_FRAME (FORMAT.md).
 func TestScanHeaderCorruption(t *testing.T) {
 	seg, _ := threeFrames(t)
 	for i := 0; i < HeaderSize; i++ {
 		b := bytes.Clone(seg)
 		b[i] ^= 0x01
 		res, frames := scanBytes(t, b, 1)
-		if res.Status != StatusCorrupt || res.ValidEnd != 0 || len(frames) != 0 {
+		if res.Status != StatusCorrupt || res.ValidEnd != 0 || len(frames) != 0 ||
+			res.Category != CategoryChecksum {
 			t.Fatalf("header byte %d: unexpected result %+v", i, res)
 		}
 	}
 	for cut := 0; cut < HeaderSize; cut++ {
-		if res, _ := scanBytes(t, seg[:cut], 1); res.Status != StatusCorrupt {
-			t.Fatalf("header cut %d: want CORRUPT, got %+v", cut, res)
+		if res, _ := scanBytes(t, seg[:cut], 1); res.Status != StatusCorrupt || res.Category != CategoryWALFrame {
+			t.Fatalf("header cut %d: want CORRUPT WAL_FRAME, got %+v", cut, res)
 		}
 	}
-	if res, _ := scanBytes(t, seg, 2); res.Reason != "segment id does not match file name" {
+	if res, _ := scanBytes(t, seg, 2); res.Category != CategoryWALFrame ||
+		res.Reason != "segment id does not match file name" {
 		t.Fatalf("id mismatch: got %+v", res)
+	}
+}
+
+// TestScanCategoryPerFrameRegion is CP1-WAL-003 (a)-(c) at unit level:
+// one changed byte in a complete frame that has another complete frame
+// after it, file length unchanged. The scan must stop at that frame with
+// the category of the first failing check (FORMAT.md): the length and
+// its complement are WAL_LENGTH_GUARD, the CRC is CHECKSUM, and a byte
+// under the CRC is WAL_FRAME or CHECKSUM, never a torn tail.
+func TestScanCategoryPerFrameRegion(t *testing.T) {
+	seg, starts := threeFrames(t)
+	start, end := starts[1], starts[2] // frame 2: DELETE "beta"
+	for off := start; off < end; off++ {
+		b := bytes.Clone(seg)
+		b[off] ^= 0x01
+		res, frames := scanBytes(t, b, 1)
+		if res.Status != StatusCorrupt || res.ValidEnd != start || len(frames) != 1 {
+			t.Fatalf("byte %d: want CORRUPT at %d after 1 frame, got %+v, %d frames", off, start, res, len(frames))
+		}
+		var ok bool
+		switch rel := off - start; {
+		case rel < lengthPrefixSize:
+			ok = res.Category == CategoryWALLengthGuard
+		case off >= end-4:
+			ok = res.Category == CategoryChecksum
+		default:
+			ok = res.Category == CategoryWALFrame || res.Category == CategoryChecksum
+		}
+		if !ok {
+			t.Fatalf("byte %d (frame offset %d): category %q", off, off-start, res.Category)
+		}
 	}
 }
 
@@ -188,7 +224,8 @@ func TestScanCorruptionError(t *testing.T) {
 	seg[len(seg)-1] ^= 0xff
 	res, _ := scanBytes(t, seg, 1)
 	ce := res.Corruption()
-	if ce == nil || ce.Offset != starts[2] || ce.Reason != "record checksum mismatch" {
+	if ce == nil || ce.WalSegmentID != 1 || ce.Offset != starts[2] ||
+		ce.Category() != CategoryChecksum || ce.Reason != "record checksum mismatch" {
 		t.Fatalf("Corruption() = %+v", ce)
 	}
 	valid, _ := scanBytes(t, EncodeHeader(1), 1)

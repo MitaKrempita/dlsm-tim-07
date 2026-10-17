@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"testing"
 )
 
@@ -59,28 +60,30 @@ func TestHeaderExample(t *testing.T) {
 
 func TestHeaderRoundTrip(t *testing.T) {
 	for _, id := range []int64{1, 9, 1<<63 - 1} {
-		if reason := decodeHeader(EncodeHeader(id), id); reason != "" {
-			t.Fatalf("id %d: %s", id, reason)
+		if d := decodeHeader(EncodeHeader(id), id); d != (defect{}) {
+			t.Fatalf("id %d: %+v", id, d)
 		}
 	}
 }
 
 // TestHeaderEveryByteCorrupted flips each header byte. Every change must
-// be detected; because the CRC is checked first, the reason is always
-// the checksum (CP1-WAL-003 case d).
+// be detected; because the CRC is checked first, the category is always
+// CHECKSUM (CP1-WAL-003 case d, FORMAT.md).
 func TestHeaderEveryByteCorrupted(t *testing.T) {
 	good := EncodeHeader(5)
 	for i := 0; i < HeaderSize; i++ {
 		b := bytes.Clone(good)
 		b[i] ^= 0x01
-		if reason := decodeHeader(b, 5); reason != "segment header checksum mismatch" {
-			t.Fatalf("byte %d: reason = %q", i, reason)
+		want := defect{CategoryChecksum, "segment header checksum mismatch"}
+		if d := decodeHeader(b, 5); d != want {
+			t.Fatalf("byte %d: %+v, want %+v", i, d, want)
 		}
 	}
 }
 
 // TestHeaderFieldChecks rebuilds a valid CRC after changing a field, so
-// each field check is reached on its own.
+// each field check is reached on its own. Every field failure behind a
+// valid CRC is WAL_FRAME (FORMAT.md).
 func TestHeaderFieldChecks(t *testing.T) {
 	cases := []struct {
 		name   string
@@ -98,36 +101,66 @@ func TestHeaderFieldChecks(t *testing.T) {
 			b := EncodeHeader(5)
 			tc.edit(b)
 			resealHeader(b)
-			if reason := decodeHeader(b, 5); reason != tc.reason {
-				t.Fatalf("reason = %q, want %q", reason, tc.reason)
+			want := defect{CategoryWALFrame, tc.reason}
+			if d := decodeHeader(b, 5); d != want {
+				t.Fatalf("%+v, want %+v", d, want)
 			}
 		})
 	}
 }
 
 func TestHeaderIDMustMatchFileName(t *testing.T) {
-	if reason := decodeHeader(EncodeHeader(5), 6); reason != "segment id does not match file name" {
-		t.Fatalf("reason = %q", reason)
+	want := defect{CategoryWALFrame, "segment id does not match file name"}
+	if d := decodeHeader(EncodeHeader(5), 6); d != want {
+		t.Fatalf("%+v, want %+v", d, want)
 	}
 }
 
 func TestHeaderWrongLength(t *testing.T) {
 	good := EncodeHeader(5)
 	for _, n := range []int{0, 1, HeaderSize - 1} {
-		if reason := decodeHeader(good[:n], 5); reason != "segment header incomplete" {
-			t.Fatalf("len %d: reason = %q", n, reason)
+		want := defect{CategoryWALFrame, "segment header incomplete"}
+		if d := decodeHeader(good[:n], 5); d != want {
+			t.Fatalf("len %d: %+v, want %+v", n, d, want)
 		}
 	}
 }
 
-func TestCorruptionErrorMessage(t *testing.T) {
-	var err error = &CorruptionError{Offset: 24, Reason: "record checksum mismatch"}
+func TestCorruptionError(t *testing.T) {
+	var err error = fmt.Errorf("recovery: %w",
+		NewCorruption(3, 24, CategoryChecksum, "record checksum mismatch"))
 	var ce *CorruptionError
-	if !errors.As(err, &ce) || ce.Offset != 24 {
-		t.Fatalf("errors.As failed: %v", err)
+	if !errors.As(err, &ce) || ce.WalSegmentID != 3 || ce.Offset != 24 ||
+		ce.Category() != CategoryChecksum || ce.Reason != "record checksum mismatch" {
+		t.Fatalf("errors.As: %+v", ce)
 	}
-	if got := err.Error(); got != "wal corruption at offset 24: record checksum mismatch" {
+	if got := ce.Error(); got != "wal segment 3 corrupt at offset 24: CHECKSUM: record checksum mismatch" {
 		t.Fatalf("message = %q", got)
+	}
+	// The engine finds the category through this interface
+	// (internal/engine/contracts.go, categorized).
+	var c interface {
+		error
+		Category() string
+	}
+	if !errors.As(err, &c) || c.Category() != CategoryChecksum {
+		t.Fatal("CorruptionError does not expose Category() through errors.As")
+	}
+}
+
+// TestCategoryNames pins the stable names from spec §29.2 (WAL-003) and
+// the team name WAL_SEQUENCE_ORDER (CLAUDE.md §10-G13). Tests and
+// lastFatalError.code compare these strings, so they never change.
+func TestCategoryNames(t *testing.T) {
+	for got, want := range map[string]string{
+		CategoryWALFrame:         "WAL_FRAME",
+		CategoryWALLengthGuard:   "WAL_LENGTH_GUARD",
+		CategoryChecksum:         "CHECKSUM",
+		CategoryWALSequenceOrder: "WAL_SEQUENCE_ORDER",
+	} {
+		if got != want {
+			t.Errorf("category %q, want %q", got, want)
+		}
 	}
 }
 
