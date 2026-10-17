@@ -2,10 +2,12 @@
 // §28.3, §29.6 CP1-MDL-001): an ordered map from key to value bytes.
 //
 // It must not import production record resolution, key comparison, merge,
-// WAL, MemTable, SSTable, or compaction code: not internal/record, engine,
-// wal, memtable, sstable, or manifest (CLAUDE.md §0.9). Only a shared
-// Base64 helper would be allowed; the package imports nothing under
-// dlsm/internal/ and a test checks that.
+// WAL, MemTable, SSTable, or compaction code: it depends, directly or
+// transitively, on none of dlsm/internal/{record,engine,wal,sstable,
+// manifest,memtable} (CLAUDE.md §0.9). Only a shared Base64 helper would
+// be allowed. Two tests check this: deps_test.go asks go list -deps for
+// the transitive graph, and model_test.go rejects any direct import under
+// dlsm/internal/.
 //
 // Rules the model keeps (spec §28.3):
 //   - PUT stores a defensive copy; an empty value stays present;
