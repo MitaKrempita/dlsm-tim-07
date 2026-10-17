@@ -1,11 +1,10 @@
 // Owner: Paja.
 //
 // fsio.go is the only place in the project that changes files on disk:
-// create, write, sync, directory sync, rename with and without replace,
-// truncate and remove. The exceptions are opening LOCK at every start and
-// creating the data directories at first initialization (see DESIGN.md).
-// LOCK outlives the process, so it is never opened with CreateExclusive
-// (spec §14.1).
+// create, write, sync, directory sync, mkdir, rename with and without
+// replace, truncate and remove. The one exception is opening LOCK at
+// every start (see DESIGN.md): LOCK outlives the process, so it is never
+// opened with CreateExclusive (spec §14.1).
 //
 // Each guarded operation takes the name of the failpoint that sits
 // immediately before it ("" for none). The hook runs first; if it
@@ -117,6 +116,19 @@ func SyncDir(ctx context.Context, dir, fp string) error {
 		return err
 	}
 	return d.Close()
+}
+
+// Mkdir creates the single directory path. It never creates parents
+// (unlike os.MkdirAll): after node.json is published a missing directory
+// is FAILED, never silently recreated (spec §14.2, CLAUDE.md §10-G9). An
+// existing path fails with an error matching fs.ErrExist, which first
+// initialization may accept when it resumes. The caller syncs the parent
+// directory afterwards.
+func Mkdir(ctx context.Context, path, fp string) error {
+	if err := hit(ctx, "mkdir", path, fp); err != nil {
+		return err
+	}
+	return os.Mkdir(path, 0o755)
 }
 
 // RenameNoReplace renames oldpath to newpath and fails if newpath already

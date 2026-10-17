@@ -6,15 +6,14 @@ Arhitektura, invarijante i odluke tima za dlsm (CP1). Sadržaj: §31.1 i PI §24
 
 ### `internal/fsio` (vlasnik: Paja)
 
-Jedino mesto u projektu koje menja fajlove na disku, osim izuzetaka na kraju odeljka: `CreateExclusive`, `WriteFull`, `Sync`, `SyncDir`, `RenameNoReplace`, `RenameReplace`, `Truncate`, `Remove`. Čitanje ide direktno preko `os`.
+Jedino mesto u projektu koje menja fajlove na disku, osim izuzetka na kraju odeljka: `CreateExclusive`, `WriteFull`, `Sync`, `SyncDir`, `Mkdir`, `RenameNoReplace`, `RenameReplace`, `Truncate`, `Remove`. Čitanje ide direktno preko `os`.
 
 - **Failpoint-i:** svaka zaštićena operacija prima ime failpoint-a koji stoji neposredno pre nje (`""` ako ga nema). Hook (`fsio.SetHook(failpoint.Hit)` pri pokretanju) se izvršava prvi; ako vrati grešku (`IO_ERROR`), prava operacija se ne izvršava, a pozivalac dobija `*fs.PathError` koji obavija `ErrInjected` (pravi neuspeh rename-a je `*os.LinkError`). Pozivalac operacije sa `IO_ERROR` mapiranjem (§26.1) zato grana samo na `err != nil`, nikad na tip greške ni na `ErrInjected`, pa `IO_ERROR` prolazi istom granom kao prava greška (§26.4). Van mapiranih poziva dozvoljena je provera `errors.Is(err, fs.ErrNotExist)` ili `fs.ErrExist` (npr. `Remove` zaostalog privremenog fajla, `Mkdir` postojećeg direktorijuma); ubrizgana greška nikad ne zadovoljava tu proveru. `PAUSE` i `CRASH` se dešavaju unutar hook-a. `fsio` ne zavisi od paketa `failpoint`.
 - **Brojači:** `fsio` ne vodi brojače. `WriteFull` vraća tačan broj prihvaćenih bajtova i pri grešci; brojače iz §24 uvećava pozivalac, jer samo on zna šta upis znači (npr. okvir mutacije, a ne zaglavlje segmenta).
 - **`RenameNoReplace`:** `os.Lstat` pa `os.Rename`. Između provere i rename-a postoji kratak prozor, ali je bezbedan jer `LOCK` garantuje jedan proces vlasnik, a održavanje je serijalizovano. Alternativa `os.Link` + `os.Remove` je atomska, ali pri padu između ta dva koraka ostavlja fajl pod dva imena.
 - **`RenameReplace`** se koristi samo za `MANIFEST.json`.
-- **Izuzeci** (polazna vrednost, Paja i Boki): dve operacije bez failpoint-a, samo u `internal/engine/init.go`.
-  - `LOCK` se pri svakom pokretanju otvara sa `os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0o644)`, bez `O_EXCL`, jer fajl ostaje posle gašenja (§14.1). Zatim `syscall.Flock(fd, LOCK_EX|LOCK_NB)`; `*os.File` živi koliko i proces.
-  - Direktorijume `lsm/`, `wal/`, `sst/` i `tmp/` pravi samo korak 1 prve inicijalizacije (§14.2), sa `os.Mkdir`; postojeći direktorijum nije greška, jer je dozvoljen nastavak od koraka 1. Zatim `fsio.SyncDir` nad korenom direktorijuma podataka i nad `lsm/`. Posle objave `node.json` nedostajući direktorijum je `FAILED` i ne pravi se ponovo. Kad `fsio` dobije `Mkdir`, direktorijumi se prave kroz tu funkciju i ostaje samo izuzetak za `LOCK`.
+- **`Mkdir`** pravi tačno jedan nivo (`os.Mkdir`, nikad `os.MkdirAll`); nedostajući roditelj je `fs.ErrNotExist`, postojeća putanja `fs.ErrExist`. Direktorijume `lsm/`, `wal/`, `sst/` i `tmp/` pravi samo korak 1 prve inicijalizacije (§14.2), kroz `fsio.Mkdir` bez failpoint-a; postojeći direktorijum (`errors.Is(err, fs.ErrExist)`) nije greška, jer je dozvoljen nastavak od koraka 1. Zatim `fsio.SyncDir` nad korenom direktorijuma podataka i nad `lsm/`. Posle objave `node.json` nedostajući direktorijum je `FAILED` i ne pravi se ponovo.
+- **Izuzetak** (polazna vrednost, Paja i Boki): jedna operacija bez `fsio`, samo u `internal/engine/init.go`. `LOCK` se pri svakom pokretanju otvara sa `os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0o644)`, bez `O_EXCL`, jer fajl ostaje posle gašenja (§14.1). Zatim `syscall.Flock(fd, LOCK_EX|LOCK_NB)`; `*os.File` živi koliko i proces.
 
 ### `internal/httpapi` (vlasnik: Fića)
 
