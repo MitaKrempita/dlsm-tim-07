@@ -1,11 +1,15 @@
 // Owner: Boki.
 //
 // record.go defines the internal record that every layer passes around:
-// WAL replay, MemTable, SSTable, flush and compaction. Only the signatures
-// are agreed so far (task 0); the bodies of Tombstone, Clone, ValidKey and
-// Compare come with task 1.
+// WAL replay, MemTable, SSTable, flush and compaction, together with key
+// validation and key order.
 
 package record
+
+import (
+	"bytes"
+	"strconv"
+)
 
 // Kind is the operation a record carries. The values are the WAL encoding
 // (FORMAT.md, "Okvir zapisa"), so a frame kind byte converts without a
@@ -17,9 +21,16 @@ const (
 	KindDelete Kind = 2
 )
 
-// String returns "PUT" or "DELETE", for logs and inspectors.
+// String returns "PUT" or "DELETE", for logs and inspectors. Any other
+// value prints as "Kind(n)", so a bad kind byte stays visible.
 func (k Kind) String() string {
-	panic("record: Kind.String not implemented (task 1)")
+	switch k {
+	case KindPut:
+		return "PUT"
+	case KindDelete:
+		return "DELETE"
+	}
+	return "Kind(" + strconv.Itoa(int(k)) + ")"
 }
 
 // Key and value limits (CLAUDE.md §6, PI §17.4).
@@ -48,19 +59,33 @@ type Record struct {
 
 // Tombstone reports whether r is a DELETE.
 func (r Record) Tombstone() bool {
-	panic("record: Tombstone not implemented (task 1)")
+	return r.Kind == KindDelete
 }
 
 // Clone returns r with Key and Value copied into new memory, so the result
 // shares no bytes with a request or block buffer (CLAUDE.md §10-A18).
+// An empty Value may come back nil; Kind still says it is a PUT.
 func (r Record) Clone() Record {
-	panic("record: Clone not implemented (task 1)")
+	r.Key = append([]byte(nil), r.Key...)
+	r.Value = append([]byte(nil), r.Value...)
+	return r
 }
 
 // ValidKey reports whether key is 1..MaxKeyLen bytes of [A-Za-z0-9._~-].
 // "." and ".." are valid keys.
 func ValidKey(key []byte) bool {
-	panic("record: ValidKey not implemented (task 1)")
+	if len(key) < 1 || len(key) > MaxKeyLen {
+		return false
+	}
+	for _, c := range key {
+		switch {
+		case 'A' <= c && c <= 'Z', 'a' <= c && c <= 'z', '0' <= c && c <= '9':
+		case c == '.', c == '_', c == '~', c == '-':
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 // Iterator walks the records of one source (a MemTable or an SSTable) in
@@ -91,5 +116,5 @@ type Iterator interface {
 
 // Compare orders keys as unsigned bytes (spec §4) and returns -1, 0 or +1.
 func Compare(a, b []byte) int {
-	panic("record: Compare not implemented (task 1)")
+	return bytes.Compare(a, b)
 }
