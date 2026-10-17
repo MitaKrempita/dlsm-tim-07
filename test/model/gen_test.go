@@ -141,6 +141,105 @@ func TestConfigValidation(t *testing.T) {
 	}
 }
 
+func TestShapeValidation(t *testing.T) {
+	bad := map[string]func(*GenConfig){
+		"negative empty share":       func(c *GenConfig) { c.Values.Empty = -1 },
+		"negative medium share":      func(c *GenConfig) { c.Values.Medium = -1 },
+		"value shares over 100":      func(c *GenConfig) { c.Values = ValueShape{Empty: 50, Repeat: 30, Small: 20, Medium: 1} },
+		"negative full-range share":  func(c *GenConfig) { c.Scans.FullRangeOneIn = -1 },
+		"negative fresh-bound share": func(c *GenConfig) { c.Scans.FreshBoundOneIn = -1 },
+		"no limit range":             func(c *GenConfig) { c.Scans.Limits = nil },
+		"negative limit weight":      func(c *GenConfig) { c.Scans.Limits[0].Weight = -1 },
+		"all limit weights zero":     func(c *GenConfig) { c.Scans.Limits = []LimitRange{{Weight: 0, Min: 1, Max: 10}} },
+		"limit 0":                    func(c *GenConfig) { c.Scans.Limits[0].Min = 0 },
+		"limit over 1000":            func(c *GenConfig) { c.Scans.Limits[2].Max = 1001 },
+		"limit range with min > max": func(c *GenConfig) { c.Scans.Limits[1] = LimitRange{Weight: 4, Min: 50, Max: 20} },
+	}
+	for name, change := range bad {
+		cfg := DefaultGenConfig()
+		change(&cfg)
+		if _, err := NewOpGen(harness.NewGen(1), cfg); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+	// The bounds themselves are valid.
+	cfg := DefaultGenConfig()
+	cfg.Values = ValueShape{Empty: 100}
+	cfg.Scans = ScanShape{Limits: []LimitRange{{Weight: 1, Min: 1, Max: 1000}, {Weight: 0, Min: 5, Max: 5}}}
+	if _, err := NewOpGen(harness.NewGen(1), cfg); err != nil {
+		t.Errorf("bounds rejected: %v", err)
+	}
+}
+
+// TestConfiguredShapes checks that the value and scan shapes come from
+// GenConfig: extreme shapes give only the shape asked for.
+func TestConfiguredShapes(t *testing.T) {
+	cfg := DefaultGenConfig()
+	cfg.Mix = Mix{Put: 50, Scan: 50}
+	cfg.Values = ValueShape{Empty: 100}
+	cfg.Scans = ScanShape{FullRangeOneIn: 1, Limits: []LimitRange{{Weight: 1, Min: 7, Max: 7}}}
+	g := newTestGen(t, 3, cfg)
+	cfg.Scans.Limits[0].Min = 1 // the generator keeps its own copy
+	keys := g.Keys()
+	for _, op := range drawOps(g, 2000) {
+		switch {
+		case op.Kind == OpPut && len(op.Value) != 0:
+			t.Fatalf("op %d: %d-byte value, want only empty values", op.Index, len(op.Value))
+		case op.Kind == OpScan && (op.Start != keys[0] || op.End != ScanCeiling || op.Limit != 7):
+			t.Fatalf("op %d: scan [%q,%q) limit %d, want full range with limit 7", op.Index, op.Start, op.End, op.Limit)
+		}
+	}
+
+	cfg = DefaultGenConfig()
+	cfg.Mix = Mix{Put: 50, Scan: 50}
+	cfg.Values = ValueShape{Medium: 100}
+	cfg.Scans = ScanShape{Limits: []LimitRange{{Weight: 1, Min: 1000, Max: 1000}}}
+	g = newTestGen(t, 4, cfg)
+	keys = g.Keys()
+	for _, op := range drawOps(g, 2000) {
+		switch {
+		case op.Kind == OpPut && (len(op.Value) < 65 || len(op.Value) > 4096):
+			t.Fatalf("op %d: %d-byte value, want only 65..4096", op.Index, len(op.Value))
+		case op.Kind == OpScan && (op.End == ScanCeiling || !slices.Contains(keys, op.Start) ||
+			!slices.Contains(keys, op.End) || op.Limit != 1000):
+			t.Fatalf("op %d: scan [%q,%q) limit %d, want key-space bounds with limit 1000", op.Index, op.Start, op.End, op.Limit)
+		}
+	}
+
+	// Only repeats: the first value is new (empty pool), every later one
+	// repeats it. Only fresh bounds: a fresh key equals a key-space key
+	// only by chance (short keys), so nearly every bound is outside it.
+	cfg = DefaultGenConfig()
+	cfg.Mix = Mix{Put: 50, Scan: 50}
+	cfg.Values = ValueShape{Repeat: 100}
+	cfg.Scans.FullRangeOneIn = 0
+	cfg.Scans.FreshBoundOneIn = 1
+	g = newTestGen(t, 5, cfg)
+	keys = g.Keys()
+	var first []byte
+	bounds, inKeySpace := 0, 0
+	for _, op := range drawOps(g, 2000) {
+		switch op.Kind {
+		case OpPut:
+			if first == nil {
+				first = op.Value
+			} else if !bytes.Equal(op.Value, first) {
+				t.Fatalf("op %d: new value, want only repeats of the first", op.Index)
+			}
+		case OpScan:
+			for _, b := range []string{op.Start, op.End} {
+				bounds++
+				if slices.Contains(keys, b) {
+					inKeySpace++
+				}
+			}
+		}
+	}
+	if bounds == 0 || inKeySpace*10 > bounds {
+		t.Fatalf("%d of %d scan bounds are key-space keys, want only fresh bounds", inKeySpace, bounds)
+	}
+}
+
 func TestDistributionFollowsMix(t *testing.T) {
 	const n = 20000
 	for _, mix := range []Mix{DefaultMix, {Put: 100}, {Put: 50, Scan: 50}, {Delete: 10, Get: 90}} {
@@ -231,6 +330,37 @@ func TestOperationShapes(t *testing.T) {
 	}
 	if len(lengths) < 100 {
 		t.Errorf("only %d distinct value lengths", len(lengths))
+	}
+}
+
+// TestRepeatsSurviveCallerChanges keeps a run a function of the seed only:
+// a caller that changes the bytes of a returned value (a reused buffer)
+// must not change any later repeat of it. A second generator with the same
+// seed, whose values nobody touches, is the reference.
+func TestRepeatsSurviveCallerChanges(t *testing.T) {
+	ref := newTestGen(t, 12345, DefaultGenConfig())
+	g := newTestGen(t, 12345, DefaultGenConfig())
+	repeats := 0
+	seen := map[string]bool{}
+	for i := 0; i < 3000; i++ {
+		want, op := ref.Next(), g.Next()
+		if !sameOp(want, op) {
+			t.Fatalf("op %d (%s %q, %d B) differs after the caller changed earlier values",
+				i, want.Kind, want.Key, len(want.Value))
+		}
+		if op.Kind != OpPut || len(op.Value) == 0 {
+			continue
+		}
+		if len(want.Value) > 8 && seen[string(want.Value)] {
+			repeats++
+		}
+		seen[string(want.Value)] = true
+		for j := range op.Value {
+			op.Value[j] ^= 0xff
+		}
+	}
+	if repeats == 0 {
+		t.Fatal("no repeated values in 3000 operations: the test shows nothing")
 	}
 }
 

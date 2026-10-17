@@ -55,39 +55,66 @@ type Mix struct{ Put, Delete, Get, Scan int }
 // DefaultMix is the recommended distribution of spec §29.6 MDL-001.
 var DefaultMix = Mix{Put: 45, Delete: 20, Get: 20, Scan: 15}
 
-// GenConfig configures OpGen. Every field is a staff variation of spec §30
-// (distribution, key space, value size distribution).
+// GenConfig configures OpGen. Its fields are the staff variations of spec
+// §29.6 MDL-001 and §30 that shape the operations: their distribution,
+// the key space, the largest value, the value size distribution, and the
+// scan ranges and limits. The scenario exposes them as parameters.
 type GenConfig struct {
 	Mix           Mix
 	KeySpace      int // number of distinct keys, at least MinKeySpace
 	MaxValueBytes int // largest generated value, 1..harness.MaxValueLength
+	Values        ValueShape
+	Scans         ScanShape
 }
+
+// ValueShape is the shape of the generated values, in percent of PUTs:
+// empty, a repeat of an earlier value, 1..64 bytes and 65..4096 bytes;
+// the rest, 100 minus their sum, is over 4 KiB, and one in ten of those is
+// exactly MaxValueBytes. Every new non-empty value holds a non-text byte
+// (harness.Gen.Value).
+type ValueShape struct{ Empty, Repeat, Small, Medium int }
+
+// ScanShape is the shape of the generated SCAN arguments. A share given
+// as n means one in n, drawn as IntN(n) == 0; 0 means never.
+type ScanShape struct {
+	FullRangeOneIn  int          // scans over the whole key space
+	FreshBoundOneIn int          // other scans: bounds that are a fresh key, not a key-space key
+	Limits          []LimitRange // the limit is drawn from one range, chosen by weight
+}
+
+// LimitRange is a range of SCAN limits, Min..Max within 1..MaxScanLimit,
+// chosen with weight Weight out of the sum of all weights.
+type LimitRange struct{ Weight, Min, Max int }
 
 // MinKeySpace is the minimum key space of spec §29.6 MDL-001.
 const MinKeySpace = 512
+
+// MaxScanLimit is the largest SCAN limit of the public API (CLAUDE.md §6).
+const MaxScanLimit = 1000
 
 // ScanCeiling is a valid key greater than every key of every key space:
 // 128 bytes of '~', the largest byte of the alphabet, at the largest
 // length. A SCAN up to it covers the whole key space.
 var ScanCeiling = strings.Repeat("~", harness.MaxKeyLength)
 
-// DefaultGenConfig returns the spec's recommended configuration.
+// DefaultGenConfig returns the spec's recommended configuration and the
+// team's value and scan shapes (DESIGN.md). Changing a default changes
+// every generated run for a seed.
 func DefaultGenConfig() GenConfig {
-	return GenConfig{Mix: DefaultMix, KeySpace: MinKeySpace, MaxValueBytes: harness.MaxValueLength}
+	return GenConfig{
+		Mix:           DefaultMix,
+		KeySpace:      MinKeySpace,
+		MaxValueBytes: harness.MaxValueLength,
+		Values:        ValueShape{Empty: 10, Repeat: 15, Small: 40, Medium: 30},
+		Scans: ScanShape{
+			FullRangeOneIn:  10,
+			FreshBoundOneIn: 4,
+			Limits:          []LimitRange{{Weight: 4, Min: 1, Max: 10}, {Weight: 4, Min: 11, Max: 100}, {Weight: 2, Min: 101, Max: MaxScanLimit}},
+		},
+	}
 }
 
-// Shape of the generated values, in percent of PUTs: empty, a repeat of
-// an earlier value, 1..64 bytes, 65..4096 bytes, and over 4 KiB (one in
-// ten of those is exactly MaxValueBytes). Every new non-empty value holds
-// a non-text byte (harness.Gen.Value). Changing these changes every run.
-const (
-	pctEmpty  = 10
-	pctRepeat = 15
-	pctSmall  = 40
-	pctMedium = 30
-	// the remaining 5% are large
-	repeatPool = 32 // recent non-empty values a repeat draws from
-)
+const repeatPool = 32 // recent non-empty values a repeat draws from
 
 // OpGen generates a seeded sequence of client operations over a fixed
 // key space. All draws come from one harness.Gen, so the same seed and
@@ -116,6 +143,25 @@ func NewOpGen(g *harness.Gen, cfg GenConfig) (*OpGen, error) {
 	if cfg.MaxValueBytes < 1 || cfg.MaxValueBytes > harness.MaxValueLength {
 		return nil, fmt.Errorf("model: max value %d outside 1..%d", cfg.MaxValueBytes, harness.MaxValueLength)
 	}
+	v := cfg.Values
+	if v.Empty < 0 || v.Repeat < 0 || v.Small < 0 || v.Medium < 0 || v.Empty+v.Repeat+v.Small+v.Medium > 100 {
+		return nil, fmt.Errorf("model: value shape %+v must be non-negative and sum to at most 100", v)
+	}
+	s := cfg.Scans
+	if s.FullRangeOneIn < 0 || s.FreshBoundOneIn < 0 {
+		return nil, fmt.Errorf("model: scan shares %d and %d must be non-negative", s.FullRangeOneIn, s.FreshBoundOneIn)
+	}
+	weights := 0
+	for _, l := range s.Limits {
+		if l.Weight < 0 || l.Min < 1 || l.Min > l.Max || l.Max > MaxScanLimit {
+			return nil, fmt.Errorf("model: limit range %+v needs a non-negative weight and 1 <= min <= max <= %d", l, MaxScanLimit)
+		}
+		weights += l.Weight
+	}
+	if weights == 0 {
+		return nil, fmt.Errorf("model: limit ranges %+v have no positive weight", s.Limits)
+	}
+	cfg.Scans.Limits = slices.Clone(s.Limits) // the caller may reuse its slice
 	o := &OpGen{g: g, cfg: cfg}
 	o.keys = o.keySpace()
 	return o, nil
@@ -173,21 +219,22 @@ func (o *OpGen) Next() Op {
 
 func (o *OpGen) key() string { return o.keys[o.g.Rand().IntN(len(o.keys))] }
 
-// value draws a PUT value by the shape above.
+// value draws a PUT value by cfg.Values.
 func (o *OpGen) value() []byte {
 	r := o.g.Rand()
+	s := o.cfg.Values
 	c := r.IntN(100)
-	if c < pctEmpty {
+	if c < s.Empty {
 		return []byte{}
 	}
-	if c < pctEmpty+pctRepeat && len(o.pool) > 0 {
+	if c < s.Empty+s.Repeat && len(o.pool) > 0 {
 		return bytes.Clone(o.pool[r.IntN(len(o.pool))])
 	}
 	var lo, hi int
 	switch {
-	case c < pctEmpty+pctRepeat+pctSmall: // also a repeat with an empty pool
+	case c < s.Empty+s.Repeat+s.Small: // also a repeat with an empty pool
 		lo, hi = 1, 64
-	case c < pctEmpty+pctRepeat+pctSmall+pctMedium:
+	case c < s.Empty+s.Repeat+s.Small+s.Medium:
 		lo, hi = 65, 4096
 	case r.IntN(10) == 0:
 		lo, hi = o.cfg.MaxValueBytes, o.cfg.MaxValueBytes
@@ -204,18 +251,19 @@ func (o *OpGen) value() []byte {
 	return v
 }
 
-// scan draws valid SCAN arguments: start < end in byte order and a limit
-// in 1..1000. One scan in ten covers the whole key space; otherwise each
-// bound is a key-space key or, one time in four, a fresh key that falls
-// between them. Limits are small (1..10), medium (11..100) or large
-// (101..1000), so both the limit and end stop scans.
+// scan draws valid SCAN arguments by cfg.Scans: start < end in byte order
+// and a limit in 1..MaxScanLimit. A full-range scan covers the whole key
+// space; otherwise each bound is a key-space key or a fresh key that falls
+// between them. With limits from small to large, both the limit and end
+// stop scans.
 func (o *OpGen) scan() (start, end string, limit int) {
 	r := o.g.Rand()
-	if r.IntN(10) == 0 {
+	s := o.cfg.Scans
+	if s.FullRangeOneIn > 0 && r.IntN(s.FullRangeOneIn) == 0 {
 		start, end = o.keys[0], ScanCeiling
 	} else {
 		bound := func() string {
-			if r.IntN(4) == 0 {
+			if s.FreshBoundOneIn > 0 && r.IntN(s.FreshBoundOneIn) == 0 {
 				return o.g.Key(1, 16)
 			}
 			return o.key()
@@ -230,13 +278,16 @@ func (o *OpGen) scan() (start, end string, limit int) {
 			}
 		}
 	}
-	switch c := r.IntN(10); {
-	case c < 4:
-		limit = 1 + r.IntN(10)
-	case c < 8:
-		limit = 11 + r.IntN(90)
-	default:
-		limit = 101 + r.IntN(900)
+	weights := 0
+	for _, l := range s.Limits {
+		weights += l.Weight
 	}
-	return start, end, limit
+	c := r.IntN(weights)
+	for _, l := range s.Limits {
+		if c < l.Weight {
+			return start, end, l.Min + r.IntN(l.Max-l.Min+1)
+		}
+		c -= l.Weight
+	}
+	panic("model: limit weights do not cover the draw") // NewOpGen checked them
 }
