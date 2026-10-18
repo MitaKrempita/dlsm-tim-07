@@ -1,7 +1,7 @@
 // Owner: Fića.
 //
 // prefix.go is the query for wal.after-record-prefix (spec §26.1;
-// DESIGN.md, proposal pending Paja's agreement). Hit cannot return a byte
+// DESIGN.md, agreed by Fića and Paja). Hit cannot return a byte
 // count, so the WAL writer asks once per mutation frame, before writing:
 //
 //	pctx, n, ok := failpoint.RecordPrefix(ctx, len(frame))
