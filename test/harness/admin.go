@@ -141,10 +141,12 @@ type SSTableStatus struct {
 
 // MaintenanceStatus is the maintenance object.
 type MaintenanceStatus struct {
-	Operation      string  `json:"operation"`
-	Phase          string  `json:"phase"`
-	TargetSequence *int64  `json:"targetSequence"`
-	InputTableIDs  []int64 `json:"inputTableIds"`
+	Operation            string  `json:"operation"`
+	Phase                string  `json:"phase"`
+	TargetSequence       *int64  `json:"targetSequence"`
+	InputTableIDs        []int64 `json:"inputTableIds"`
+	AutoCompactionQueued bool    `json:"autoCompactionQueued"`
+	LastError            string  `json:"lastError"`
 }
 
 // Stats are the counters of spec §24.
