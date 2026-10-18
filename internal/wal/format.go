@@ -145,11 +145,11 @@ func ParseSegmentFileName(name string) (walSegmentID int64, ok bool) {
 			return 0, false
 		}
 	}
-	id, err := strconv.ParseInt(digits, 10, 64)
-	if err != nil || id < 1 {
+	walSegmentID, err := strconv.ParseInt(digits, 10, 64)
+	if err != nil || walSegmentID < 1 {
 		return 0, false
 	}
-	return id, true
+	return walSegmentID, true
 }
 
 // EncodeHeader returns the 24-byte header for a new segment.
@@ -183,8 +183,8 @@ func decodeHeader(b []byte, walSegmentID int64) defect {
 	if binary.BigEndian.Uint16(b[10:12]) != 0 {
 		return defect{CategoryWALFrame, "segment header reserved field not zero"}
 	}
-	id := binary.BigEndian.Uint64(b[12:20])
-	if id == 0 || id > math.MaxInt64 || int64(id) != walSegmentID {
+	headerID := binary.BigEndian.Uint64(b[12:20])
+	if headerID == 0 || headerID > math.MaxInt64 || int64(headerID) != walSegmentID {
 		return defect{CategoryWALFrame, "segment id does not match file name"}
 	}
 	return defect{}

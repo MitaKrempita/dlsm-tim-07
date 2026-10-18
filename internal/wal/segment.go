@@ -60,12 +60,12 @@ func NextSegmentID(walDir, tmpDir string) (int64, error) {
 			return 0, err
 		}
 		for _, e := range entries {
-			id, ok := ParseSegmentFileName(e.Name())
+			walSegmentID, ok := ParseSegmentFileName(e.Name())
 			if !ok {
-				id, ok = ParseTempSegmentFileName(e.Name())
+				walSegmentID, ok = ParseTempSegmentFileName(e.Name())
 			}
-			if ok && id > greatest {
-				greatest = id
+			if ok && walSegmentID > greatest {
+				greatest = walSegmentID
 			}
 		}
 	}

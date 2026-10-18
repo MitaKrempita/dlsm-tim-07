@@ -15,10 +15,10 @@ func TestTempSegmentFileName(t *testing.T) {
 	if got := TempSegmentFileName(7); got != "wal-00000000000000000007.log.tmp" {
 		t.Fatalf("got %s", got)
 	}
-	for _, id := range []int64{1, 7, math.MaxInt64} {
-		got, ok := ParseTempSegmentFileName(TempSegmentFileName(id))
-		if !ok || got != id {
-			t.Fatalf("round trip %d: got %d, ok=%v", id, got, ok)
+	for _, walSegmentID := range []int64{1, 7, math.MaxInt64} {
+		got, ok := ParseTempSegmentFileName(TempSegmentFileName(walSegmentID))
+		if !ok || got != walSegmentID {
+			t.Fatalf("round trip %d: got %d, ok=%v", walSegmentID, got, ok)
 		}
 	}
 	for _, bad := range []string{
@@ -60,21 +60,21 @@ func touch(t *testing.T, dir, name string) {
 // computed before recovery cleans tmp/.
 func TestNextSegmentID(t *testing.T) {
 	_, walDir, tmpDir := lsmDirs(t)
-	if id, err := NextSegmentID(walDir, tmpDir); err != nil || id != 1 {
-		t.Fatalf("empty: id=%d err=%v, want 1", id, err)
+	if walSegmentID, err := NextSegmentID(walDir, tmpDir); err != nil || walSegmentID != 1 {
+		t.Fatalf("empty: walSegmentID=%d err=%v, want 1", walSegmentID, err)
 	}
 
 	touch(t, walDir, SegmentFileName(3))
 	touch(t, walDir, SegmentFileName(7))
-	if id, _ := NextSegmentID(walDir, tmpDir); id != 8 {
-		t.Fatalf("final names only: id=%d, want 8", id)
+	if walSegmentID, _ := NextSegmentID(walDir, tmpDir); walSegmentID != 8 {
+		t.Fatalf("final names only: walSegmentID=%d, want 8", walSegmentID)
 	}
 
 	// A temporary segment left by a crash before its rename still
 	// reserves its ID, so the next segment never reuses it.
 	touch(t, tmpDir, TempSegmentFileName(9))
-	if id, _ := NextSegmentID(walDir, tmpDir); id != 10 {
-		t.Fatalf("with temporary: id=%d, want 10", id)
+	if walSegmentID, _ := NextSegmentID(walDir, tmpDir); walSegmentID != 10 {
+		t.Fatalf("with temporary: walSegmentID=%d, want 10", walSegmentID)
 	}
 
 	// Names that are not WAL segment names do not count.
@@ -85,8 +85,8 @@ func TestNextSegmentID(t *testing.T) {
 	if err := os.Mkdir(filepath.Join(walDir, "wal-00000000000000000040.log.d"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if id, _ := NextSegmentID(walDir, tmpDir); id != 10 {
-		t.Fatalf("with other names: id=%d, want 10", id)
+	if walSegmentID, _ := NextSegmentID(walDir, tmpDir); walSegmentID != 10 {
+		t.Fatalf("with other names: walSegmentID=%d, want 10", walSegmentID)
 	}
 }
 
@@ -168,9 +168,9 @@ func TestCreateSegmentRefusesLeftoverTemp(t *testing.T) {
 
 func TestCreateSegmentRejectsBadID(t *testing.T) {
 	lsmDir, _, _ := lsmDirs(t)
-	for _, id := range []int64{0, -1} {
-		if _, err := CreateSegment(context.Background(), lsmDir, id); err == nil {
-			t.Fatalf("id %d accepted", id)
+	for _, walSegmentID := range []int64{0, -1} {
+		if _, err := CreateSegment(context.Background(), lsmDir, walSegmentID); err == nil {
+			t.Fatalf("walSegmentID %d accepted", walSegmentID)
 		}
 	}
 }

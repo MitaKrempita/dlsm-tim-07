@@ -35,8 +35,8 @@ func TruncateTail(ctx context.Context, path string, res ScanResult) error {
 	if res.Status != StatusTornTail {
 		return ErrNotTornTail
 	}
-	id, ok := ParseSegmentFileName(filepath.Base(path))
-	if !ok || id != res.WalSegmentID ||
+	walSegmentID, ok := ParseSegmentFileName(filepath.Base(path))
+	if !ok || walSegmentID != res.WalSegmentID ||
 		res.ValidEnd < HeaderSize || res.ValidEnd >= res.FileSize {
 		return ErrScanMismatch
 	}

@@ -26,10 +26,10 @@ func TestSegmentFileName(t *testing.T) {
 	if got := SegmentFileName(7); got != "wal-00000000000000000007.log" {
 		t.Fatalf("got %s", got)
 	}
-	for _, id := range []int64{1, 7, 1<<63 - 1} {
-		got, ok := ParseSegmentFileName(SegmentFileName(id))
-		if !ok || got != id {
-			t.Fatalf("round trip %d: got %d, ok=%v", id, got, ok)
+	for _, walSegmentID := range []int64{1, 7, 1<<63 - 1} {
+		got, ok := ParseSegmentFileName(SegmentFileName(walSegmentID))
+		if !ok || got != walSegmentID {
+			t.Fatalf("round trip %d: got %d, ok=%v", walSegmentID, got, ok)
 		}
 	}
 	for _, bad := range []string{
@@ -59,9 +59,9 @@ func TestHeaderExample(t *testing.T) {
 }
 
 func TestHeaderRoundTrip(t *testing.T) {
-	for _, id := range []int64{1, 9, 1<<63 - 1} {
-		if d := decodeHeader(EncodeHeader(id), id); d != (defect{}) {
-			t.Fatalf("id %d: %+v", id, d)
+	for _, walSegmentID := range []int64{1, 9, 1<<63 - 1} {
+		if d := decodeHeader(EncodeHeader(walSegmentID), walSegmentID); d != (defect{}) {
+			t.Fatalf("walSegmentID %d: %+v", walSegmentID, d)
 		}
 	}
 }
