@@ -93,7 +93,7 @@ var errNotSegmentName = errors.New("wal: not a segment file name")
 // The returned error is reserved for I/O failures, a bad file name and
 // errors from fn; corruption is reported in ScanResult, not as an error.
 func ScanSegment(path string, fn func(Frame) error) (ScanResult, error) {
-	id, ok := ParseSegmentFileName(filepath.Base(path))
+	walSegmentID, ok := ParseSegmentFileName(filepath.Base(path))
 	if !ok {
 		return ScanResult{}, errNotSegmentName
 	}
@@ -107,7 +107,7 @@ func ScanSegment(path string, fn func(Frame) error) (ScanResult, error) {
 	if err != nil {
 		return ScanResult{}, err
 	}
-	return scan(f, st.Size(), id, fn)
+	return scan(f, st.Size(), walSegmentID, fn)
 }
 
 func scan(r io.ReaderAt, size int64, walSegmentID int64, fn func(Frame) error) (ScanResult, error) {
