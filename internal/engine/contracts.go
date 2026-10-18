@@ -1,9 +1,8 @@
 // Owner: Boki (proposals for Dimi and Mita).
 //
 // contracts.go states what the engine expects from internal/sstable (Dimi)
-// and internal/manifest (Mita). Nothing here is agreed yet: every part is
-// marked "predlog, čeka Dimija" or "predlog, čeka Mitu", and no type is
-// created in those packages until their owners accept or change it.
+// and the implemented internal/manifest API (Mita). The SSTable reader
+// contract is still a proposal awaiting Dimi.
 //
 // The engine imports sstable and manifest, never the other way round. A Go
 // interface is satisfied only when the method signatures match exactly, so
@@ -12,8 +11,7 @@
 // record (record.Record, record.Iterator) and stats. That is why
 // record.Iterator lives in internal/record. The manifest contract needs
 // data types (the manifest and its table entries) that only
-// internal/manifest can own, so it is a commented proposal below, not an
-// interface.
+// internal/manifest owns; its implemented functions are listed below.
 
 package engine
 
@@ -66,7 +64,7 @@ type Table interface {
 // "category" (CLAUDE.md §10-G13), e.g. DATA_BLOCK or MANIFEST_INVALID.
 // Like StorageIO and NotReady, the engine checks the behaviour with
 // errors.As, so those packages do not import the engine. Predlog, čeka
-// Paju, Dimija i Mitu.
+// Dimija; wal and manifest already expose it.
 type categorized interface {
 	error
 	Category() string
@@ -87,54 +85,22 @@ type categorized interface {
 //	// sized for expectedEntries (CLAUDE.md §11), footer; then runs the same
 //	// streaming validation as Open on the file (CLAUDE.md §10-D17) and
 //	// returns its metadata. It rejects input that is not strictly
-//	// ascending (D1). It does not sync or rename: the publication steps
-//	// with their failpoints stay in flush.go and compact.go (CLAUDE.md §7).
+//	// ascending (D1). It does not sync or rename: a TableIO adapter must
+//	// complete those steps in TableBuilder.Finalize exactly once.
 //	func Build(ctx context.Context, tmpPath string, tableID int64,
 //		expectedEntries int64, it record.Iterator, c *stats.Counters) (Meta, error)
 //
 // *sstable.Table then satisfies Table; a test in this package checks it
 // with var _ Table = (*sstable.Table)(nil).
 
-// Predlog, čeka Mitu: types and functions of internal/manifest the engine
-// calls.
+// Manifest publication uses internal/manifest's implemented API:
 //
-//	// Manifest is one whole MANIFEST.json snapshot (§18, CLAUDE.md §10-E1).
-//	type Manifest struct {
-//		FormatVersion          int64
-//		ManifestGeneration     int64 // JSON "generation"
-//		NextTableID            int64
-//		FlushedThroughSequence int64
-//		SSTables               []TableEntry // ascending tableId
-//	}
+//	Load(dataDir string) (Manifest, error)
+//	ValidateReferences(dataDir string, m Manifest, validateTable TableValidator) error
+//	Publish(ctx context.Context, dataDir string, next Manifest, counters *stats.Counters) error
 //
-//	// TableEntry is one sstables entry, with the fields of §18.
-//	type TableEntry struct {
-//		TableID                  int64
-//		File                     string
-//		MinKey, MaxKey           string
-//		MinSequence, MaxSequence int64
-//		EntryCount, SizeBytes    int64
-//	}
-//
-//	// Load reads lsm/MANIFEST.json with one json.Unmarshal into pointer
-//	// fields and validates it on its own (§18.2, CLAUDE.md §10-E9, E14):
-//	// JSON, required fields, formatVersion, bounds, duplicate tableId or
-//	// file, nextTableId above every tableId, 1 <= minSequence <=
-//	// maxSequence <= flushedThroughSequence. It opens no SSTable: the
-//	// engine opens each with sstable.Open and compares the metadata. A
-//	// missing file matches fs.ErrNotExist, so recovery can tell a new
-//	// database from a lost manifest (E10); any other failure reports
-//	// Category() MANIFEST_INVALID.
-//	func Load(lsmDir string) (*Manifest, error)
-//
-//	// Initial is the empty manifest of a new database (§14.2): generation
-//	// 0, nextTableId 1, flushedThroughSequence 0, sstables [].
-//	func Initial() *Manifest
-//
-//	// Publish makes next durable in the four steps of §18.1, with the
-//	// failpoints manifest.after-temp-sync.before-rename and
-//	// manifest.after-rename.before-directory-sync. next.ManifestGeneration
-//	// must be the published one + 1 (E2). An error before the rename
-//	// leaves the old manifest authoritative; an error at the directory
-//	// sync is fatal (CLAUDE.md §10-E6). Callers hold maintenanceLock.
-//	func Publish(ctx context.Context, lsmDir string, next *Manifest) error
+// dataDir is the instance root, not lsm/. The snapshot and entries are
+// manifest.Manifest and manifest.Table. Validation errors expose Category().
+// PublicationError.Renamed marks an uncertain publication that requires FAILED.
+// MaintenanceHost and TableIO in maintenance.go are the implemented maintenance
+// contracts. record.Iterator is shared with MemTable and SSTable inputs.

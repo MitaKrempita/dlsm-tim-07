@@ -158,7 +158,7 @@ func decode(t *testing.T, data []byte) map[string]any {
 	return m
 }
 
-// TestStatusJSONMatchesSpec: without the two extra sequences, the encoded
+// TestStatusJSONMatchesSpec: without the documented extensions, the encoded
 // Status equals the §24 storage status example without protocolVersion
 // and stats.
 func TestStatusJSONMatchesSpec(t *testing.T) {
@@ -176,6 +176,12 @@ func TestStatusJSONMatchesSpec(t *testing.T) {
 		delete(got, k)
 	}
 	want := decode(t, []byte(specStorageStatus))
+	maintenance := got["maintenance"].(map[string]any)
+	if maintenance["autoCompactionQueued"] != false || maintenance["lastError"] != "" {
+		t.Fatalf("unexpected idle maintenance extensions: %v", maintenance)
+	}
+	delete(maintenance, "autoCompactionQueued")
+	delete(maintenance, "lastError")
 	for _, k := range []string{"protocolVersion", "stats"} {
 		if _, ok := want[k]; !ok {
 			t.Fatalf("§24 example lacks %s", k)
@@ -216,7 +222,7 @@ func TestStatusJSONNulls(t *testing.T) {
 		`"immutableMemtable":null`,
 		`"walSegments":[]`,
 		`"sstables":[]`,
-		`"maintenance":{"operation":"NONE","phase":"IDLE","targetSequence":null,"inputTableIds":[]}`,
+		`"maintenance":{"operation":"NONE","phase":"IDLE","targetSequence":null,"inputTableIds":[],"autoCompactionQueued":false,"lastError":""}`,
 		`"backpressuredWriters":0`,
 		`"lastAcceptedSequence":0`,
 	} {

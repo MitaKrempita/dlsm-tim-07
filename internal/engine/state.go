@@ -158,10 +158,12 @@ type SSTableStatus struct {
 // MaintenanceStatus is the maintenance object (§24). Operation and Phase
 // are MaintenanceOperation and Phase constants.
 type MaintenanceStatus struct {
-	Operation      string  `json:"operation"`
-	Phase          string  `json:"phase"`
-	TargetSequence *int64  `json:"targetSequence"` // non-null only for flush
-	InputTableIDs  []int64 `json:"inputTableIds"`  // non-empty only for compaction after selection
+	Operation            string  `json:"operation"`
+	Phase                string  `json:"phase"`
+	TargetSequence       *int64  `json:"targetSequence"` // non-null only for flush
+	InputTableIDs        []int64 `json:"inputTableIds"`  // non-empty only for compaction after selection
+	AutoCompactionQueued bool    `json:"autoCompactionQueued"`
+	LastError            string  `json:"lastError"`
 }
 
 // Status returns the engine's last published status snapshot. It never
