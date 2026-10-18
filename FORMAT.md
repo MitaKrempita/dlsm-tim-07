@@ -103,6 +103,50 @@ Kategorija mora biti stabilna i mašinski čitljiva (§27, WAL-003): CORRUPT je 
 
 ## MANIFEST.json
 
+Vlasnik: Mita. Kod: `internal/manifest`. Manifest je kompletan UTF-8 JSON objekat; nije dnevnik ni delta. Verzija 1 koristi sledeća obavezna polja. Nedostajuće polje, `null`, pogrešan JSON tip ili dodatni sadržaj iza objekta su `MANIFEST_INVALID`. Imena polja razlikuju velika i mala slova; nepoznata polja ne zamenjuju obavezna.
+
+| Polje | JSON tip | Granica |
+|---|---|---|
+| `formatVersion` | ceo broj | tačno 1 |
+| `generation` | ceo broj | 0..2^63−1; obična objava povećava prethodnu za 1 |
+| `nextTableId` | ceo broj | 1..2^63−1, veći od svih ranije rezervisanih table ID-jeva pri serijalizaciji |
+| `flushedThroughSequence` | ceo broj | 0..2^63−1; efekat svih važećih trajnih mutacija do te granice je u objavljenim tabelama |
+| `sstables` | niz objekata | ceo objavljeni skup; prazan niz `[]` je dozvoljen samo uz `flushedThroughSequence = 0`, `null` nije |
+
+Svaka SSTable stavka ima sva polja:
+
+| Polje | JSON tip | Granica/provera |
+|---|---|---|
+| `tableId` | ceo broj | 1..2^63−1, manji od `nextTableId`, bez duplikata |
+| `file` | string | tačno `sst-<tableId dopunjen na 20 cifara>.sst`, bez putanje/duplikata |
+| `minKey`, `maxKey` | string | 1–128 ASCII `[A-Za-z0-9._~-]`; `minKey <= maxKey` po bajtovima |
+| `minSequence`, `maxSequence` | ceo broj | `1 <= minSequence <= maxSequence <= flushedThroughSequence` |
+| `entryCount` | ceo broj | 1..2^63−1, uključuje tombstone i prazne PUT vrednosti |
+| `sizeBytes` | ceo broj | 1..2^63−1, jednako stvarnoj dužini regularnog fajla |
+
+Validator koristi celobrojne Go tipove, bez prolaza kroz `float64`. Praznine u rednim brojevima nisu oštećenje. Sam JSON ne dokazuje da je svaki efekat prefiksa u tabelama: to čuva FIFO flush protokol. Compaction ne pomera high-water. Redosled stavki ne određuje svežinu; inspector ih ispisuje po numeričkom `tableId`.
+
+`ValidateReferences` proverava svaku referencu read-only callback-om `TableValidator`, koji mora potpuno strimovati i validirati SSTable i vratiti stvarne metapodatke. Callback je obavezan; provera samog postojanja/footer-a ne ispunjava ugovor. Metapodaci se porede polje po polje, a `sizeBytes` i sa `Lstat` veličinom. Simbolička veza ili neregularan referencirani objekat ne prihvata se kao SSTable. Dimijev puni validator još nije povezan na pregledanoj osnovi; bez njega neprazan manifest ne dobija lažnu potvrdu pune validnosti.
+
+| Uzrok | Stabilna kategorija |
+|---|---|
+| JSON/obavezno polje/verzija/opseg/duplikat/nekanonsko ime | `MANIFEST_INVALID` |
+| Nedostaje referencirani fajl | `REFERENCED_FILE_MISSING` |
+| Identitet ili metapodaci validirane tabele protivreče manifestu | `MANIFEST_TABLE_MISMATCH` |
+| Neispravna SSTable oblast/kontrolna suma | Izvorna kategorija Dimijevog validatora |
+
+`ValidationError` nosi `Code` (izložen metodom `Category()`), `Field`, relativni `File`, `TableID` i `Reason`. Obična greška čitanja nije automatski neispravan JSON. Engine adapter prenosi stabilnu kategoriju u fatalni status/log; greška skladišta pri zahtevu klasifikuje se i prema HTTP error ugovoru.
+
+Početni manifest iz §14.2:
+
+```json
+{"formatVersion":1,"generation":0,"nextTableId":1,"flushedThroughSequence":0,"sstables":[]}
+```
+
+Objava ide kroz `lsm/tmp/MANIFEST-<generation sa 20 cifara>.tmp`, kompletan upis, Sync fajla, rename preko `lsm/MANIFEST.json`, Sync `lsm/`. Tek tada engine menja pogled i uklanja zaštitne ulaze. Pre-rename retry sme ukloniti samo zaostali kandidat iste generacije; dobija novi tableId. Posle uspešnog rename-a i neuspešnog Sync-a direktorijuma objava je neizvesna, pa se ulazi i novi izlaz zadržavaju do restarta.
+
+Alokator pre cleanup-a uzima `max(manifest.nextTableId, max pronađeni SST ID + 1)` iz `sst/` i `tmp/`. Broj rezervisan neuspelim pokušajem ne vraća se u istom procesu. Rezervacija koja ne može da ostavi predstavljiv sledeći ID eksplicitno prijavljuje iscrpljenje pre kreiranja izlaza. Najveći pronađeni ID 2^63−1 takođe daje izričitu grešku pre brisanja; nema prelivanja niti prelaska na drugi numerički format.
+
 ## node.json
 
 Vlasnik: Boki. Kod: `internal/engine/init.go`. Popunjava se u istom commit-u kao prva inicijalizacija (§14.1, §14.2, §21.4). Privremeno ime pri objavi (polazna vrednost, Boki): `lsm/tmp/node.json.tmp`.
