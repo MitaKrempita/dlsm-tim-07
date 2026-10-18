@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -404,7 +405,7 @@ func TestNewWriterRequiresFreshSegment(t *testing.T) {
 			t.Fatal(err)
 		}
 		if seekEnd {
-			if _, err := f.Seek(0, 2); err != nil {
+			if _, err := f.Seek(0, io.SeekEnd); err != nil {
 				t.Fatal(err)
 			}
 		}
