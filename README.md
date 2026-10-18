@@ -16,15 +16,18 @@ Pokreće se jedan proces u Docker Compose profilu `standalone`, a trajno stanje 
 
 ## Trenutno stanje
 
-Mehanizam (`internal/engine`, Boki) i inspektori formata (Paja, Dimi, Mita) još ne postoje. Platforma (`dbctl`, slike, `dlsm serve`, HTTP slojevi, failpoint registar, harness i izvršavač testova) postoji i već radi oko tog praznog mesta:
+Sandbox integracija sa `main` na `95b89b0` koristi Bokijev `record.Iterator`, MemTable i Pajin WAL bez izmene njihovih paketa. Manifest greške podržavaju engine `Category()` ugovor; maintenance status i faze su objedinjeni. Test `TestMaintenanceUsesWALReplayAndMemtableIterator` proverava stvarni WAL → replay → MemTable → flush → compaction tok; host i SST builder u tom testu su zamene, pa to nije dokaz rada kompletnog servisa.
+
+Platforma (`dbctl`, slike, `dlsm serve`, HTTP slojevi, failpoint registar, harness i izvršavač testova) postoji. Mitin manifest, alokator i podsistem održavanja imaju implementaciju i unit provere, a svih 11 FLS/CMP scenarija ima telo. Bokijev constructor/oporavak, Pajina rotacija i Dimijev SSTable kod još nedostaju: održavanje je povezivo kroz `MaintenanceHost`/`TableIO`, ali servis još nema funkcionalan mehanizam. Tačne veze i granice dokaza su u `DESIGN.md` i [Mitinom planu](docs/tim/mita-implementation-plan.md).
 
 | Šta | Danas | Kad stigne mehanizam |
 |---|---|---|
 | `./dbctl build`, `check`, `status`, `logs`, `down`, `reset` | rade | isto |
 | `./dbctl up standalone` | kontejner se pokreće, ali `dlsm serve` ostaje u `RECOVERING` (log `engine.unavailable`), `/health/ready` vraća `503`, pa `up` posle 20 s završava sa izlazom 1 | čeka `READY` i vraća 0 |
 | `./dbctl test checkpoint-1 --list` | ispisuje tačno 33 ID-ja | isto |
-| `./dbctl test checkpoint-1 --seed N` | piše izveštaj; 32 scenarija su `FAILED` u fazi `not-implemented`, a `CP1-MDL-002` je `FAILED` u fazi `start` jer čvor ne postaje `READY`; izlaz 1 | vlasnici scenarija dopisuju tela u `test/scenarios` |
-| `./dbctl inspect manifest\|wal\|sstable` | dispečer radi, a svaka vrsta vraća 3 („inspektor još ne postoji“) | vlasnik formata registruje svoj inspektor |
+| `./dbctl test checkpoint-1 --seed N` | piše izveštaj; 21 scenario je `FAILED` u fazi `not-implemented`; 11 Mitinih i `CP1-MDL-002` padaju pri pokretanju jer čvor ne postaje `READY`; izlaz 1 | izvršavaju se stvarni tokovi nad povezanim mehanizmom |
+| `./dbctl inspect manifest` | registrisan; prazan validan manifest daje 0, neispravan/nedostajući daje 1; neprazan bez Dimijevog punog validatora daje 1 sa `VALIDATOR_UNAVAILABLE` | puni validator proverava svaku referenciranu SSTable |
+| `./dbctl inspect wal\|sstable` | dispečer radi, inspektori vraćaju 3 („inspektor još ne postoji“) | vlasnik formata registruje svoj inspektor |
 | `./dbctl smoke` | pada u koraku 1 (čvor ne postaje `READY`) | prolazi ceo tok |
 
 ## Preduslovi na domaćinu

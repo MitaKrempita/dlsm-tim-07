@@ -1,5 +1,7 @@
 # Mita — manifest, flush, compaction
 
+Detaljan redosled rada, raspodela zadataka agentima i integracija sa postojećim kodom: [plan implementacije](mita-implementation-plan.md). Plan dopunjuje ovaj zadatak; specifikacija ostaje merodavna.
+
 **Poseduješ:** `internal/manifest`, `internal/engine/flush.go`, `internal/engine/compact.go`, ugovore ručnog flush-a i compaction-a (§23), komandu `inspect manifest`.
 **Testovi:** `CP1-FLS-001` do `CP1-FLS-006`, `CP1-CMP-001` do `CP1-CMP-005`.
 **Procena:** 42–48 sati uz agenta (zbir tabele ispod; to je procena, ne merenje).
