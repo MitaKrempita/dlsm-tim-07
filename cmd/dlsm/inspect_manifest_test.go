@@ -81,8 +81,10 @@ func TestInspectManifestReferenceValidation(t *testing.T) {
 	saved := manifestTableValidator
 	manifestTableValidator = nil
 	t.Cleanup(func() { manifestTableValidator = saved })
-	if code := call(); code != 1 || !strings.Contains(errOut.String(), "VALIDATOR_UNAVAILABLE") {
-		t.Fatalf("unavailable exit %d: %s", code, errOut.String())
+	// The real validator runs on "data": 4 bytes, the declared size, no
+	// footer (FORMAT.md "SSTable").
+	if code := call(); code != 1 || !strings.Contains(errOut.String(), `"code":"FOOTER"`) {
+		t.Fatalf("real validator exit %d: %s", code, errOut.String())
 	}
 	manifestTableValidator = func(gotPath string) (manifest.Table, error) {
 		if gotPath != path {
