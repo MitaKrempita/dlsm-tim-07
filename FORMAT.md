@@ -12,8 +12,8 @@ Svaki format iz ovog fajla nosi eksplicitnu verziju (§15). Writer piše samo po
 | WAL zapis | u16 na offsetu 8 okvira | 1 |
 | `MANIFEST.json` | `formatVersion` | 1 |
 | `node.json` | `formatVersion` | 1 |
-
-Red za SSTable (verzija formata, §17.2) i identifikator Bloom heša (§17.5) dodaje Dimi zajedno sa formatom.
+| SSTable | u16 na offsetu 8 zaglavlja i u16 na offsetu 0 footer-a | 1 |
+| SSTable Bloom heš | u16 `hashId` na offsetu 0 Bloom oblasti | 1 (`SHA256-BE64-ODD`) |
 
 ## WAL
 
@@ -100,6 +100,154 @@ Kategorija mora biti stabilna i mašinski čitljiva (§27, WAL-003): CORRUPT je 
 **Verzije** (vidi „Verzije formata“). Writer piše verziju fajla 1 i verziju zapisa 1; druga vrednost je CORRUPT (razlog `unsupported segment format version` ili `unsupported record version`), a okvir se ne preskače. Verzija fajla se proverava tek posle CRC-a zaglavlja. Granice 31..262302 i `totalFrameLength = 30 + k + v` važe za verziju zapisa 1, a čitač ih proverava pre verzije (korak 4, pa unutrašnje dužine u koraku 6). Nova polja, i buduća polja replikacije, ulaze samo kroz novu verziju zapisa ili fajla; verzija 1 se ne menja.
 
 ## SSTable
+
+Vlasnik: Dimi. Kod: `internal/sstable` (`format.go`, `block.go`, `bloom.go`, `builder.go`, `reader.go`, `walk.go`). Svi celi brojevi su big-endian, kontrolna suma je CRC32C kao kod WAL-a. Raspored je **TEAM CHOICE** unutar §17 (footer fiksne veličine, blokovi oko 4096 B, `k = 7` i SHA-256 iz preporučene osnove; `DESIGN.md`, „Odluke tima“).
+
+### Ime fajla
+
+`lsm/sst/sst-<tableId>.sst`, ID kao tačno 20 decimalnih cifara, opseg 1..2^63−1. Privremeno ime pri izgradnji: `lsm/tmp/sst-<tableId>.sst.tmp` (CLAUDE.md §6). Alokator `tableId` (Mita, `manifest.Classify`) čita ID iz oba oblika pre čišćenja. Konačno ime nastaje samo `fsio.RenameNoReplace`: postojeće odredište je greška, objavljena tabela se nikad ne prepisuje (I5).
+
+### Oblasti fajla
+
+```text
+offset 0        zaglavlje (24 B)
+offset 24       blokovi podataka, jedan za drugim (dataLength B)
+                retki indeks (indexLength B)
+                Bloom filter (bloomLength B)
+size − 360      footer (360 B)
+```
+
+Oblasti su susedne i bez praznina: `24 + dataLength + indexLength + bloomLength + 360 = veličina fajla`. Reader kreće od footer-a (poslednjih 360 B), pa zaglavlja, indeksa, filtera i tek onda blokova. Svaka oblast ima sopstvenu CRC32C; nijedan bajt osim dopune ključeva u footer-u nije nepokriven.
+
+### Zaglavlje (24 B)
+
+| Offset | Veličina | Polje | Validacija |
+|---:|---:|---|---|
+| 0 | 8 | magic `LSMSST01` (ASCII) | tačno poklapanje |
+| 8 | 2 | verzija formata (u16) = 1 | druga vrednost → `HEADER` |
+| 10 | 2 | rezervisano (u16) = 0 | različito od 0 → `HEADER` |
+| 12 | 8 | tableId (u64) | jednak `tableId` iz footer-a |
+| 20 | 4 | CRC32C bajtova 0..19 | proverava se prvo |
+
+### Zapis u bloku (16 + k + v B)
+
+| Offset | Veličina | Polje | Validacija |
+|---:|---:|---|---|
+| 0 | 1 | vrsta: 1 = PUT, 2 = DELETE | druga vrednost → `DATA_BLOCK` |
+| 1 | 1 | rezervisano = 0 | različito od 0 → `DATA_BLOCK` |
+| 2 | 2 | k (u16) | 1..128 |
+| 4 | 4 | v (u32) | 0..262144; DELETE tačno 0 |
+| 8 | 8 | mutationSequence (u64) | 1..2^63−1 |
+| 16 | k | ključ | `[A-Za-z0-9._~-]`, strogo veći od prethodnog ključa tabele |
+| 16+k | v | vrednost | prazan PUT ima v = 0 |
+
+Tombstone i prazna vrednost razlikuju se samo po polju vrsta (CLAUDE.md §10-B15). Zapis se ne deli preko blokova.
+
+### Blok podataka (12 + L B)
+
+| Offset | Veličina | Polje | Validacija |
+|---:|---:|---|---|
+| 0 | 4 | L = dužina sadržaja (u32) | tačno `dužina bloka − 12` iz indeksa |
+| 4 | 4 | broj zapisa (u32) | ≥ 1; sadržaj mora sadržati tačno toliko zapisa bez ostatka |
+| 8 | L | kodirani zapisi, uređeni po ključu | prvi ključ jednak ključu stavke indeksa |
+| 8+L | 4 | CRC32C bajtova 0..7+L | proverava se pre dekodiranja zapisa |
+
+Pakovanje (§17.3, osnova): `DATA_BLOCK_TARGET_BYTES = 4096` za `L`. Pre dodavanja zapisa, ako blok nije prazan i novi zapis bi podigao `L` iznad 4096, blok se zatvara i zapis ide u sledeći. Jedan zapis veći od 4096 B čini sopstveni blok, pa je najveći blok 12 + 16 + 128 + 262144 = 262300 B, a najmanji 12 + 17 = 29 B. Fizička dužina bloka (12 + L) je vrednost koju brojač `sstableDataBytesRead` sabira po učitanom bloku (§24).
+
+### Retki indeks
+
+| Offset | Veličina | Polje | Validacija |
+|---:|---:|---|---|
+| 0 | 4 | broj stavki (u32) | jednak `blockCount` iz footer-a, ≥ 1 |
+| 4 | … | stavke, po jedna po bloku, redom blokova | |
+| kraj − 4 | 4 | CRC32C svih prethodnih bajtova oblasti | proverava se pre dekodiranja stavki |
+
+Stavka: `k (u16, 1..128) | prvi ključ bloka (k B) | offset bloka u fajlu (u64) | dužina bloka (u32)`. Ključevi stavki su strogo rastući; offset prve stavke je 24, offset svake sledeće jednak je `offset + dužina` prethodne, a kraj poslednje jednak je `24 + dataLength`; dužina je 29..262300. `GET` binarnom pretragom bira poslednju stavku čiji ključ nije veći od traženog i čita tačno taj jedan blok; ključ manji od prve stavke ne postoji u tabeli (odbačen je već po `minKey`). `SCAN` se pozicionira na isti blok za `start` i čita blokove redom dok prvi ključ sledećeg bloka nije ≥ `end`.
+
+### Bloom filter
+
+| Offset | Veličina | Polje | Validacija |
+|---:|---:|---|---|
+| 0 | 2 | hashId (u16) = 1 (`SHA256-BE64-ODD`) | druga vrednost → `BLOOM` |
+| 2 | 2 | k = broj proba (u16) = 7 | 1..64 |
+| 4 | 8 | m = broj bitova (u64) | tačno `8 · ⌈max(64, 10·n) / 8⌉` |
+| 12 | 8 | n = očekivani broj zapisa (u64) | ≥ `entryCount` iz footer-a |
+| 20 | m/8 | bitovi; bit `p` je `bits[p/8] & (1 << (p%8))` (LSB0) | |
+| 20+m/8 | 4 | CRC32C bajtova 0..19+m/8 | proverava se prvo |
+
+Heš (`SHA256-BE64-ODD`): `d = SHA-256(ključ)`; `h1 = BigEndian.Uint64(d[0:8])`, `h2 = BigEndian.Uint64(d[8:16]) | 1`; proba `i` = 0..k−1 postavlja bit `(h1 + i·h2) mod m`, sve u `uint64` (CLAUDE.md §10-D6). `n` zadaje pozivalac builder-a unapred: flush broj zapisa nepromenljive MemTable, compaction zbir `entryCount` ulaza (CLAUDE.md §11), pa `m` sme biti veći od `max(64, 10·entryCount)`; manji je oštećenje. Reader koristi sačuvane `k` i `m`, nikad konstante iz koda. U filter ulazi svaki sačuvan ključ, i tombstone (I8); validacija pri otvaranju proverava i da filter odgovara „možda“ za svaki ključ svakog bloka.
+
+### Footer (360 B, poslednjih 360 bajtova fajla)
+
+| Offset | Veličina | Polje | Validacija |
+|---:|---:|---|---|
+| 0 | 2 | verzija formata (u16) = 1 | druga vrednost → `FOOTER` (nepodržana verzija) |
+| 2 | 2 | rezervisano (u16) = 0 | različito od 0 → `FOOTER` |
+| 4 | 8 | tableId (u64) | 1..2^63−1; jednak ID-ju iz imena fajla kad ga ime nosi |
+| 12 | 8 | dataOffset (u64) | tačno 24 |
+| 20 | 8 | dataLength (u64) | ≥ 29 |
+| 28 | 8 | indexOffset (u64) | tačno `24 + dataLength` |
+| 36 | 8 | indexLength (u64) | ≥ 23 |
+| 44 | 8 | bloomOffset (u64) | tačno `indexOffset + indexLength` |
+| 52 | 8 | bloomLength (u64) | ≥ 32; `bloomOffset + bloomLength` tačno `veličina − 360` |
+| 60 | 4 | blockCount (u32) | ≥ 1 |
+| 64 | 8 | entryCount (u64) | ≥ blockCount |
+| 72 | 8 | minSequence (u64) | 1..2^63−1 |
+| 80 | 8 | maxSequence (u64) | ≥ minSequence |
+| 88 | 2 | dužina minKey (u16) | 1..128 |
+| 90 | 128 | minKey, dopunjen nulama | važeći ključ |
+| 218 | 2 | dužina maxKey (u16) | 1..128 |
+| 220 | 128 | maxKey, dopunjen nulama | važeći ključ, ≥ minKey; jednak minKey tačno kad je entryCount = 1 |
+| 348 | 4 | CRC32C bajtova 0..347 | proverava se posle magic-a, pre svega ostalog |
+| 352 | 8 | magic `LSMSSTF1` (ASCII) | proverava se prvo |
+
+Statistike footer-a (`entryCount`, `minKey`, `maxKey`, `minSequence`, `maxSequence`, `blockCount`) moraju biti tačno one koje daju blokovi; neslaganje je `FOOTER`. `sizeBytes` stavke manifesta je veličina celog fajla.
+
+### Redosled provera pri otvaranju i klasifikacija
+
+Isti prolaz (`walk.go`) radi pri pokretanju (§21.1 korak 4, D11), kao samoprovera builder-a nad privremenim fajlom pre sync-a (§17.6 korak 8, D17) i u `inspect sstable`. Staje na prvoj grešci; nijedna oblast se ne drži cela u memoriji osim indeksa i filtera, koji i ostaju u memoriji.
+
+| Korak | Provera | Kategorija |
+|---|---|---|
+| 1 | kad je zadata očekivana veličina (stavka manifesta): stvarna veličina ≥ očekivana | `TRUNCATED_REGION` |
+| 2 | veličina fajla ≥ 24 + 360 | `FOOTER` (bez očekivane veličine) |
+| 3 | footer: magic, CRC, verzija, rezervisano, opsezi i susednost oblasti, statistike, ključevi | `FOOTER` |
+| 4 | zaglavlje: CRC, magic, verzija, rezervisano, `tableId` jednak footer-u | `HEADER` |
+| 5 | indeks: CRC, broj stavki, ključevi strogo rastući, offseti susedni od 24 do `24 + dataLength`, dužine u 29..262300 | `INDEX` |
+| 6 | Bloom: CRC, `hashId`, `k`, `m`, `n`, dužina bitova | `BLOOM` |
+| 7 | svaki blok redom: L, broj zapisa, CRC, dekodiranje svakog zapisa, strogo rastući ključevi preko cele tabele, prvi ključ jednak stavci indeksa | `DATA_BLOCK` |
+| 8 | svaki ključ je „možda“ u filteru | `BLOOM` |
+| 9 | zbir zapisa, prvi i poslednji ključ, najmanji i najveći redni broj jednaki footer-u | `FOOTER` |
+
+Kratko čitanje bilo koje oblasti (`io.ErrUnexpectedEOF`) ili oblast koja prelazi stvarnu veličinu fajla je `TRUNCATED_REGION`. Druga I/O greška čitanja nema kategoriju oštećenja i prenosi se kao greška skladišta. `HEADER` je ime tima za zaglavlje SSTable, koje §29.4 ne imenuje (CLAUDE.md §10-G13); ostale kategorije su imena iz SST-006. Kategorija je `lastFatalError.code` i log polje `category`, `inspect sstable` je ispisuje uz offset i razlog. Tokom rada (`GET`, `SCAN`) ista provera bloka iz koraka 7 ponavlja se pri svakom čitanju; neuspeh je `500 STORAGE_IO`, nikad `NOT_FOUND` (I7).
+
+**Verzije** (vidi „Verzije formata“). Writer piše verziju 1 u zaglavlje i footer. Reader prvo proverava footer, pa nepodržana verzija footer-a daje `FOOTER` sa razlogom `unsupported format version`, a verzija zaglavlja različita od 1 `HEADER`. Nova polja ulaze samo kroz novu verziju; verzija 1 se ne menja.
+
+### Primer
+
+Tabela 1 sa dva zapisa, `PUT a = "x"` (sequence 1) i `DELETE b` (sequence 2), jedan blok, `n = 2`, `m = 64`; fajl ima 486 B. Primer je zakucan testom `TestSmallTableExample` u `internal/sstable` (`go test -v -run TestSmallTableExample ./internal/sstable` ispisuje ceo dump).
+
+```text
+offset  bajtovi                                           značenje
+0000    4c534d53535430 31  0001  0000  0000000000000001  333eafbb        zaglavlje: magic LSMSST01, verzija 1, rezervisano, tableId 1, CRC32C
+0018    00000023  00000002                                                 blok: L = 35 B zapisa, 2 zapisa
+0020    01 00 0001 00000001 0000000000000001 61 78                          zapis PUT, k=1, v=1, sequence 1, "a", "x"
+0032    02 00 0001 00000000 0000000000000002 62                             zapis DELETE, k=1, v=0, sequence 2, "b"
+0043    3f5cb283                                                            CRC32C bloka (bajtovi 0x18..0x42)
+0047    00000001  0001 61 0000000000000018 0000002f  1dd398b2              indeks: 1 stavka; prvi ključ "a", offset 24, dužina 47; CRC32C
+005e    0001 0007 0000000000000040 0000000000000002                         Bloom: hashId 1, k 7, m 64, n 2
+0072    00 0d 88 41 10 02 12 c0                                            8 B bitova (LSB0)
+007a    bd1b7f66                                                            CRC32C Bloom oblasti
+007e    0001 0000 0000000000000001                                          footer: verzija 1, rezervisano, tableId 1
+008a    0000000000000018 000000000000002f                                   dataOffset 24, dataLength 47
+009a    0000000000000047 0000000000000017                                   indexOffset 71, indexLength 23
+00aa    000000000000005e 0000000000000020                                   bloomOffset 94, bloomLength 32
+00ba    00000001 0000000000000002 0000000000000001 0000000000000002         blockCount 1, entryCount 2, minSequence 1, maxSequence 2
+00d6    0001 61 00…(127 B nula)                                             minKey "a"
+0158    0001 62 00…(127 B nula)                                             maxKey "b"
+01da    c63e4049                                                            CRC32C footer-a (bajtovi 0..347 footer-a)
+01de    4c534d53535446 31                                                   magic LSMSSTF1
+```
 
 ## MANIFEST.json
 
