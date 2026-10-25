@@ -1477,8 +1477,8 @@ func retryFreshIDs(failed *dirState, st *harness.StorageStatus) error {
 // WAL-003, §29.4 SST-006; CLAUDE.md §10-G13). One changed byte of the
 // 24-byte segment header always gives CHECKSUM, because the header CRC is
 // checked first (FORMAT.md "Zaglavlje segmenta"). The SSTable header
-// (magic, format version, §17.2) has no category in §29.4 yet: Dimi names
-// it in FORMAT.md "SSTable" and it is added to corruptSSTRegion then.
+// (magic, format version, §17.2) has no category in §29.4; the team's name
+// is HEADER (FORMAT.md "SSTable", "Redosled provera pri otvaranju").
 // The node.json causes (expectFailedClone with nil) accept any non-empty
 // category until Boki names them in DESIGN.md.
 var corruptionCodes = map[string][]string{
@@ -1486,7 +1486,7 @@ var corruptionCodes = map[string][]string{
 	corruptWALHeader:  {"CHECKSUM"},
 	corruptManifest:   {"MANIFEST_INVALID"},
 	corruptSSTMissing: {"REFERENCED_FILE_MISSING"},
-	corruptSSTRegion:  {"DATA_BLOCK", "INDEX", "BLOOM", "FOOTER", "TRUNCATED_REGION", "MANIFEST_TABLE_MISMATCH"},
+	corruptSSTRegion:  {"HEADER", "DATA_BLOCK", "INDEX", "BLOOM", "FOOTER", "TRUNCATED_REGION", "MANIFEST_TABLE_MISMATCH"},
 }
 
 // damageAndGuards runs the corruption iterations and the startup guards
