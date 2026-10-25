@@ -180,6 +180,13 @@ func TestFullSuiteHasAnEntryPerID(t *testing.T) {
 		"CP1-CMP-003": true,
 		"CP1-CMP-004": true,
 		"CP1-CMP-005": true,
+		"CP1-API-003": true,
+		"CP1-SST-001": true,
+		"CP1-SST-002": true,
+		"CP1-SST-003": true,
+		"CP1-SST-004": true,
+		"CP1-SST-005": true,
+		"CP1-SST-006": true,
 	}
 	for i, s := range scenarios.All() {
 		c := r.Cases[i]
