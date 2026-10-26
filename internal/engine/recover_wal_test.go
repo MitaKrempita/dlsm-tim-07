@@ -116,7 +116,7 @@ func recoverWAL(t *testing.T, root string, v volume) (*Engine, *recoveryState) {
 	if err != nil {
 		t.Fatalf("recoverThrough(11) = %v", err)
 	}
-	t.Cleanup(func() { rs.closeTables() })
+	t.Cleanup(func() { rs.release() })
 	return e, rs
 }
 
@@ -370,7 +370,7 @@ func TestRecoverRepeatedAfterTruncateIsStable(t *testing.T) {
 	if got, n := fileSize(t, root, segmentPath(2)), first.cfg.Stats.Snapshot().WALTornTailsTruncated; got != validEnd || n != 1 {
 		t.Fatalf("first start: segment 2 size %d, truncated %d, want %d and 1", got, n, validEnd)
 	}
-	rs.closeTables()
+	rs.release()
 	if err := first.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -381,7 +381,7 @@ func TestRecoverRepeatedAfterTruncateIsStable(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer rs2.closeTables()
+	defer rs2.release()
 	if after := treeSnapshot(t, root); !reflect.DeepEqual(after, before) {
 		t.Errorf("second start changed the volume:\nbefore %v\n after %v", before, after)
 	}
@@ -431,8 +431,8 @@ func TestRecoverWALHooks(t *testing.T) {
 				}
 				truncateHits, replayHits := r.Get("truncate").Hits, r.Get("replay").Hits
 				e := newRecoveryEngine(t, root, &recoveryOpener{}, nil)
-				if err := e.Recover(testContext(t)); !errors.Is(err, errNotImplemented) {
-					t.Fatalf("Recover = %v, want errNotImplemented", err)
+				if err := e.Recover(testContext(t)); err != nil {
+					t.Fatalf("Recover = %v, want nil (READY)", err)
 				}
 				if a, b := r.Get("truncate").Hits-truncateHits, r.Get("replay").Hits-replayHits; a != 1 || b != 1 {
 					t.Errorf("hooks reached %d and %d times, want 1 and 1", a, b)
@@ -474,7 +474,7 @@ func TestRecoverWALHooks(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			defer rs.closeTables()
+			defer rs.release()
 			if rs.nextSequence != want.nextSequence || !slices.Equal(replayed(rs.immutable), replayed(want.immutable)) {
 				t.Errorf("after the crash: nextSequence %d, replayed %v, want %d, %v",
 					rs.nextSequence, replayed(rs.immutable), want.nextSequence, replayed(want.immutable))
@@ -501,7 +501,7 @@ func TestRecoverWALCrashAfterEachStepIsIdempotent(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			rs.closeTables()
+			rs.release()
 			if err := first.Close(); err != nil {
 				t.Fatal(err)
 			}
@@ -510,7 +510,7 @@ func TestRecoverWALCrashAfterEachStepIsIdempotent(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			defer rs2.closeTables()
+			defer rs2.release()
 			truncated := first.cfg.Stats.Snapshot().WALTornTailsTruncated + second.cfg.Stats.Snapshot().WALTornTailsTruncated
 			if got := fileSize(t, root, segmentPath(2)); got != validEnd || truncated != 1 {
 				t.Errorf("segment 2 size %d, truncated %d times, want %d and once", got, truncated, validEnd)

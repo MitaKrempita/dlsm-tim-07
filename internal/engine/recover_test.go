@@ -214,8 +214,10 @@ func TestRecoverValidatesBeforeCleanup(t *testing.T) {
 // TestRecoverRemovesOnlyTemporaryAndOrphan: a valid orphan table is
 // removed, the referenced table never; the four temporary files go, the
 // WAL and unrecognized names stay; the counters count what was removed
-// (§21.2 steps 5-6, CLAUDE.md §10-G3, G4, G11). Without steps 7-15 the
-// engine stays RECOVERING.
+// (§21.2 steps 5-6, CLAUDE.md §10-G3, G4, G11). The full start then also
+// replaces the empty segment 3 by a new active segment 51 (steps 12-13)
+// and becomes READY; the referenced table stays open in the view until
+// Close.
 func TestRecoverRemovesOnlyTemporaryAndOrphan(t *testing.T) {
 	root := filepath.Join(t.TempDir(), "data")
 	recoveryVolume().build(t, root)
@@ -223,27 +225,32 @@ func TestRecoverRemovesOnlyTemporaryAndOrphan(t *testing.T) {
 	var logBuf bytes.Buffer
 	e := newRecoveryEngine(t, root, o, &logBuf)
 
-	err := e.Recover(testContext(t))
-	if !errors.Is(err, errNotImplemented) {
-		t.Fatalf("Recover = %v, want errNotImplemented until steps 7-15", err)
+	if err := e.Recover(testContext(t)); err != nil {
+		t.Fatalf("Recover = %v, want nil (READY)", err)
 	}
-	if got, want := treeSnapshot(t, root), recoveredTree(t); !reflect.DeepEqual(got, want) {
+	want := recoveredTree(t)
+	delete(want, "lsm/wal/"+wal.SegmentFileName(3))
+	want["lsm/wal/"+wal.SegmentFileName(51)] = "file:" + string(wal.EncodeHeader(51))
+	if got := treeSnapshot(t, root); !reflect.DeepEqual(got, want) {
 		t.Errorf("layout:\n got %v\nwant %v", got, want)
 	}
 	if s := e.cfg.Stats.Snapshot(); s.TemporaryFilesRemoved != 4 || s.OrphanFilesRemoved != 1 {
 		t.Errorf("removed %d temporary, %d orphan, want 4 and 1", s.TemporaryFilesRemoved, s.OrphanFilesRemoved)
 	}
 	st := e.Status()
-	if st.Lifecycle != LifecycleRecovering || st.EngineMode != EngineModeRecovering || st.LastFatalError != nil {
-		t.Errorf("state %s/%s %+v, want RECOVERING without fatal error", st.Lifecycle, st.EngineMode, st.LastFatalError)
+	if st.Lifecycle != LifecycleReady || st.EngineMode != EngineModeServing || st.LastFatalError != nil {
+		t.Errorf("state %s/%s %+v, want READY/SERVING without fatal error", st.Lifecycle, st.EngineMode, st.LastFatalError)
+	}
+	if len(o.opened) != 1 || o.opened[0].closes.Load() != 0 {
+		t.Errorf("opened %d tables, want the one referenced, still open in the view", len(o.opened))
+	}
+	if err := e.Close(); err != nil { // stops the maintenance worker before the log is read
+		t.Fatal(err)
 	}
 	for _, rel := range recoveryUnrecognized {
 		if !strings.Contains(logBuf.String(), `"msg":"recovery.file.unrecognized","path":"`+rel+`"`) {
 			t.Errorf("log lacks recovery.file.unrecognized for %s:\n%s", rel, logBuf.String())
 		}
-	}
-	if len(o.opened) != 1 {
-		t.Errorf("opened %d tables, want the one referenced", len(o.opened))
 	}
 	o.assertAllClosed(t)
 
@@ -252,11 +259,11 @@ func TestRecoverRemovesOnlyTemporaryAndOrphan(t *testing.T) {
 		volume{dirs: allDirs, files: files("node.json", wantNodeJSON, "lsm/MANIFEST.json", wantInitialManifest,
 			"lsm/wal/"+wal.SegmentFileName(3), string(wal.EncodeHeader(3)))}.build(t, root)
 		e := newRecoveryEngine(t, root, nil, nil)
-		if err := e.Recover(testContext(t)); !errors.Is(err, errNotImplemented) {
-			t.Fatalf("Recover = %v, want errNotImplemented", err)
+		if err := e.Recover(testContext(t)); err != nil {
+			t.Fatalf("Recover = %v, want nil", err)
 		}
-		if st := e.Status(); st.Lifecycle != LifecycleRecovering {
-			t.Errorf("lifecycle %s, want RECOVERING", st.Lifecycle)
+		if st := e.Status(); st.Lifecycle != LifecycleReady {
+			t.Errorf("lifecycle %s, want READY", st.Lifecycle)
 		}
 	})
 }
@@ -274,7 +281,7 @@ func TestRecoverAllocatorsSeeTmpNames(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer rs.closeTables()
+	defer rs.release()
 	if rs.nextTableID != 43 || rs.nextWALSegmentID != 51 {
 		t.Errorf("nextTableID %d, nextWALSegmentID %d, want 43 and 51", rs.nextTableID, rs.nextWALSegmentID)
 	}
@@ -314,7 +321,7 @@ func TestRecoverCrashAfterEachStepIsIdempotent(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			rs.closeTables()
+			rs.release()
 			if err := first.Close(); err != nil {
 				t.Fatal(err)
 			}
@@ -348,7 +355,7 @@ func assertRecoversTo(t *testing.T, root string, want map[string]string, wantTab
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer rs.closeTables()
+	defer rs.release()
 	if got := treeSnapshot(t, root); !reflect.DeepEqual(got, want) {
 		t.Errorf("layout:\n got %v\nwant %v", got, want)
 	}
@@ -443,8 +450,8 @@ func TestRecoverReachesManifestLoadHookOnce(t *testing.T) {
 			}
 			hits := r.Get("count").Hits
 			e := newRecoveryEngine(t, root, &recoveryOpener{}, nil)
-			if err := e.Recover(testContext(t)); !errors.Is(err, errNotImplemented) {
-				t.Fatalf("Recover = %v, want errNotImplemented", err)
+			if err := e.Recover(testContext(t)); err != nil {
+				t.Fatalf("Recover = %v, want nil (READY)", err)
 			}
 			if got := r.Get("count").Hits - hits; got != 1 {
 				t.Errorf("hook reached %d times, want 1", got)
@@ -498,8 +505,8 @@ func TestRecoverTwice(t *testing.T) {
 	root := filepath.Join(t.TempDir(), "data")
 	recoveryVolume().build(t, root)
 	e := newRecoveryEngine(t, root, &recoveryOpener{}, nil)
-	if err := e.Recover(testContext(t)); !errors.Is(err, errNotImplemented) {
-		t.Fatalf("first Recover = %v, want errNotImplemented", err)
+	if err := e.Recover(testContext(t)); err != nil {
+		t.Fatalf("first Recover = %v, want nil (READY)", err)
 	}
 	tree, st := treeSnapshot(t, root), e.Status()
 	if err := e.Recover(testContext(t)); !errors.Is(err, errRecoverCalled) {

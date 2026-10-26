@@ -36,12 +36,26 @@
 //	11  computeNextSequence: max(flushedThroughSequence, every valid WAL
 //	    sequence) + 1, FAILED if that leaves the range (§6); then
 //	    recovery.after-wal-replay.before-ready.
+//	12  createActivePair: a new segment with the step 5 ID (above every ID
+//	    found), published by wal.CreateSegment, its writer and an empty
+//	    active MemTable of generation 2 (1 without a recovered generation).
+//	    Recovery never appends to an old segment (CLAUDE.md §10-B16).
+//	13  removeCoveredSegments: old segments that are empty or entirely at or
+//	    below flushedThroughSequence are removed, then wal/ is synced; the
+//	    segments protecting the recovered generation and the new one stay.
+//	14  installView: under engineLock, the view (active, immutable, the
+//	    tables opened in step 4), the active pair, nextSequence, the
+//	    allocator and the status snapshot, all at once.
+//	15  becomeReady: the maintenance controller, READY (SERVING), and
+//	    AfterRecovery without engineLock, which queues the recovered
+//	    generation for flush (CLAUDE.md §11) and checks the compaction
+//	    threshold (§20.1).
 //
-// Steps 1-11 change nothing on disk except the cleanup of step 6 and the
-// cut of step 9. A new or partially initialized volume has done steps 4-6
-// inside initializeVolume already (its manifest has no tables), so only
-// they are skipped; steps 7-11 see the empty segment init created. Steps
-// 12-15 are not implemented yet.
+// Before step 12 nothing on disk changes except the cleanup of step 6 and
+// the cut of step 9. A new or partially initialized volume has done steps
+// 4-6 and 12-14 inside initializeVolume already (no tables, and init
+// created the active pair), so they are skipped; steps 7-11 see the empty
+// segment init created, and step 15 runs on every start.
 
 package engine
 
@@ -107,6 +121,11 @@ type recoveryState struct {
 	// nextSequence and lastDurableSequence are set by step 11.
 	nextSequence        int64
 	lastDurableSequence int64
+
+	// writer and active are the new pair of step 12; step 14 hands them to
+	// the engine and clears writer.
+	writer *wal.Writer
+	active *memtable.MemTable
 }
 
 // closeTables closes the tables of step 4, once. They are opened read-only,
@@ -120,12 +139,12 @@ func (rs *recoveryState) closeTables() error {
 	return errors.Join(errs...)
 }
 
-// recoverThrough runs the steps up to and including last (3..11; tests
+// recoverThrough runs the steps up to and including last (3..15; tests
 // stop earlier to simulate a crash after that step). Before every step it
-// checks ctx: a cancelled ctx closes the tables, leaves RECOVERING and
+// checks ctx: a cancelled ctx releases what rs owns, leaves RECOVERING and
 // returns ctx.Err(). A failed step moves the engine to FAILED
 // (recoveryFailed); the error is a *FatalError, or ErrLockHeld without any
-// transition.
+// transition. READY is reached only inside step 15.
 func (e *Engine) recoverThrough(ctx context.Context, last int) (*recoveryState, error) {
 	rs := &recoveryState{}
 	steps := []struct {
@@ -141,29 +160,46 @@ func (e *Engine) recoverThrough(ctx context.Context, last int) (*recoveryState, 
 		{9, e.truncateTail},
 		{10, e.replaySegments},
 		{11, e.computeNextSequence},
+		{12, e.createActivePair},
+		{13, e.removeCoveredSegments},
+		{14, e.installView},
+		{15, e.becomeReady},
 	}
 	for _, s := range steps {
 		if s.step > last {
 			break
 		}
-		if s.step >= 4 && s.step <= 6 && rs.class.state != volumeExisting {
-			continue // initializeVolume did steps 4-6 of a volume without tables
+		if (s.step >= 4 && s.step <= 6 || s.step >= 12 && s.step <= 14) && rs.class.state != volumeExisting {
+			continue // initializeVolume did these steps for a volume without tables
 		}
 		if err := ctx.Err(); err != nil {
-			e.closeRecoveryTables(rs)
+			e.releaseRecovery(rs)
 			return nil, err
 		}
 		if err := s.run(ctx, rs); err != nil {
-			e.closeRecoveryTables(rs)
+			e.releaseRecovery(rs)
 			return nil, e.recoveryFailed(err)
 		}
 	}
 	return rs, nil
 }
 
-// closeRecoveryTables closes the step 4 tables and logs a close error.
-func (e *Engine) closeRecoveryTables(rs *recoveryState) {
-	if err := rs.closeTables(); err != nil {
+// release closes what rs still owns: the step 4 tables and the step 12
+// writer, once. After step 14 the engine owns both and release closes
+// nothing. The segment file itself stays: an empty abandoned segment is
+// removed by the next start's step 13.
+func (rs *recoveryState) release() error {
+	err := rs.closeTables()
+	if rs.writer != nil {
+		err = errors.Join(err, rs.writer.Close())
+		rs.writer = nil
+	}
+	return err
+}
+
+// releaseRecovery is release with the error logged.
+func (e *Engine) releaseRecovery(rs *recoveryState) {
+	if err := rs.release(); err != nil {
 		e.cfg.Logger.Warn("engine.table.close.failed", "error", err.Error())
 	}
 }
@@ -484,4 +520,116 @@ func (e *Engine) computeNextSequence(ctx context.Context, rs *recoveryState) err
 	}
 	rs.nextSequence, rs.lastDurableSequence = highest+1, highest
 	return failpoint.Hit(ctx, walReplayFailpoint)
+}
+
+// createActivePair is step 12 (§16.1, §21.1 step 12). The segment gets the
+// ID step 5 computed before any cleanup, above every ID in wal/ and tmp/,
+// so no old segment is ever continued (CLAUDE.md §10-B16): CreateSegment
+// writes the header in tmp/, syncs, renames without replacing and syncs
+// wal/, and NewWriter accepts only a fresh segment. The active MemTable is
+// generation 2 when step 10 recovered generation 1, otherwise 1 (CLAUDE.md
+// §10-G6). A failure is FAILED (§21.4, last item); a file left behind is
+// empty and the next start's step 13 removes it.
+func (e *Engine) createActivePair(ctx context.Context, rs *recoveryState) error {
+	walSegmentID := rs.nextWALSegmentID
+	f, err := wal.CreateSegment(ctx, filepath.Join(e.cfg.DataDir, "lsm"), walSegmentID)
+	if err != nil {
+		return err
+	}
+	writer, err := wal.NewWriter(f, walSegmentID, e.cfg.Stats)
+	if err != nil {
+		f.Close() // the segment is abandoned; a Close error adds nothing
+		return err
+	}
+	generation := int64(1)
+	if rs.immutable != nil {
+		generation = 2
+	}
+	rs.writer, rs.active = writer, memtable.New(generation)
+	e.cfg.Logger.Info("recovery.wal.segment.created", "walSegmentId", walSegmentID, "memtableGeneration", generation)
+	return nil
+}
+
+// removeCoveredSegments is step 13 (§21.2 step 13). An old segment is
+// removed only when it holds no record or its last sequence is at or below
+// flushedThroughSequence: the published tables already hold its effects.
+// A segment that protects the recovered generation has a record above that
+// mark and is never removed here, and the new active segment is not an old
+// one. wal/ is synced after the removals. A failure is FAILED; whatever is
+// left is classified again by the next start.
+func (e *Engine) removeCoveredSegments(ctx context.Context, rs *recoveryState) error {
+	flushed := rs.class.manifest.FlushedThroughSequence
+	removed := false
+	for _, res := range rs.scans {
+		if res.Records > 0 && res.LastSequence > flushed {
+			continue
+		}
+		if err := fsio.Remove(ctx, filepath.Join(e.walDir(), wal.SegmentFileName(res.WalSegmentID)), ""); err != nil {
+			return err
+		}
+		removed = true
+		e.cfg.Logger.Info("recovery.wal.segment.removed", "walSegmentId", res.WalSegmentID,
+			"records", res.Records, "lastSequence", res.LastSequence, "flushedThroughSequence", flushed)
+	}
+	if !removed {
+		return nil
+	}
+	return fsio.SyncDir(ctx, e.walDir(), "")
+}
+
+// installView is step 14. Under engineLock it installs, as one change, the
+// view (the new active MemTable, the recovered immutable one and the tables
+// step 4 opened and validated through openTable, whose sparse index and
+// Bloom filter were loaded from the file, never rebuilt, §21.1 step 14),
+// the active pair, the live WAL segments with their roles, nextSequence,
+// lastDurableSequence, the next rotation's segment ID and the tableId
+// allocator, and publishes the status snapshot. From here the engine owns
+// the tables and the writer. Lifecycle is still RECOVERING.
+func (e *Engine) installView(_ context.Context, rs *recoveryState) error {
+	m := rs.class.manifest
+	m.SSTables = slices.Clone(m.SSTables)
+	slices.SortFunc(m.SSTables, func(a, b manifest.Table) int { return cmp.Compare(a.TableID, b.TableID) })
+	tables := rs.tables
+	if tables == nil {
+		tables = make([]Table, 0)
+	}
+	walSegmentID := rs.writer.WalSegmentID()
+	segments := append(slices.Clone(rs.immutableSegments), walSegment{walSegmentID: walSegmentID, role: WALRoleActive})
+
+	e.engineLock.Lock()
+	defer e.engineLock.Unlock()
+	e.setViewLocked(&view{active: rs.active, immutable: rs.immutable, tables: tables, manifest: m})
+	e.wal = rs.writer
+	e.walSegments = segments
+	e.nextSequence = rs.nextSequence
+	e.lastDurableSequence = rs.lastDurableSequence
+	e.nextWALSegmentID = 0 // no ID left for the next rotation
+	if walSegmentID < math.MaxInt64 {
+		e.nextWALSegmentID = walSegmentID + 1
+	}
+	e.allocator = rs.allocator
+	e.publishStatusLocked()
+	rs.tables, rs.writer = nil, nil
+	return nil
+}
+
+// becomeReady is step 15. It creates the maintenance controller with this
+// instance's allocator, Stats, Logger and TableIO, then moves the engine
+// RECOVERING → SERVING (READY), which publishes the snapshot; this is the
+// only place recovery reaches READY (I9). Then AfterRecovery runs without
+// engineLock (it takes it itself): it queues the recovered immutable
+// generation for flush right after READY (CLAUDE.md §11) and the automatic
+// compaction when four or more tables are published (§20.1).
+func (e *Engine) becomeReady(_ context.Context, _ *recoveryState) error {
+	m, err := NewMaintenance(MaintenanceConfig{DataDir: e.cfg.DataDir, Host: e, Tables: e.tableIO,
+		Allocator: e.allocator, Stats: e.cfg.Stats, Logger: e.cfg.Logger})
+	if err != nil {
+		return &FatalError{Code: codeInternalError, Message: "maintenance controller: " + err.Error(), Err: err}
+	}
+	e.maintenance = m
+	if !e.transition(EngineModeServing, nil) {
+		return errors.New("engine: left RECOVERING before READY")
+	}
+	m.AfterRecovery()
+	return nil
 }
