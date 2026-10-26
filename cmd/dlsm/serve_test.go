@@ -303,7 +303,8 @@ func pollUntil(t *testing.T, what string, cond func() bool) {
 }
 
 func TestServeWithoutEngineStaysRecoveringAndStopsCleanly(t *testing.T) {
-	r := startServe(t, map[string]string{"TEST_MODE": "true"}, openEngine, true)
+	unavailable := func(context.Context, EngineConfig) (Engine, error) { return nil, errEngineUnavailable }
+	r := startServe(t, map[string]string{"TEST_MODE": "true"}, unavailable, true)
 	pollUntil(t, "engine.unavailable", func() bool {
 		return strings.Contains(r.stdout.String(), `"engine.unavailable"`)
 	})

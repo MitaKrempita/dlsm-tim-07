@@ -24,6 +24,7 @@ import (
 	"log/slog"
 	"sync/atomic"
 
+	"dlsm/internal/engine"
 	"dlsm/internal/httpapi"
 	"dlsm/internal/stats"
 )
@@ -86,8 +87,28 @@ var errEngineUnavailable = errors.New("the storage engine is not implemented in 
 // of that instance; the engine has to expose it through an accessor Boki
 // names. Until then the body stays as it is, because engine.New returns
 // "not implemented" and serve would exit 1 instead of staying in RECOVERING.
-func openEngine(context.Context, EngineConfig) (Engine, error) {
-	return nil, errEngineUnavailable
+func openEngine(ctx context.Context, cfg EngineConfig) (Engine, error) {
+	e, err := engine.New(engine.Config{
+		DataDir: cfg.DataDir, NodeID: cfg.NodeID, MemtableMaxBytes: cfg.MemtableMaxBytes,
+		Stats: cfg.Stats, Logger: cfg.Logger,
+	})
+	if err != nil {
+		// *engine.ConfigError: nothing was touched, serve exits 1.
+		return nil, err
+	}
+	err = e.Recover(ctx)
+	var fatal *engine.FatalError
+	switch {
+	case errors.Is(err, engine.ErrLockHeld):
+		// Another process owns the data directory; nothing was touched.
+		return nil, err
+	case err == nil, errors.As(err, &fatal), ctx.Err() != nil:
+		// READY; FAILED with lastFatalError (the process stays alive); or
+		// still RECOVERING because serve is stopping and will close it.
+		return newEngineAdapter(e, e.Maintenance()), nil
+	}
+	// Recover returns nothing else; an unknown outcome is not served.
+	return nil, err
 }
 
 // engineHolder is what both ports see: a PendingEngine until the factory
