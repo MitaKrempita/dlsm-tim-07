@@ -6,7 +6,7 @@
 // (CLAUDE.md §1). Put and Delete share one mutation path (mutate.go,
 // Paja); Get and Scan delegate to read.go and scan.go (Dimi). New, Close,
 // Lifecycle and Maintenance are implemented (task 3); Recover runs
-// recovery steps 1-6 (task 5, recover.go); Put, Delete, Get and Scan are
+// recovery steps 1-11 (task 5, recover.go); Put, Delete, Get and Scan are
 // still stubs.
 
 package engine
@@ -219,8 +219,8 @@ func New(cfg Config) (*Engine, error) {
 // every step survives a crash and a rerun (CLAUDE.md §10-G7), so stopping
 // there leaves nothing the next start cannot recover.
 //
-// Steps 1-6 are implemented (recover.go). Until steps 7-15 exist, a start
-// that passes step 6 returns an error matching errNotImplemented and stays
+// Steps 1-11 are implemented (recover.go). Until steps 12-15 exist, a start
+// that passes step 11 returns an error matching errNotImplemented and stays
 // RECOVERING; it never reports READY.
 //
 // The factory contract is aligned with Fića's proposal (cmd/dlsm/engine.go)
@@ -229,12 +229,12 @@ func (e *Engine) Recover(ctx context.Context) error {
 	if !e.recoverCalled.CompareAndSwap(false, true) {
 		return errRecoverCalled
 	}
-	rs, err := e.recoverThrough(ctx, 6)
+	rs, err := e.recoverThrough(ctx, 11)
 	if err != nil {
 		return err
 	}
 	e.closeRecoveryTables(rs) // step 14 will keep them for the view
-	return fmt.Errorf("%w: recovery steps 7-15", errNotImplemented)
+	return fmt.Errorf("%w: recovery steps 12-15", errNotImplemented)
 }
 
 // Close stops the maintenance worker and releases LOCK (spec §3: graceful

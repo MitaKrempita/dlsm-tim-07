@@ -353,6 +353,7 @@ Mitini scenario oracle-i su nezavisni od produkcionih storage paketa. `Case.Insp
 | Komplement dužine okvira ili dužina van 31..262302 | 8 | `WAL_LENGTH_GUARD` | ID segmenta, offset okvira | specifikacija (WAL-003) |
 | Polja okvira: k, v, unutrašnje dužine, nepodržana verzija zapisa, vrsta, rezervisano, `DELETE` sa v ≠ 0, opseg `sequence`, ključ | 8 | `WAL_FRAME` | ID segmenta, offset okvira, razlog | specifikacija (WAL-003) |
 | `sequence` nije strogo rastući, u segmentu ili preko granice segmenata | 7–8 | `WAL_SEQUENCE_ORDER` | ID segmenta, offset okvira (između segmenata 24) | Paja (ime tima, `FORMAT.md`) |
+| Nepotpun završni okvir (TORN_TAIL) u segmentu koji nije poslednji po ID-ju | 8 | `WAL_FRAME` | ID segmenta, offset početka nepotpunog okvira, `incomplete frame before the last segment` | Boki (mapiranje; Paja dopisuje u `FORMAT.md`) |
 | Manifest: neispravan JSON, nedostajuće ili `null` polje, tip, nepodržana `formatVersion`, granice, duplikat, nekanonsko ime, nekonzistentni redni brojevi | 3 | `MANIFEST_INVALID` | `lsm/MANIFEST.json`, polje, `tableId`, razlog (`manifest.ValidationError`) | specifikacija (SST-006) |
 | `MANIFEST.json` nedostaje, a u `wal/` ili `sst/` postoji fajl sa konačnim imenom | 3 | `LAYOUT_INCOMPLETE` | `lsm/MANIFEST.json: missing` i prvi nađeni relativni fajl | Boki |
 | Referencirana SSTable nedostaje | 4 | `REFERENCED_FILE_MISSING` | `lsm/sst/sst-<id>.sst`, `tableId` | specifikacija (SST-006) |
@@ -423,7 +424,7 @@ Nepodržana verzija formata (§21.4) nema zasebno ime: ide pod kategoriju svog f
 2. **Korak 4** (`validateTables`): `manifest.ValidateReferences` sa validatorom koji putanju vraća na stavku manifesta po imenu fajla i otvara tabelu kroz `Engine.openTable` (strimovana validacija, `CLAUDE.md` §10-D11). Za poređenje sa stavkom (`MANIFEST_TABLE_MISMATCH`) vraća metapodatke koje prijavljuje sama tabela. Otvorene tabele čuvaju se rastuće po `tableId` za korak 14. Dok on ne postoji, zatvaraju se na kraju `Recover`, a uvek na grešci i na otkazanom `ctx`. Bez otvarača (`openTableUnavailable` → `errTableOpenerUnavailable`) prva referencirana tabela daje `FAILED INTERNAL_ERROR` sa porukom `lsm/sst/<file>: tableId <n>: no SSTable validator configured`. Validacija se nikad ne preskače. Prazan manifest ne zove otvarač. Do kraja ovog koraka ništa se ne briše ni ne menja (`CLAUDE.md` §10-G2).
 3. **Korak 5** (`classifyFiles`) samo čita. `manifest.Classify` deli `sst/` i `tmp/` na referencirane, privremene, orphan i neprepoznate. Kandidati WAL-a su konačna imena iz `wal/`, numerički rastuće, a njihovim bajtovima se još ne veruje. Sledeći `walSegmentId` je `wal.NextSegmentID`, a sledeći `tableId` je `Classify.NextTableID` (= `max(manifest.nextTableId, 1 + najveći ID u sst/ ili tmp/)`). Oba se računaju pre ijednog brisanja. Iscrpljen `tableId` daje `RANGE_EXHAUSTED` sa porukom `tableId exhausted: lsm/<dir>/<ime>` (fajl sa ID-jem 2^63−1), iscrpljen `walSegmentId` daje `RANGE_EXHAUSTED` sa porukom `walSegmentId exhausted`. Neprepoznata imena iz `sst/`, `tmp/` i `wal/` idu u log `recovery.file.unrecognized`.
 4. **Korak 6** (`removeUnreferenced`) briše samo `Temporary` (`tmp/`) i `Orphan` (`sst/`) kroz `fsio.Remove`. `temporaryFilesRemoved` i `orphanFilesRemoved` rastu posle svakog uspešnog brisanja. Zatim se `SyncDir` radi nad svakim direktorijumom iz kog je nešto obrisano. Nijedan WAL segment i nijedno neprepoznato ime se ne dira. Pad usred brisanja je bezbedan: sledeće pokretanje klasifikuje isti manifest i dolazi do istog rasporeda. Posle potpuno završenog koraka 6 sledeće pokretanje računa ID-jeve samo iz onoga što je ostalo: ID koji je postojao samo u obrisanom privremenom fajlu sme biti ponovo dodeljen, jer nikad nije objavljen i ne postoji fajl sa njim (formula §16.1 i §18.3).
-5. **Posle koraka 6**, dok koraci 7–15 ne postoje, `Recover` vraća grešku koja omotava `errNotImplemented`. Lifecycle ostaje `RECOVERING`, nikad `READY`. Nova ili delimično inicijalizovana baza je korake 4–6 već uradila u `initializeVolume`, pa se oni preskaču.
+5. Nova ili delimično inicijalizovana baza je korake 4–6 već uradila u `initializeVolume`, pa se samo oni preskaču. Koraci 7–11 se izvršavaju na svakom pokretanju (odeljak ispod).
 
 Testovi (`recover_test.go`):
 - `TestRecoverValidatesBeforeCleanup`: svaka greška ostavlja volumen bajt po bajt netaknut.
@@ -437,12 +438,48 @@ Testovi (`recover_test.go`):
 
 I/O greška pri brisanju u koraku 6 nije ubrizgana testom, jer `fsio.Remove` na tom mestu nema failpoint. Mapiranje u `STORAGE_IO` pokriva `TestFatalStatusFromError`.
 
+**Oporavak, koraci 7–11** (§21.1–§21.3, §16.4, §6; `recover.go`; vlasnik: Boki). Isti obrazac kao koraci 1–6: `ctx` samo pre svakog koraka, svaka greška ide jednom u `FAILED` sa kategorijom. Koraci 7–11 se izvršavaju na **svakom** pokretanju, i na novoj ili delimično inicijalizovanoj bazi. Tamo vide samo prazan segment koji je init upravo napravio: ništa se ne odseca, ništa ne replay-uje, `nextSequence` je 1. Posle pada na nekom hook-u u tom stanju sledeće pokretanje vidi postojeću bazu sa praznim segmentom, što koraci 8 i 13 već obrađuju.
+
+1. **Korak 7** (`orderSegments`) sam čita `wal/` (`walCandidates`, ista funkcija kao u koraku 5). Ne oslanja se na korak 5, jer ga nova baza preskače. Uzima samo imena `wal-<20 cifara>.log` i sortira ih po numeričkom ID-ju, nikad po redosledu `ReadDir` ni vremenu izmene (`CLAUDE.md` §10-B14).
+2. **Korak 8** (`validateSegments`) skenira svaki segment rastuće po ID-ju sa `wal.ScanSegment(path, nil)`, bez primene ijednog zapisa (§21.2 korak 8). Za svaki segment, ovim redom:
+   - `CORRUPT` → `ScanResult.Corruption()` sa kategorijom skenera, ID-jem segmenta i offsetom;
+   - `TORN_TAIL` u segmentu koji nije poslednji → `WAL_FRAME` na offsetu nepotpunog okvira (pravilo ispod);
+   - neprazan segment čiji prvi `sequence` nije veći od najvećeg `sequence` svih ranijih segmenata → `wal.NewCorruption(id, 24, WAL_SEQUENCE_ORDER, …)`. Prazan segment ne pomera granicu (`FORMAT.md`).
+   Zapisi se ne sortiraju i ne primenjuju (WAL-007). Svi segmenti se validiraju pre nego što korak 9 sme da odseče išta.
+3. **Pravilo: nepotpun kraj samo u segmentu sa najvećim ID-jem** (odluka Boki, 2026-10-26). §16.4 i §21.1 korak 9 dozvoljavaju odsecanje samo „nepotpunog završnog okvira na fizičkom EOF-u“, a §16.4 zabranjuje preskakanje bajtova posle „nepotpunog unutrašnjeg okvira“. Važeći tok ne ostavlja nepotpun kraj iza koga postoji noviji segment:
+   - dopisivanje i rotacija se međusobno isključuju pod `engineLock`, pa nov segment ne nastaje dok je okvir u starom nedovršen;
+   - posle I/O greške na putu upisa mehanizam je `FAILED` i ne rotira;
+   - oporavak odseca kraj (korak 9) pre nego što napravi nov segment (korak 12).
+   Zato je takav okvir unutrašnji: `FAILED WAL_FRAME`, ID segmenta, offset `ValidEnd`, razlog `incomplete frame before the last segment`, i ništa se ne odseca.
+4. **Korak 9** (`truncateTail`) radi samo ako je poslednji segment `TORN_TAIL`. Tada `wal.TruncateTail` seče tačno do početka nepotpunog okvira i radi `Sync`. Odbija rezultat skeniranja koji ne odgovara fajlu. `walTornTailsTruncated` raste posle uspeha, a log je `recovery.wal.tail.truncated` (segment, offset, broj uklonjenih bajtova). Ponovljen oporavak vidi segment kao `VALID` i ne seče ništa (`CLAUDE.md` §10-B13). Zatim se **uvek** dostiže `recovery.after-wal-tail-truncate`, i kad nije bilo šta da se odseče (pretpostavka, `CLAUDE.md` §11, pitanje 3).
+5. **Korak 10** (`replaySegments`): drugo skeniranje, samo segmenata sa `LastSequence > flushedThroughSequence`. Svaki okvir sa `sequence > flushedThroughSequence` ide redom u jednu privatnu `memtable.New(1)`. `Apply` čuva najveći `sequence` po ključu i kopira bajtove, a vrsta se prenosi iz okvira, pa tombstone i prazna vrednost ostaju različiti (I8, `CLAUDE.md` §10-B15).
+   - Drugo skeniranje mora videti segment tačno kakav je bio posle koraka 8 i 9 (`VALID`, isti broj zapisa, poslednji `sequence` i veličina); inače `INTERNAL_ERROR` i ništa se ne koristi.
+   - Dva prolaza zato što §21.2 korak 8 traži validaciju pre primene, a odsecanje (9) dolazi pre replay-a. Cena je jedno dodatno čitanje WAL-a pri pokretanju.
+   - Ako je primenjen bar jedan zapis, tabela se zamrzava i postaje oporavljena nepromenljiva generacija 1. Štite je segmenti iz kojih su zapisi došli, sa ulogom `IMMUTABLE` i opsegom celog segmenta (posle koraka 15 to su `FlushInput.WALSegments`). Inače nepromenljive nema (`CLAUDE.md` §10-G6).
+   - `walRecordsReplayed` broji svaki primenjeni okvir, i pregažen, tek kad su svi segmenti pročitani.
+   - Ništa se ne dopisuje u WAL i ne dodeljuju se novi brojevi.
+6. **Korak 11** (`computeNextSequence`): `nextSequence = max(flushedThroughSequence, najveći LastSequence svih segmenata) + 1`. Ulazi svaki važeći okvir, i pregažen i pokriven tabelom (`CLAUDE.md` §10-G5). Odsečen nepotpun okvir ne ulazi, pa se njegov broj sme ponovo dodeliti (§6, broj 48 u §21.2). Pre `+1` provera `== 2^63−1`: tada se postavlja `sequenceExhausted`, objavljuje snimak sa `nextSequence: null`, i stanje je `FAILED RANGE_EXHAUSTED` (`mutationSequence exhausted`). `lastDurableSequence` dobija istu najveću vrednost. Polja mehanizma (`nextSequence`, `walSegments`, pogled) postavlja tek korak 12/15.
+7. **`recovery.after-wal-replay.before-ready` na kraju koraka 11**, na svakom pokretanju. §26.2: „važeći WAL sufiks rekonstruisan je samo u nestalnom stanju“. Koraci 10 i 11 su cela rekonstrukcija u memoriji (oporavljena MemTable i redni broj), a korak 12 (nov WAL segment: rename i sync) je prva trajna promena posle replay-a. Hook zato ide na poslednju tačku pre koraka 12, pa pad na njemu ostavlja disk kakav je bio posle koraka 9.
+8. **Posle koraka 11**, dok koraci 12–15 ne postoje, `Recover` vraća grešku koja omotava `errNotImplemented`. Lifecycle ostaje `RECOVERING`, nikad `READY`.
+
+Testovi (`recover_wal_test.go`):
+- `TestRecoverWorkedExample`: §21.2, 41–47 i nepotpun 48 → odsečeno do početka 48, replay 7, `nextSequence` 48.
+- `TestRecoverCorruptLastFrameNotTruncated`: i oštećen srednji segment uz nepotpun kraj poslednjeg.
+- `TestRecoverReplaysSegmentsByID`: WAL-007 važeći skup.
+- `TestRecoverSequenceOrderAcrossSegments`.
+- `TestRecoverTornTailOnlyInLastSegment`.
+- `TestRecoverOverwrittenAndKinds`.
+- `TestRecoverRepeatedAfterTruncateIsStable`.
+- `TestRecoverSequenceExhausted`.
+- `TestRecoverWALHooks`: oba hook-a tačno jednom po pokretanju i `CRASH` na svakom.
+- `TestRecoverWALCrashAfterEachStepIsIdempotent`: pad posle koraka 7–11.
+
 **Polazne odluke (Boki):**
 - **Flush oporavljene MemTable:** stavlja se u red za flush odmah posle `READY` (§21.3). Dok ne bude objavljen, aktivna MemTable prima upise po običnom pravilu backpressure-a (jedna nepromenljiva).
 - **Javni saobraćaj u `FAILED`:** svaki javni zahtev dobija `503 NODE_NOT_READY`, i čitanja; samo zahtev koji je naleteo na I/O grešku dobija `500 STORAGE_IO` (§9.3, §37; sa Fićom).
 - **Zauzet `LOCK`:** drugi proces ne dira nijedan fajl, ne postaje spreman, piše `engine.lock.held` i izlazi sa 1. §14.1 dozvoljava prekid pokretanja; to je jedini uzrok iz §21.4 bez živog procesa u `FAILED` (`CLAUDE.md` §10-G8, G12).
 - **Brave i životni vek čitalaca:** osnova §13.1; `GET` i `SCAN` drže `engineLock.RLock` od preuzimanja pogleda do kraja čitanja, i kroz `PAUSE` na `scan.after-snapshot.before-merge`, bez kopije i brojanja referenci; pogled važi samo dok se drži ta brava (sa Dimijem).
-- **`recovery.after-wal-tail-truncate`:** dostiže se uvek kad korak 9 završi, i kad nije bilo šta da se odseče, pa bootstrap `CRASH` na njemu ruši svako pokretanje bez obzira na nepotpun kraj i redosled hook-ova (WAL-008, MDL-002). Pretpostavka dok asistent ne odgovori (`CLAUDE.md` §11, pitanje 3; sa Fićom).
+- **`recovery.after-wal-tail-truncate`:** dostiže se uvek kad korak 9 završi, i kad nije bilo šta da se odseče, i na novoj bazi, pa bootstrap `CRASH` na njemu ruši svako pokretanje bez obzira na nepotpun kraj i redosled hook-ova (WAL-008, MDL-002). Pretpostavka dok asistent ne odgovori (`CLAUDE.md` §11, pitanje 3; sa Fićom). Isto važi za `recovery.after-wal-replay.before-ready` (kraj koraka 11) i `recovery.after-manifest-load` (posle koraka 3): sva tri se dostižu tačno jednom po pokretanju (`TestRecoverWALHooks`, `TestRecoverReachesManifestLoadHookOnce`).
 
 ## Odstupanja od preporuka
 
