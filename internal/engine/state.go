@@ -1,10 +1,9 @@
 // Owner: Boki.
 //
-// state.go holds the status snapshot the engine publishes (spec §24) and
-// the names of its states (§22). The admin API serves it as
-// GET /admin/v1/storage/status and builds GET /admin/v1/status from the
-// same snapshot. Only the types and the Status signature are proposed so
-// far; publishing the snapshot comes with task 3.
+// state.go holds the status snapshot the engine publishes (spec §24), the
+// names of its states (§22) and the one function that changes the state
+// (transition). The admin API serves the snapshot as
+// GET /admin/v1/storage/status and builds GET /admin/v1/status from it.
 //
 // JSON names are exactly those of §24 and are never renamed (CLAUDE.md
 // §2). No field is omitempty (CLAUDE.md §10-I3), fields that §24 allows
@@ -12,6 +11,14 @@
 // slice with make([]T, 0), so an empty array is [] and never null (I4).
 
 package engine
+
+import (
+	"errors"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"strings"
+)
 
 // Engine modes (spec §22, §24). SERVING and BACKPRESSURED are both
 // lifecycle READY.
@@ -177,5 +184,288 @@ type MaintenanceStatus struct {
 // reports the lifecycle Recover left: READY, FAILED, or RECOVERING after a
 // cancelled ctx.
 func (e *Engine) Status() Status {
-	panic("engine: Status not implemented (task 3)")
+	return *e.status.Load()
+}
+
+// Codes of lastFatalError for a failure that is neither a *FatalError nor
+// a categorized error (DESIGN.md, "Oporavak i politika oštećenja"): the
+// PI §18.7 codes, not new category names.
+const (
+	codeStorageIO     = "STORAGE_IO"
+	codeInternalError = "INTERNAL_ERROR"
+)
+
+// transition is the engine's only state change (§22, DESIGN.md lock rule
+// 6). Allowed: RECOVERING→SERVING, SERVING⇄BACKPRESSURED and any mode
+// except FAILED→FAILED. Staying in the same mode is accepted without
+// effect, except in FAILED: nothing leaves FAILED and a second failure
+// keeps the first lastFatalError. It reports whether the engine is now in
+// mode to through this or an earlier call.
+//
+// On a change it closes writerWake, so every waiting writer rechecks
+// (CLAUDE.md §10-C5); entering FAILED sets lastFatalError from cause and
+// leaves the channel closed, any other change installs a fresh one. It
+// publishes a copy of the last snapshot with the new state fields and
+// reads nothing guarded by engineLock, so it works the same from a
+// goroutine that holds engineLock and from one that does not (the
+// maintenance worker). It takes stateMu itself; the log event is written
+// after stateMu is released.
+func (e *Engine) transition(to string, cause error) bool {
+	var fatal FatalErrorStatus
+	if to == EngineModeFailed {
+		fatal = fatalStatus(e.cfg.DataDir, cause)
+	}
+	e.stateMu.Lock()
+	from := e.engineMode
+	if !transitionAllowed(from, to) {
+		e.stateMu.Unlock()
+		return false
+	}
+	if from == to {
+		e.stateMu.Unlock()
+		return true
+	}
+	e.engineMode = to
+	close(e.writerWake)
+	if to == EngineModeFailed {
+		e.lastFatalError = &fatal
+	} else {
+		e.writerWake = make(chan struct{})
+	}
+	st := *e.status.Load()
+	e.setStateFields(&st)
+	e.status.Store(&st)
+	e.stateMu.Unlock()
+
+	e.logTransition(from, to, fatal, cause)
+	return true
+}
+
+func transitionAllowed(from, to string) bool {
+	switch {
+	case from == EngineModeFailed:
+		return false
+	case to == EngineModeFailed, from == to:
+		return true
+	}
+	return from == EngineModeRecovering && to == EngineModeServing ||
+		from == EngineModeServing && to == EngineModeBackpressured ||
+		from == EngineModeBackpressured && to == EngineModeServing
+}
+
+func lifecycleOf(mode string) string {
+	switch mode {
+	case EngineModeServing, EngineModeBackpressured:
+		return LifecycleReady
+	case EngineModeFailed:
+		return LifecycleFailed
+	}
+	return LifecycleRecovering
+}
+
+// setStateFields copies the fields guarded by stateMu into st. The caller
+// holds stateMu. lastFatalError is never changed once set, so the pointer
+// is shared.
+func (e *Engine) setStateFields(st *Status) {
+	st.Lifecycle = lifecycleOf(e.engineMode)
+	st.EngineMode = e.engineMode
+	st.WriteBackpressure = e.engineMode == EngineModeBackpressured
+	st.LastFatalError = e.lastFatalError
+}
+
+// logTransition writes the stable event of one mode change (CLAUDE.md
+// §10-C6, I15). The full cause goes only here, never into the status.
+func (e *Engine) logTransition(from, to string, fatal FatalErrorStatus, cause error) {
+	attrs := []any{"lifecycle", lifecycleOf(to), "engineMode", to, "previousEngineMode", from}
+	switch {
+	case to == EngineModeFailed:
+		attrs = append(attrs, "code", fatal.Code, "category", fatal.Code, "message", fatal.Message)
+		if cause != nil {
+			attrs = append(attrs, "error", cause.Error())
+		}
+		e.cfg.Logger.Error("engine.failed", attrs...)
+	case to == EngineModeBackpressured:
+		e.cfg.Logger.Warn("engine.backpressure.entered", attrs...)
+	case from == EngineModeBackpressured:
+		e.cfg.Logger.Info("engine.backpressure.exited", attrs...)
+	default:
+		e.cfg.Logger.Info("engine.lifecycle.changed", attrs...)
+	}
+}
+
+// fatalStatus turns the cause of FAILED into lastFatalError. The code is,
+// in this order: the Code of a *FatalError, the Category() of a
+// categorized error (wal, manifest, sstable), STORAGE_IO for an error with
+// StorageIO(), INTERNAL_ERROR otherwise (also for nil). The message of a
+// *FatalError is kept; otherwise it never carries the text of an fs or os
+// error, which holds absolute paths (CLAUDE.md §10-A15, G13): it names the
+// operation and the path relative to dataDir instead. Any other text has
+// dataDir replaced by ".".
+func fatalStatus(dataDir string, err error) FatalErrorStatus {
+	if err == nil {
+		return FatalErrorStatus{Code: codeInternalError, Message: "unknown fatal error"}
+	}
+	var fatal *FatalError
+	if errors.As(err, &fatal) {
+		return FatalErrorStatus{Code: fatal.Code, Message: fatal.Message}
+	}
+	st := FatalErrorStatus{Code: codeInternalError, Message: safeMessage(dataDir, err)}
+	var category categorized
+	var storage interface{ StorageIO() bool }
+	switch {
+	case errors.As(err, &category) && category.Category() != "":
+		st.Code = category.Category()
+	case errors.As(err, &storage) && storage.StorageIO():
+		st.Code = codeStorageIO
+	}
+	return st
+}
+
+func safeMessage(dataDir string, err error) string {
+	var link *os.LinkError
+	var path *fs.PathError
+	var syscall *os.SyscallError
+	switch {
+	case errors.As(err, &link):
+		return relativePath(dataDir, link.Old) + " -> " + relativePath(dataDir, link.New) + ": " + link.Op + " failed"
+	case errors.As(err, &path):
+		return relativePath(dataDir, path.Path) + ": " + path.Op + " failed"
+	case errors.As(err, &syscall):
+		return syscall.Syscall + " failed"
+	}
+	return strings.ReplaceAll(err.Error(), dataDir, ".")
+}
+
+// relativePath is path relative to dataDir with forward slashes, or only
+// its last element when it lies outside dataDir.
+func relativePath(dataDir, path string) string {
+	rel, err := filepath.Rel(dataDir, path)
+	if err != nil || !filepath.IsLocal(rel) {
+		return filepath.Base(path)
+	}
+	return filepath.ToSlash(rel)
+}
+
+// publishStatusLocked builds a full snapshot and publishes it. The caller
+// holds engineLock for writing, or the engine is not shared yet (New,
+// Recover). The engine part is read under that lock; stateMu is taken only
+// to add the state fields and Store, so this publication and a concurrent
+// transition (which copies the last snapshot) are ordered by stateMu and
+// the last stored snapshot always carries the current state.
+func (e *Engine) publishStatusLocked() {
+	st := Status{
+		NodeID:               e.cfg.NodeID,
+		BackpressuredWriters: e.backpressuredWriters,
+		WALSegments:          make([]WALSegmentStatus, 0, len(e.walSegments)),
+		SSTables:             make([]SSTableStatus, 0),
+		Maintenance:          cloneMaintenanceStatus(e.maintenanceStatus),
+	}
+	if !e.sequenceExhausted {
+		next := e.nextSequence
+		st.NextSequence = &next
+	}
+	if v := e.view; v != nil {
+		st.LastAcceptedSequence = v.maxSequence()
+		if v.active != nil {
+			st.ActiveMemtable = ActiveMemtableStatus{
+				MemtableGeneration: v.active.MemtableGeneration(),
+				EntryCount:         v.active.EntryCount(),
+				LogicalBytes:       v.active.LogicalBytes(),
+				RotationRequired:   e.rotationRequiredLocked(),
+			}
+			st.ActiveMemtable.MinSequence, st.ActiveMemtable.MaxSequence = sequencePointers(v.active.SequenceRange())
+		}
+		if imm := v.immutable; imm != nil {
+			minSequence, maxSequence, _ := imm.SequenceRange()
+			st.ImmutableMemtable = &ImmutableMemtableStatus{
+				MemtableGeneration: imm.MemtableGeneration(),
+				EntryCount:         imm.EntryCount(),
+				LogicalBytes:       imm.LogicalBytes(),
+				MinSequence:        minSequence,
+				MaxSequence:        maxSequence,
+				WalSegmentIDs:      make([]int64, 0, 1),
+			}
+			for _, s := range e.walSegments {
+				if s.role == WALRoleImmutable {
+					st.ImmutableMemtable.WalSegmentIDs = append(st.ImmutableMemtable.WalSegmentIDs, s.walSegmentID)
+				}
+			}
+		}
+		st.Manifest = ManifestStatus{
+			ManifestGeneration:     v.manifest.ManifestGeneration,
+			NextTableID:            v.manifest.NextTableID,
+			FlushedThroughSequence: v.manifest.FlushedThroughSequence,
+			SSTableCount:           int64(len(v.manifest.SSTables)),
+		}
+		for _, t := range v.manifest.SSTables {
+			st.SSTables = append(st.SSTables, SSTableStatus{
+				TableID: t.TableID, File: t.File, MinKey: t.MinKey, MaxKey: t.MaxKey,
+				MinSequence: t.MinSequence, MaxSequence: t.MaxSequence, EntryCount: t.EntryCount, SizeBytes: t.SizeBytes,
+			})
+		}
+	}
+	st.LastDurableSequence = max(e.lastDurableSequence, st.LastAcceptedSequence)
+	if e.wal != nil {
+		st.ActiveMemtable.WalSegmentID = e.wal.WalSegmentID()
+	}
+	for _, s := range e.walSegments {
+		ws := WALSegmentStatus{WalSegmentID: s.walSegmentID, Role: s.role, SizeBytes: s.sizeBytes}
+		ws.MinSequence, ws.MaxSequence = sequencePointers(s.minSequence, s.maxSequence, s.minSequence != 0)
+		if s.role == WALRoleActive && e.wal != nil && e.wal.WalSegmentID() == s.walSegmentID {
+			ws.MinSequence, ws.MaxSequence = sequencePointers(e.wal.SequenceRange())
+			ws.SizeBytes = e.wal.SizeBytes()
+		}
+		st.WALSegments = append(st.WALSegments, ws)
+	}
+
+	e.stateMu.Lock()
+	e.setStateFields(&st)
+	e.status.Store(&st)
+	e.stateMu.Unlock()
+}
+
+// sequencePointers turns a sequence range into the §24 pair, null when
+// the source is empty.
+func sequencePointers(minSequence, maxSequence int64, ok bool) (*int64, *int64) {
+	if !ok {
+		return nil, nil
+	}
+	return &minSequence, &maxSequence
+}
+
+func idleMaintenanceStatus() MaintenanceStatus {
+	return MaintenanceStatus{Operation: MaintenanceOperationNone, Phase: PhaseIdle, InputTableIDs: make([]int64, 0)}
+}
+
+// cloneMaintenanceStatus copies the slice and the pointer, so a snapshot
+// never shares them with the controller; nil InputTableIDs becomes [].
+func cloneMaintenanceStatus(st MaintenanceStatus) MaintenanceStatus {
+	st.InputTableIDs = append(make([]int64, 0, len(st.InputTableIDs)), st.InputTableIDs...)
+	if st.TargetSequence != nil {
+		target := *st.TargetSequence
+		st.TargetSequence = &target
+	}
+	return st
+}
+
+// writerWakeLocked returns the channel a writer waits on under
+// backpressure and the current engineMode, read together. The caller holds
+// engineLock for writing; it takes stateMu itself. A writer waits only
+// while the mode is BACKPRESSURED: it takes this channel, increments
+// backpressuredWriters, releases engineLock, selects on the channel and
+// ctx.Done(), takes engineLock again on every exit, decrements the count
+// and rechecks FAILED, the deadline and backpressure (CLAUDE.md §10-C5).
+// The channel is closed by every mode change and stays closed in FAILED.
+func (e *Engine) writerWakeLocked() (wake <-chan struct{}, mode string) {
+	e.stateMu.Lock()
+	defer e.stateMu.Unlock()
+	return e.writerWake, e.engineMode
+}
+
+// rotationRequiredLocked reports activeMemtable.rotationRequired: the
+// active MemTable reached the threshold (§10, CLAUDE.md §10-C3). The
+// caller holds engineLock, read or write.
+func (e *Engine) rotationRequiredLocked() bool {
+	v := e.view
+	return v != nil && v.active != nil && v.active.LogicalBytes() >= e.cfg.MemtableMaxBytes
 }

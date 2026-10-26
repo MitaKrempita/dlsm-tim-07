@@ -1,19 +1,24 @@
 // Owner: Boki.
 //
 // state_test.go checks the JSON shape of Status against the example of
-// spec §24: names, nesting, nulls and empty arrays. It fills Status by
-// hand; publishing a real snapshot is task 3. protocolVersion and stats
-// are added by the admin layer, so the comparison leaves them out.
+// spec §24: names, nesting, nulls and empty arrays. The first two tests
+// fill Status by hand; TestNewStatusShape reads the snapshot New publishes.
+// protocolVersion and stats are added by the admin layer, so the
+// comparison leaves them out.
 
 package engine_test
 
 import (
 	"encoding/json"
+	"io"
+	"log/slog"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
 
 	"dlsm/internal/engine"
+	"dlsm/internal/stats"
 )
 
 // specStorageStatus is the GET /admin/v1/storage/status example of §24,
@@ -251,5 +256,49 @@ func TestStatusJSONNulls(t *testing.T) {
 	}
 	if !reflect.DeepEqual(m["immutableMemtable"], any(wantImm)) {
 		t.Errorf("immutableMemtable = %v, want %v", m["immutableMemtable"], wantImm)
+	}
+}
+
+// TestNewStatusShape: the snapshot New publishes before recovery is
+// RECOVERING with nextSequence 0 (not yet known, CLAUDE.md §11 question 4,
+// never null, which means exhaustion), zero objects, [] arrays and null
+// where §24 allows it.
+func TestNewStatusShape(t *testing.T) {
+	e, err := engine.New(engine.Config{
+		DataDir:          filepath.Join(t.TempDir(), "data"),
+		NodeID:           "standalone",
+		MemtableMaxBytes: engine.DefaultMemtableMaxBytes,
+		Stats:            stats.New(),
+		Logger:           slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer e.Close()
+	data, err := json.Marshal(e.Status())
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := string(data)
+	for _, want := range []string{
+		`"nodeId":"standalone"`,
+		`"lifecycle":"RECOVERING"`,
+		`"engineMode":"RECOVERING"`,
+		`"writeBackpressure":false`,
+		`"backpressuredWriters":0`,
+		`"lastFatalError":null`,
+		`"nextSequence":0`,
+		`"lastAcceptedSequence":0`,
+		`"lastDurableSequence":0`,
+		`"activeMemtable":{"generation":0,"walSegmentId":0,"entryCount":0,"logicalBytes":0,"minSequence":null,"maxSequence":null,"rotationRequired":false}`,
+		`"immutableMemtable":null`,
+		`"walSegments":[]`,
+		`"manifest":{"generation":0,"nextTableId":0,"flushedThroughSequence":0,"sstableCount":0}`,
+		`"sstables":[]`,
+		`"maintenance":{"operation":"NONE","phase":"IDLE","targetSequence":null,"inputTableIds":[],"autoCompactionQueued":false,"lastError":""}`,
+	} {
+		if !strings.Contains(s, want) {
+			t.Errorf("missing %s in\n%s", want, s)
+		}
 	}
 }
