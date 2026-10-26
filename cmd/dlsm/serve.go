@@ -325,8 +325,8 @@ wait:
 			break wait
 		case r := <-opened:
 			openPending = false
-			if !s.engineOpened(r) {
-				code, reason = exitFail, "engine refused to open"
+			var stop bool
+			if stop, code, reason = s.afterOpen(ctx, r); stop {
 				break wait
 			}
 		}
@@ -361,6 +361,25 @@ wait:
 	}
 	s.log.Info("serve.stopped", "exitCode", code)
 	return code
+}
+
+// afterOpen handles the factory result while serve waits and reports
+// whether serve must stop, with the exit code and reason. When the stop was
+// already requested, both select cases were ready and either may have been
+// chosen: the stop wins, so an error the cancellation caused is not
+// engine.open.failed and the exit stays 0 (spec §3). An engine that did
+// open is kept, so the shutdown closes it.
+func (s *server) afterOpen(ctx context.Context, r openResult) (stop bool, code int, reason string) {
+	if ctx.Err() != nil {
+		if r.err == nil && r.engine != nil {
+			s.holder.set(r.engine)
+		}
+		return true, exitOK, context.Cause(ctx).Error()
+	}
+	if !s.engineOpened(r) {
+		return true, exitFail, "engine refused to open"
+	}
+	return false, exitOK, ""
 }
 
 // engineOpened publishes the factory result. It returns false when the

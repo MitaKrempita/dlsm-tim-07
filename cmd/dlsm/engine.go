@@ -71,22 +71,25 @@ type Engine interface {
 // may then abandon recovery, and nothing durable depends on it finishing.
 type EngineFactory func(ctx context.Context, cfg EngineConfig) (Engine, error)
 
-// errEngineUnavailable means the build has no engine constructor yet.
+// errEngineUnavailable is returned by a factory without an engine; serve
+// then stays in RECOVERING with health, status and failpoints working. Only
+// the platform tests use it: openEngine never returns it.
 var errEngineUnavailable = errors.New("the storage engine is not implemented in this build")
 
-// openEngine is the production factory. Once engine.New works, its body is
-// (Boki) engine.New(engine.Config{DataDir, NodeID, MemtableMaxBytes, Stats,
-// Logger} from cfg), then Recover(ctx) with three outcomes:
+// openEngine is the production factory (body: Boki). It builds the engine
+// with engine.New from cfg, runs Recover(ctx) and maps the outcomes:
 //
-//   - an error matching engine.ErrLockHeld: return it, serve exits 1;
-//   - a *engine.FatalError: return the adapter and a nil error, the process
-//     stays alive in FAILED;
-//   - anything else, a nil error included: return the adapter.
+//   - *engine.ConfigError from New, or an error matching engine.ErrLockHeld:
+//     return it; nothing was touched and serve exits 1;
+//   - nil, a *engine.FatalError, or any error once ctx is done: return the
+//     adapter and a nil error, so the process stays alive READY or FAILED,
+//     or serve closes the engine it is stopping;
+//   - anything else is an unknown outcome and is returned as an error.
 //
-// The adapter is newEngineAdapter(e, m), where m is the *engine.Maintenance
-// of that instance; the engine has to expose it through an accessor Boki
-// names. Until then the body stays as it is, because engine.New returns
-// "not implemented" and serve would exit 1 instead of staying in RECOVERING.
+// The adapter is newEngineAdapter(e, e.Maintenance()). Recover creates the
+// maintenance controller right before READY, so it is read only after
+// Recover returns and is nil in FAILED or when recovery was abandoned; the
+// admin API calls Flush and Compact only in READY.
 func openEngine(ctx context.Context, cfg EngineConfig) (Engine, error) {
 	e, err := engine.New(engine.Config{
 		DataDir: cfg.DataDir, NodeID: cfg.NodeID, MemtableMaxBytes: cfg.MemtableMaxBytes,
