@@ -7,6 +7,10 @@
 // interfaces of internal/httpapi. The seam is a proposal waiting for
 // Boki's agreement (DESIGN.md, "cmd/dlsm").
 //
+// The types of the engine and of httpapi are translated by engineAdapter
+// (engine_adapter.go), which wraps *engine.Engine and the instance's
+// *engine.Maintenance; no shared package holds them.
+//
 // Until internal/engine has a constructor, openEngine reports
 // errEngineUnavailable and the process stays in RECOVERING: the admin
 // port answers (health, status, failpoints), the public port answers 503
@@ -69,9 +73,19 @@ type EngineFactory func(ctx context.Context, cfg EngineConfig) (Engine, error)
 // errEngineUnavailable means the build has no engine constructor yet.
 var errEngineUnavailable = errors.New("the storage engine is not implemented in this build")
 
-// openEngine is the production factory. Replace its body with a call to
-// the internal/engine constructor (and, if needed, a small adapter) once
-// it exists.
+// openEngine is the production factory. Once engine.New works, its body is
+// (Boki) engine.New(engine.Config{DataDir, NodeID, MemtableMaxBytes, Stats,
+// Logger} from cfg), then Recover(ctx) with three outcomes:
+//
+//   - an error matching engine.ErrLockHeld: return it, serve exits 1;
+//   - a *engine.FatalError: return the adapter and a nil error, the process
+//     stays alive in FAILED;
+//   - anything else, a nil error included: return the adapter.
+//
+// The adapter is newEngineAdapter(e, m), where m is the *engine.Maintenance
+// of that instance; the engine has to expose it through an accessor Boki
+// names. Until then the body stays as it is, because engine.New returns
+// "not implemented" and serve would exit 1 instead of staying in RECOVERING.
 func openEngine(context.Context, EngineConfig) (Engine, error) {
 	return nil, errEngineUnavailable
 }
