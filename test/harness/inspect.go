@@ -12,6 +12,9 @@ import (
 	"time"
 )
 
+// InspectResult is one run of "dlsm inspect": the arguments, the raw exit
+// code (-1 when the process did not exit by itself) and both streams. It is
+// also the content of the saved artifact.
 type InspectResult struct {
 	Arguments []string `json:"arguments"`
 	ExitCode  int      `json:"exitCode"`

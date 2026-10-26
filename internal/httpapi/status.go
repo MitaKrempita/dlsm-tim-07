@@ -176,7 +176,12 @@ type SSTableStatus struct {
 
 // MaintenanceStatus is the maintenance object. TargetSequence is non-null
 // only for a flush; InputTableIDs is non-empty only for a compaction after
-// selection (§24).
+// selection (§24). AutoCompactionQueued and LastError are additional fields
+// that §24 allows (CLAUDE.md §10-F6; Mita, DESIGN.md "Objavljivanje pri
+// flush-u i compaction-u"): the first is true while an automatic compaction
+// waits in the queue, the second is the reason of the last failed
+// maintenance attempt, "" when there is none. Neither has omitempty
+// (CLAUDE.md §10-I3), so the JSON always shows false and "".
 type MaintenanceStatus struct {
 	Operation            string  `json:"operation"`
 	Phase                string  `json:"phase"`
