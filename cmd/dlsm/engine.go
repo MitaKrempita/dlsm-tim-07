@@ -88,8 +88,8 @@ var errEngineUnavailable = errors.New("the storage engine is not implemented in 
 //
 // The adapter is newEngineAdapter(e, e.Maintenance()). Recover creates the
 // maintenance controller right before READY, so it is read only after
-// Recover returns and is nil in FAILED or when recovery was abandoned; the
-// admin API calls Flush and Compact only in READY.
+// Recover returns and is nil when Recover did not reach READY (FAILED or
+// abandoned); the admin API calls Flush and Compact only in READY.
 func openEngine(ctx context.Context, cfg EngineConfig) (Engine, error) {
 	e, err := engine.New(engine.Config{
 		DataDir: cfg.DataDir, NodeID: cfg.NodeID, MemtableMaxBytes: cfg.MemtableMaxBytes,

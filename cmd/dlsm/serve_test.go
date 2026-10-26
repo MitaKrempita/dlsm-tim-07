@@ -445,8 +445,9 @@ func TestServeExitsOneWhenTheEngineRefusesToOpen(t *testing.T) {
 }
 
 // A factory result that arrives once the stop was requested may win the
-// select over ctx.Done(); it must not turn the orderly stop into exit 1
-// (spec §3), and an engine that did open must still be closed. afterOpen is
+// select over ctx.Done(); a cancellation error must not turn the orderly
+// stop into exit 1 (spec §3), an engine that did open must still be
+// closed, and a real refusal keeps exit 1. afterOpen is
 // called directly, because in a running serve the order of the two ready
 // cases is not under the test's control.
 func TestAfterOpenDuringStopKeepsExitZero(t *testing.T) {
@@ -467,6 +468,15 @@ func TestAfterOpenDuringStopKeepsExitZero(t *testing.T) {
 	}
 	if s.holder.current() != nil {
 		t.Fatal("an engine is published although the factory returned none")
+	}
+
+	// A refusal that is not the cancellation keeps its exit 1 (LOCK held).
+	s, out = newServer()
+	if stop, code, _ := s.afterOpen(stopped, openResult{err: errors.New("LOCK is held")}); !stop || code != exitFail {
+		t.Fatalf("refused open during the stop: stop %v code %d, want true 1", stop, code)
+	}
+	if out.event(t, "engine.open.failed") == nil {
+		t.Fatalf("no engine.open.failed in %s", out.String())
 	}
 
 	s, _ = newServer()

@@ -366,11 +366,13 @@ wait:
 // afterOpen handles the factory result while serve waits and reports
 // whether serve must stop, with the exit code and reason. When the stop was
 // already requested, both select cases were ready and either may have been
-// chosen: the stop wins, so an error the cancellation caused is not
-// engine.open.failed and the exit stays 0 (spec §3). An engine that did
-// open is kept, so the shutdown closes it.
+// chosen: an engine, or an error the cancellation caused, is the orderly
+// stop (exit 0, spec §3, no engine.open.failed), and an engine that did
+// open is kept, so the shutdown closes it. Any other error, e.g. LOCK held
+// (CLAUDE.md §11), still exits 1.
 func (s *server) afterOpen(ctx context.Context, r openResult) (stop bool, code int, reason string) {
-	if ctx.Err() != nil {
+	canceled := errors.Is(r.err, context.Canceled) || errors.Is(r.err, context.DeadlineExceeded)
+	if ctx.Err() != nil && (r.err == nil || canceled) {
 		if r.err == nil && r.engine != nil {
 			s.holder.set(r.engine)
 		}
