@@ -1,3 +1,9 @@
+// Owner: Fića (written by Mita inside this package).
+//
+// maintenance.go translates the engine's maintenance types into those of
+// internal/httpapi (Flush, Compact, the maintenance object of the status).
+// engine_adapter.go uses it for the whole engine.
+
 package main
 
 import (
@@ -30,12 +36,15 @@ func (a maintenanceAdapter) Compact(ctx context.Context) (httpapi.CompactResult,
 	}, err
 }
 
+// maintenanceHTTPStatus copies the slice and the pointer, so the result never
+// aliases the engine's snapshot; a nil InputTableIDs becomes [] (CLAUDE.md
+// §10-I4).
 func maintenanceHTTPStatus(st engine.MaintenanceStatus) httpapi.MaintenanceStatus {
 	return httpapi.MaintenanceStatus{
 		Operation:            st.Operation,
 		Phase:                st.Phase,
-		TargetSequence:       st.TargetSequence,
-		InputTableIDs:        st.InputTableIDs,
+		TargetSequence:       copyInt64Ptr(st.TargetSequence),
+		InputTableIDs:        cloneInt64s(st.InputTableIDs),
 		AutoCompactionQueued: st.AutoCompactionQueued,
 		LastError:            st.LastError,
 	}
