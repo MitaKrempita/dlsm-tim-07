@@ -207,7 +207,10 @@ var crashRows = map[string]matrixRow{
 		Physical: "Čvor nikada ne prijavljuje spremnost tokom prekinutog pokretanja; sledeće pokretanje sme ponoviti klasifikaciju prema istom manifestu.",
 		Reach:    "nepotvrđenih zapisa nema; SIGKILL u mirovanju posle nepokrivenih PUT-ova, pa recovery-repeats startova sa bootstrap CRASH pravilom",
 		ops:      []string{opRestart},
-		recovery: with(commonRecoveryChecks, chkNoTornTail),
+		// The hook comes right after recovery step 3, before cleanup, replay
+		// and the new segment, and recoveryStep always leaves at least one
+		// unflushed PUT, so the final healthy start must replay it.
+		recovery: with(commonRecoveryChecks, chkReplayed, chkNoTornTail),
 		repeat:   []string{chkRecoveryNeverReady, chkRecoveryFilesUnchanged, chkRecoveryManifestUnchanged}},
 	"recovery.after-wal-tail-truncate": {Owner: "Boki", Agreement: agreeBoki,
 		Logical:  "Isti konačni model kao pri oporavku bez pada; nepotpuna mutacija ostaje odsutna.",
