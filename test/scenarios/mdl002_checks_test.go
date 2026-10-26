@@ -323,3 +323,42 @@ func TestCheckSSTTruncateTo(t *testing.T) {
 		}
 	}
 }
+
+func TestMaintenanceIdle(t *testing.T) {
+	seq := int64(5)
+	idle := func() *harness.StorageStatus {
+		return &harness.StorageStatus{
+			Lifecycle:      harness.LifecycleReady,
+			Maintenance:    &harness.MaintenanceStatus{Operation: "NONE", Phase: "IDLE"},
+			Manifest:       &harness.ManifestStatus{SSTableCount: 3},
+			ActiveMemtable: &harness.MemtableStatus{},
+			NextSequence:   &seq,
+		}
+	}
+	cases := []struct {
+		name   string
+		mutate func(*harness.StorageStatus)
+		want   bool
+	}{
+		{"idle", func(*harness.StorageStatus) {}, true},
+		{"automatic compaction queued", func(st *harness.StorageStatus) { st.Maintenance.AutoCompactionQueued = true }, false},
+		{"four tables", func(st *harness.StorageStatus) { st.Manifest.SSTableCount = 4 }, false},
+		{"operation running", func(st *harness.StorageStatus) { st.Maintenance.Operation = "COMPACTION" }, false},
+		{"immutable memtable", func(st *harness.StorageStatus) { st.ImmutableMemtable = &harness.ImmutableMemtableStatus{} }, false},
+		{"not ready", func(st *harness.StorageStatus) { st.Lifecycle = harness.LifecycleRecovering }, false},
+		{"no maintenance object", func(st *harness.StorageStatus) { st.Maintenance = nil }, false},
+	}
+	for _, c := range cases {
+		st := idle()
+		c.mutate(st)
+		got, state := maintenanceIdle(st)
+		if got != c.want {
+			t.Errorf("%s: idle = %v, want %v (%s)", c.name, got, c.want, state)
+		}
+	}
+	queued := idle()
+	queued.Maintenance.AutoCompactionQueued = true
+	if _, state := maintenanceIdle(queued); !strings.Contains(state, "autoCompactionQueued=true") {
+		t.Errorf("wait log hides the queued compaction: %q", state)
+	}
+}
