@@ -21,6 +21,11 @@ import (
 
 var _ MaintenanceHost = (*Engine)(nil)
 
+// errTableOpenerUnavailable is what openTableUnavailable returns. Recovery
+// step 4 turns it into FAILED for the first referenced table (recover.go);
+// it is never a reason to skip validation.
+var errTableOpenerUnavailable = fmt.Errorf("%w: no SSTable opener configured", errNotImplemented)
+
 // openTableUnavailable is the production openTable until Dimi hands over
 // sstable.Open. It never returns a table and never reports success.
 //
@@ -28,7 +33,7 @@ var _ MaintenanceHost = (*Engine)(nil)
 // inside internal/engine (the engine may import sstable); cmd/dlsm does
 // not change.
 func openTableUnavailable(manifest.Table) (Table, error) {
-	return nil, errNotImplemented
+	return nil, errTableOpenerUnavailable
 }
 
 // LockEngine takes engineLock for writing.
