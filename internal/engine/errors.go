@@ -14,10 +14,11 @@ package engine
 import "errors"
 
 // Fatal error categories named by spec §29 (WAL-003, SST-006) and the team
-// name for an invalid WAL sequence order (CLAUDE.md §10-G13). They are
+// names agreed by Boki, Paja, Dimi and Mita (CLAUDE.md §10-G13). They are
 // FatalError.Code and the "category" log field; tests compare them, never
-// the message. Names for other causes are added only after the owners
-// agree (DESIGN.md, "Oporavak i politika oštećenja").
+// the message, so a name never changes. The cause → category mapping is in
+// DESIGN.md, "Oporavak i politika oštećenja"; a new name is added only
+// after the same agreement.
 const (
 	CategoryWALFrame              = "WAL_FRAME"
 	CategoryWALLengthGuard        = "WAL_LENGTH_GUARD"
@@ -31,6 +32,16 @@ const (
 	CategoryBloom                 = "BLOOM"
 	CategoryFooter                = "FOOTER"
 	CategoryTruncatedRegion       = "TRUNCATED_REGION"
+
+	// CategoryNodeIdentity: node.json exists but is invalid, has an
+	// unsupported formatVersion or a nodeId other than the configured one.
+	CategoryNodeIdentity = "NODE_IDENTITY"
+	// CategoryLayoutIncomplete: a non-empty volume lacks node.json,
+	// MANIFEST.json or a required directory (§14.2).
+	CategoryLayoutIncomplete = "LAYOUT_INCOMPLETE"
+	// CategoryRangeExhausted: mutationSequence, tableId, the manifest
+	// generation or walSegmentId has no value left in 1..2^63-1.
+	CategoryRangeExhausted = "RANGE_EXHAUSTED"
 )
 
 var (
