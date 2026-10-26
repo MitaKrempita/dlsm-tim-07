@@ -4,7 +4,9 @@
 // 1), classifies the volume before changing anything and either creates a
 // new database in the five steps of §14.2, resumes one of the three
 // partial states §14.2 allows, rejects every other state as FAILED, or
-// hands an existing database to recovery (task 5). A new database is
+// hands an existing database to recovery (recover.go). Every start that
+// gets past step 3 reaches recovery.after-manifest-load here, once. A new
+// database is
 // written in this order, each step a durable publication:
 //
 //  1. lsm/, lsm/wal, lsm/sst, lsm/tmp, one at a time; sync DataDir and lsm/;
@@ -32,6 +34,7 @@ import (
 	"path/filepath"
 	"syscall"
 
+	"dlsm/internal/failpoint"
 	"dlsm/internal/fsio"
 	"dlsm/internal/manifest"
 	"dlsm/internal/memtable"
@@ -129,12 +132,16 @@ type nodeIdentity struct {
 //   - an error matching ErrLockHeld when another process owns LOCK;
 //     nothing was touched;
 //   - a *FatalError for a state §14.2 does not allow; nothing was touched;
-//   - volumeExisting with the decoded manifest: LOCK is held, nothing else
-//     was changed, and recovery continues at step 4;
+//   - volumeExisting with the decoded manifest (§21.1 step 3; it is not
+//     read a second time): LOCK is held, nothing else was changed, and
+//     recovery continues at step 4;
 //   - any other state: the database exists on disk and the engine holds
 //     the active pair (MemTable generation 1, the new segment), the view of
 //     the manifest, nextSequence 1 and the tableId allocator. Lifecycle is
 //     still RECOVERING; READY is Recover's step 15.
+//
+// In every state that passes step 3 it reaches recovery.after-manifest-load
+// exactly once, before any cleanup.
 //
 // A storage error is returned as it is (STORAGE_IO in lastFatalError) and
 // never retried (CLAUDE.md §10-A7); Recover moves the engine to FAILED.
@@ -154,9 +161,6 @@ func (e *Engine) initializeVolume(ctx context.Context) (volumeClass, error) {
 		return volumeClass{}, err
 	}
 	e.cfg.Logger.Info("engine.init.classified", "state", class.state.String())
-	if class.state == volumeExisting {
-		return class, nil
-	}
 
 	root := e.cfg.DataDir
 	lsmDir := filepath.Join(root, "lsm")
@@ -192,7 +196,7 @@ func (e *Engine) initializeVolume(ctx context.Context) (volumeClass, error) {
 			return volumeClass{}, err
 		}
 	}
-	if class.state != volumePartialManifest {
+	if class.state == volumeNew || class.state == volumePartialDirs || class.state == volumePartialIdentity {
 		// Step 3: the initial manifest of §14.2.
 		class.manifest = manifest.Manifest{FormatVersion: 1, NextTableID: 1, SSTables: make([]manifest.Table, 0)}
 		if err := manifest.Validate(class.manifest); err != nil {
@@ -211,27 +215,30 @@ func (e *Engine) initializeVolume(ctx context.Context) (volumeClass, error) {
 		}
 	}
 
-	// Step 4. Both allocators read their IDs before any temporary file is
-	// removed, so an ID left only in tmp/ is never reused (§16.1, §18.3,
-	// CLAUDE.md §10-B17, E3).
-	files, err := manifest.Classify(root, class.manifest)
-	if errors.Is(err, manifest.ErrTableIDExhausted) {
-		return volumeClass{}, &FatalError{Code: CategoryRangeExhausted, Message: "tableId exhausted", Err: err}
-	} else if err != nil {
+	// §21.1 step 3 is complete in every state: the manifest was read from
+	// disk or the initial one is published. Cleanup and replay have not run
+	// (§26.2), so a CRASH here leaves an existing volume unchanged and a new
+	// one in state (c).
+	if err := failpoint.Hit(ctx, manifestLoadFailpoint); err != nil {
 		return volumeClass{}, err
 	}
-	walSegmentID, err := wal.NextSegmentID(filepath.Join(lsmDir, "wal"), tmpDir)
-	if errors.Is(err, wal.ErrSegmentIDExhausted) {
-		return volumeClass{}, &FatalError{Code: CategoryRangeExhausted, Message: "walSegmentId exhausted", Err: err}
-	} else if err != nil {
+	if class.state == volumeExisting {
+		return class, nil
+	}
+
+	// Step 4, the same code as recovery steps 5 and 6 (recover.go). Both
+	// allocators read their IDs before any temporary file is removed, so an
+	// ID left only in tmp/ is never reused (§16.1, §18.3, CLAUDE.md
+	// §10-B17, E3). The manifest has no tables and sst/ no final name, so
+	// there is no orphan.
+	rs := &recoveryState{class: class}
+	if err := e.classifyFiles(rs); err != nil {
 		return volumeClass{}, err
 	}
-	for _, rel := range files.Unrecognized {
-		e.cfg.Logger.Warn("recovery.file.unrecognized", "path", rel)
-	}
-	if err := e.removeTemporary(ctx, root, tmpDir, files.Temporary); err != nil {
+	if err := e.removeUnreferenced(ctx, rs.files); err != nil {
 		return volumeClass{}, err
 	}
+	walSegmentID := rs.nextWALSegmentID
 	f, err := wal.CreateSegment(ctx, lsmDir, walSegmentID)
 	if err != nil {
 		return volumeClass{}, err
@@ -241,11 +248,7 @@ func (e *Engine) initializeVolume(ctx context.Context) (volumeClass, error) {
 		f.Close()
 		return volumeClass{}, err
 	}
-	allocator, err := manifest.NewAllocator(files.NextTableID)
-	if err != nil {
-		writer.Close()
-		return volumeClass{}, err
-	}
+	allocator := rs.allocator
 
 	// Step 5.
 	e.engineLock.Lock()
@@ -552,19 +555,4 @@ func (e *Engine) removeLeftover(ctx context.Context, path string) error {
 	}
 	e.cfg.Stats.Inc(stats.TemporaryFilesRemoved)
 	return nil
-}
-
-// removeTemporary removes the temporary files manifest.Classify found
-// (relative paths) and syncs tmp/ if it removed any, as recovery step 6.
-func (e *Engine) removeTemporary(ctx context.Context, root, tmpDir string, rels []string) error {
-	for _, rel := range rels {
-		if err := fsio.Remove(ctx, filepath.Join(root, filepath.FromSlash(rel)), ""); err != nil {
-			return err
-		}
-		e.cfg.Stats.Inc(stats.TemporaryFilesRemoved)
-	}
-	if len(rels) == 0 {
-		return nil
-	}
-	return fsio.SyncDir(ctx, tmpDir, "")
 }

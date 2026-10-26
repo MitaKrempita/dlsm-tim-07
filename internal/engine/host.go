@@ -21,6 +21,11 @@ import (
 
 var _ MaintenanceHost = (*Engine)(nil)
 
+// errTableOpenerUnavailable is what openTableUnavailable returns. Recovery
+// step 4 turns it into FAILED for the first referenced table (recover.go);
+// it is never a reason to skip validation.
+var errTableOpenerUnavailable = fmt.Errorf("%w: no SSTable opener configured", errNotImplemented)
+
 // openTableUnavailable is the production openTable until Dimi hands over
 // sstable.Open. It never returns a table and never reports success.
 //
@@ -28,7 +33,28 @@ var _ MaintenanceHost = (*Engine)(nil)
 // inside internal/engine (the engine may import sstable); cmd/dlsm does
 // not change.
 func openTableUnavailable(manifest.Table) (Table, error) {
-	return nil, errNotImplemented
+	return nil, errTableOpenerUnavailable
+}
+
+// errTableIOUnavailable is what tableIOUnavailable returns for every call.
+var errTableIOUnavailable = fmt.Errorf("%w: sstable is not implemented (no TableIO configured)", errNotImplemented)
+
+// tableIOUnavailable is the production TableIO until Dimi hands over the
+// SSTable builder and iterator. Every flush and compaction then fails at
+// NewBuilder, before any input is read, with maintenance.lastError set; the
+// engine stays READY (the error is not an inputError). It never builds a
+// table and never reports success.
+//
+// TODO(Dimi, Boki): New sets tableIO to an adapter around sstable.Build and
+// the table iterator; cmd/dlsm does not change.
+type tableIOUnavailable struct{}
+
+func (tableIOUnavailable) NewBuilder(context.Context, int64, int64) (TableBuilder, error) {
+	return nil, errTableIOUnavailable
+}
+
+func (tableIOUnavailable) Open(manifest.Table) (record.Iterator, error) {
+	return nil, errTableIOUnavailable
 }
 
 // LockEngine takes engineLock for writing.
