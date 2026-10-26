@@ -15,6 +15,6 @@ func walScenarios() []Scenario {
 		{ID: "CP1-WAL-005", Title: "pad posle force-a, pre objavljivanja u MemTable", Owner: "Paja", Run: NotImplemented},
 		{ID: "CP1-WAL-006", Title: "pad posle kompletnog dopisivanja, pre force-a", Owner: "Paja", Run: NotImplemented},
 		{ID: "CP1-WAL-007", Title: "replay više WAL segmenata redom", Owner: "Boki", Run: NotImplemented},
-		{ID: "CP1-WAL-008", Title: "ponavljani padovi tokom oporavka", Owner: "Boki", Run: NotImplemented},
+		{ID: "CP1-WAL-008", Title: "ponavljani padovi tokom oporavka", Owner: "Boki", Params: wal008Params, Run: runWAL008},
 	}
 }
