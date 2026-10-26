@@ -149,4 +149,38 @@ Alokator pre cleanup-a uzima `max(manifest.nextTableId, max pronađeni SST ID + 
 
 ## node.json
 
-Vlasnik: Boki. Kod: `internal/engine/init.go`. Popunjava se u istom commit-u kao prva inicijalizacija (§14.1, §14.2, §21.4). Privremeno ime pri objavi (polazna vrednost, Boki): `lsm/tmp/node.json.tmp`.
+Vlasnik: Boki. Kod: `internal/engine/init.go` (`decodeNodeJSON`, `initializeVolume`). Stabilan lokalni identitet direktorijuma podataka i verzija formata (§14, §14.1); ne sadrži LSM stanje (manifest, redne brojeve, ID-jeve fajlova). Putanja: `<DataDir>/node.json`, pored `LOCK` i `lsm/`.
+
+Kompletan UTF-8 JSON objekat. Verzija 1 ima tačno dva obavezna polja:
+
+| Polje | JSON tip | Granica |
+|---|---|---|
+| `formatVersion` | ceo broj | tačno 1; druga vrednost je nepodržana verzija |
+| `nodeId` | string | jednak konfigurisanom identitetu čvora (`--node-id`, u profilu `standalone` `"standalone"`) |
+
+Writer piše samo ta dva polja, ovim redom, bez razmaka i bez završnog novog reda. Reader čita ceo fajl jednim `json.Unmarshal`, pa imena polja poredi tačno (velika i mala slova se razlikuju: `NodeId` ne zamenjuje `nodeId`). Nepoznata polja se ignorišu i ne zamenjuju obavezna. Sve ispod je `NODE_IDENTITY` (`FAILED`, §21.4), sa `message` oblika `node.json: field <polje>: <razlog>`:
+
+| Uzrok | Polje u `message` |
+|---|---|
+| neispravan JSON, sadržaj iza objekta, prazan fajl, vrednost koja nije objekat | `$` |
+| `formatVersion` nedostaje, `null` ili nije ceo broj | `formatVersion` |
+| `formatVersion` ≠ 1 (`unsupported version <n>`; ostala polja se tada ne tumače) | `formatVersion` |
+| `nodeId` nedostaje, `null` ili nije string | `nodeId` |
+| `nodeId` različit od konfigurisanog (`"<na disku>" differs from configured "<konfigurisan>"`) | `nodeId` |
+| `node.json` nije regularan fajl (direktorijum, simbolička veza) | — (`node.json: not a regular file`) |
+
+Nedostajući `node.json` na nepraznom volumenu nije `NODE_IDENTITY` nego `LAYOUT_INCOMPLETE` („Oporavak i politika oštećenja“ u `DESIGN.md`).
+
+Primer (`nodeId` `standalone`, 41 B):
+
+```text
+{"formatVersion":1,"nodeId":"standalone"}
+
+00000000: 7b22666f726d617456657273696f6e22  {"formatVersion"
+00000010: 3a312c226e6f64654964223a22737461  :1,"nodeId":"sta
+00000020: 6e64616c6f6e65227d                ndalone"}
+```
+
+Objava (samo pri prvoj inicijalizaciji, §14.2 korak 2): `lsm/tmp/node.json.tmp` (polazna vrednost, Boki) → svi bajtovi → `Sync` → rename bez zamene u `<DataDir>/node.json` (postojeći konačni fajl se nikad ne prepisuje) → `Sync` direktorijuma `<DataDir>`. Zaostali `lsm/tmp/node.json.tmp` se nikad ne usvaja: briše se posle klasifikacije volumena i broji u `temporaryFilesRemoved`. Kasnije se `node.json` samo čita; ne pravi se ponovo i ne menja.
+
+**Početni manifest** (§14.2 korak 3) ima bajtove iz odeljka „MANIFEST.json“ (`json.Marshal` istog tipa `manifest.Manifest`) i isti put kroz `lsm/tmp/MANIFEST-00000000000000000000.tmp`, ali ga piše `init.go` bez `manifest.*` failpoint-a i sa rename-om bez zamene (`DESIGN.md`, „Prva inicijalizacija“).
