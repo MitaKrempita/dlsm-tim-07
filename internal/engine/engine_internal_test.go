@@ -304,8 +304,9 @@ func TestFailWithoutEngineLockDoesNotBlock(t *testing.T) {
 }
 
 // TestFatalStatusFromError: the code is *FatalError → Category() →
-// StorageIO() → INTERNAL_ERROR, and the message never holds an absolute
-// path (CLAUDE.md §10-A15, G13).
+// StorageIO() or a raw *fs.PathError, *os.LinkError, *os.SyscallError, also
+// wrapped (as classify in internal/httpapi) → INTERNAL_ERROR, and the
+// message never holds an absolute path (CLAUDE.md §10-A15, G13).
 func TestFatalStatusFromError(t *testing.T) {
 	dir := t.TempDir()
 	manifestPath := filepath.Join(dir, "lsm", "MANIFEST.json")
@@ -326,8 +327,18 @@ func TestFatalStatusFromError(t *testing.T) {
 			FatalErrorStatus{codeStorageIO, "lsm/tmp/x.tmp -> lsm/MANIFEST.json: rename failed"}},
 		{"path outside DataDir", storageError{&fs.PathError{Op: "open", Path: filepath.Join(filepath.Dir(dir), "elsewhere", "f"), Err: fs.ErrNotExist}},
 			FatalErrorStatus{codeStorageIO, "f: open failed"}},
-		{"plain path error", &fs.PathError{Op: "remove", Path: filepath.Join(dir, "lsm", "wal", "w"), Err: fs.ErrPermission},
-			FatalErrorStatus{codeInternalError, "lsm/wal/w: remove failed"}},
+		{"raw path error", &fs.PathError{Op: "remove", Path: filepath.Join(dir, "lsm", "wal", "w"), Err: fs.ErrPermission},
+			FatalErrorStatus{codeStorageIO, "lsm/wal/w: remove failed"}},
+		{"raw link error", &os.LinkError{Op: "rename", Old: filepath.Join(dir, "lsm", "tmp", "s.tmp"), New: filepath.Join(dir, "lsm", "sst", "s"), Err: fs.ErrExist},
+			FatalErrorStatus{codeStorageIO, "lsm/tmp/s.tmp -> lsm/sst/s: rename failed"}},
+		{"raw syscall error", os.NewSyscallError("flock", errors.New("resource temporarily unavailable")),
+			FatalErrorStatus{codeStorageIO, "flock failed"}},
+		{"wrapped path error", fmt.Errorf("remove covered WAL: %w", &fs.PathError{Op: "remove", Path: filepath.Join(dir, "lsm", "wal", "w"), Err: fs.ErrPermission}),
+			FatalErrorStatus{codeStorageIO, "lsm/wal/w: remove failed"}},
+		{"wrapped link error", fmt.Errorf("publish segment: %w", &os.LinkError{Op: "rename", Old: filepath.Join(dir, "lsm", "tmp", "s.tmp"), New: filepath.Join(dir, "lsm", "sst", "s"), Err: fs.ErrExist}),
+			FatalErrorStatus{codeStorageIO, "lsm/tmp/s.tmp -> lsm/sst/s: rename failed"}},
+		{"wrapped syscall error", fmt.Errorf("lock: %w", os.NewSyscallError("flock", errors.New("resource temporarily unavailable"))),
+			FatalErrorStatus{codeStorageIO, "flock failed"}},
 		{"generation exhausted", ErrManifestGenerationExhausted, FatalErrorStatus{codeInternalError, ErrManifestGenerationExhausted.Error()}},
 		{"table ID exhausted", manifest.ErrTableIDExhausted, FatalErrorStatus{codeInternalError, manifest.ErrTableIDExhausted.Error()}},
 		{"path in plain text", fmt.Errorf("broken %s", manifestPath), FatalErrorStatus{codeInternalError, "broken ." + strings.TrimPrefix(manifestPath, dir)}},

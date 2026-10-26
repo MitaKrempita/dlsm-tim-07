@@ -296,7 +296,9 @@ func (e *Engine) logTransition(from, to string, fatal FatalErrorStatus, cause er
 // fatalStatus turns the cause of FAILED into lastFatalError. The code is,
 // in this order: the Code of a *FatalError, the Category() of a
 // categorized error (wal, manifest, sstable), STORAGE_IO for an error with
-// StorageIO(), INTERNAL_ERROR otherwise (also for nil). The message of a
+// StorageIO() or a raw *fs.PathError, *os.LinkError or *os.SyscallError in
+// the chain (as classify in internal/httpapi), INTERNAL_ERROR otherwise
+// (also for nil). The message of a
 // *FatalError is kept; otherwise it never carries the text of an fs or os
 // error, which holds absolute paths (CLAUDE.md §10-A15, G13): it names the
 // operation and the path relative to dataDir instead. Any other text has
@@ -315,10 +317,20 @@ func fatalStatus(dataDir string, err error) FatalErrorStatus {
 	switch {
 	case errors.As(err, &category) && category.Category() != "":
 		st.Code = category.Category()
-	case errors.As(err, &storage) && storage.StorageIO():
+	case errors.As(err, &storage) && storage.StorageIO(), isOSError(err):
 		st.Code = codeStorageIO
 	}
 	return st
+}
+
+// isOSError reports a raw file system error anywhere in err's chain. Like
+// classify in internal/httpapi/store.go, it is a storage I/O failure even
+// without StorageIO(), so lastFatalError and the HTTP code agree.
+func isOSError(err error) bool {
+	var path *fs.PathError
+	var link *os.LinkError
+	var syscall *os.SyscallError
+	return errors.As(err, &path) || errors.As(err, &link) || errors.As(err, &syscall)
 }
 
 func safeMessage(dataDir string, err error) string {
