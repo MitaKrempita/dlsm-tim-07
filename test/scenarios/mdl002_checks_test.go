@@ -379,8 +379,10 @@ func TestEveryCloneFailureHasCategories(t *testing.T) {
 			t.Errorf("guard %s: no categories", kind)
 		}
 	}
-	if guardCodes[guardNoNodeJSON][0] != "LAYOUT_INCOMPLETE" || guardCodes[guardBadNodeJSON][0] != "NODE_IDENTITY" ||
-		guardCodes[guardOtherNodeID][0] != "NODE_IDENTITY" || guardCodes[guardNoManifest][0] != "LAYOUT_INCOMPLETE" {
-		t.Errorf("guard categories differ from DESIGN.md: %v", guardCodes)
+	for kind, want := range map[string]string{guardNoNodeJSON: "LAYOUT_INCOMPLETE", guardBadNodeJSON: "NODE_IDENTITY",
+		guardOtherNodeID: "NODE_IDENTITY", guardNoManifest: "LAYOUT_INCOMPLETE"} {
+		if !slices.Equal(guardCodes[kind], []string{want}) {
+			t.Errorf("guard %s: categories %v, want [%s] (DESIGN.md)", kind, guardCodes[kind], want)
+		}
 	}
 }
