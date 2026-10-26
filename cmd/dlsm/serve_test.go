@@ -444,6 +444,64 @@ func TestServeExitsOneWhenTheEngineRefusesToOpen(t *testing.T) {
 	}
 }
 
+// A factory result that arrives once the stop was requested may win the
+// select over ctx.Done(); a cancellation error must not turn the orderly
+// stop into exit 1 (spec §3), an engine that did open must still be
+// closed, and a real refusal keeps exit 1. afterOpen is
+// called directly, because in a running serve the order of the two ready
+// cases is not under the test's control.
+func TestAfterOpenDuringStopKeepsExitZero(t *testing.T) {
+	stopped, cancel := context.WithCancelCause(context.Background())
+	cancel(errors.New("signal: terminated"))
+	newServer := func() (*server, *lockedBuffer) {
+		out := &lockedBuffer{}
+		return &server{log: newLogger(out, "node-a", slog.LevelInfo), holder: newEngineHolder("node-a")}, out
+	}
+
+	s, out := newServer()
+	stop, code, reason := s.afterOpen(stopped, openResult{err: context.Canceled})
+	if !stop || code != exitOK || reason != "signal: terminated" {
+		t.Fatalf("error after the stop: stop %v code %d reason %q, want true 0", stop, code, reason)
+	}
+	if e := out.event(t, "engine.open.failed"); e != nil {
+		t.Fatalf("engine.open.failed after the stop: %v", e)
+	}
+	if s.holder.current() != nil {
+		t.Fatal("an engine is published although the factory returned none")
+	}
+
+	// A refusal that is not the cancellation keeps its exit 1 (LOCK held).
+	s, out = newServer()
+	if stop, code, _ := s.afterOpen(stopped, openResult{err: errors.New("LOCK is held")}); !stop || code != exitFail {
+		t.Fatalf("refused open during the stop: stop %v code %d, want true 1", stop, code)
+	}
+	if out.event(t, "engine.open.failed") == nil {
+		t.Fatalf("no engine.open.failed in %s", out.String())
+	}
+
+	s, _ = newServer()
+	fake := &fakeEngine{lifecycle: httpapi.LifecycleRecovering}
+	if stop, code, _ := s.afterOpen(stopped, openResult{engine: fake}); !stop || code != exitOK {
+		t.Fatalf("engine after the stop: stop %v code %d", stop, code)
+	}
+	if s.holder.current() != Engine(fake) {
+		t.Fatal("the engine opened during the stop is not kept for Close")
+	}
+
+	// Without a stop the result is handled as before.
+	s, out = newServer()
+	if stop, code, _ := s.afterOpen(context.Background(), openResult{err: errors.New("LOCK is held")}); !stop || code != exitFail {
+		t.Fatalf("refused open: stop %v code %d, want true 1", stop, code)
+	}
+	if out.event(t, "engine.open.failed") == nil {
+		t.Fatalf("no engine.open.failed in %s", out.String())
+	}
+	s, _ = newServer()
+	if stop, code, _ := s.afterOpen(context.Background(), openResult{engine: fake}); stop || code != exitOK {
+		t.Fatalf("open engine: stop %v code %d, want false 0", stop, code)
+	}
+}
+
 func TestServeConfigurationErrorsStopBeforeListeningOrOpening(t *testing.T) {
 	bad := base64.StdEncoding.EncodeToString([]byte(`[{"token":"t","name":"no.such.hook","action":"CRASH"}]`))
 	good := base64.StdEncoding.EncodeToString([]byte(`[{"token":"t","name":"recovery.after-manifest-load","action":"CRASH"}]`))
