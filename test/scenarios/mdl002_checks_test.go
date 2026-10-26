@@ -362,3 +362,27 @@ func TestMaintenanceIdle(t *testing.T) {
 		t.Errorf("wait log hides the queued compaction: %q", state)
 	}
 }
+
+// Every damage and every startup guard over a clone requires a named
+// category; an empty list would accept no FAILED at all.
+func TestEveryCloneFailureHasCategories(t *testing.T) {
+	for _, kind := range corruptionKinds {
+		if len(corruptionCodes[kind]) == 0 {
+			t.Errorf("corruption %s: no categories", kind)
+		}
+	}
+	for _, kind := range guardKinds {
+		if kind == guardDirsOnly || kind == guardSecondProcess {
+			continue // initializes, or fails on LOCK without a status
+		}
+		if len(guardCodes[kind]) == 0 {
+			t.Errorf("guard %s: no categories", kind)
+		}
+	}
+	for kind, want := range map[string]string{guardNoNodeJSON: "LAYOUT_INCOMPLETE", guardBadNodeJSON: "NODE_IDENTITY",
+		guardOtherNodeID: "NODE_IDENTITY", guardNoManifest: "LAYOUT_INCOMPLETE"} {
+		if !slices.Equal(guardCodes[kind], []string{want}) {
+			t.Errorf("guard %s: categories %v, want [%s] (DESIGN.md)", kind, guardCodes[kind], want)
+		}
+	}
+}
