@@ -169,6 +169,7 @@ func TestFullSuiteHasAnEntryPerID(t *testing.T) {
 	// no config template); the rest are not implemented yet.
 	implemented := map[string]bool{
 		"CP1-MDL-002": true,
+		"CP1-WAL-008": true,
 		"CP1-FLS-001": true,
 		"CP1-FLS-002": true,
 		"CP1-FLS-003": true,
