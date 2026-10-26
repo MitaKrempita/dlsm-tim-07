@@ -355,25 +355,31 @@ func (r *mdlRun) killIdle(p *harness.ChildProcess) error {
 }
 
 // waitIdle waits until the node is READY with no maintenance running or
-// due: no immutable MemTable and fewer than four tables (with four or
-// more, an automatic compaction is queued or running, spec §20.1).
+// due: no immutable MemTable, fewer than four tables and no automatic
+// compaction queued (with four or more tables one is queued or running,
+// spec §20.1; the queued one is maintenance.autoCompactionQueued).
 func (r *mdlRun) waitIdle() (*harness.StorageStatus, error) {
 	ctx, cancel := context.WithTimeout(r.ctx, mdlStatusWait)
 	defer cancel()
-	return harness.WaitStatus(ctx, r.cl, r.node, "maintenance-idle", func(st *harness.StorageStatus) (bool, string) {
-		op, tables := "?", int64(-1)
-		if st.Maintenance != nil {
-			op = st.Maintenance.Operation + "/" + st.Maintenance.Phase
-		}
-		if st.Manifest != nil {
-			tables = st.Manifest.SSTableCount
-		}
-		ok := st.Lifecycle == harness.LifecycleReady && st.ImmutableMemtable == nil &&
-			st.Maintenance != nil && st.Maintenance.Operation == "NONE" && tables >= 0 && tables < 4 &&
-			st.ActiveMemtable != nil && st.NextSequence != nil
-		return ok, fmt.Sprintf("lifecycle=%s immutable=%v maintenance=%s tables=%d",
-			st.Lifecycle, st.ImmutableMemtable != nil, op, tables)
-	})
+	return harness.WaitStatus(ctx, r.cl, r.node, "maintenance-idle", maintenanceIdle)
+}
+
+// maintenanceIdle is the idle predicate of waitIdle: the status and the
+// short state it was judged on, for the wait log.
+func maintenanceIdle(st *harness.StorageStatus) (bool, string) {
+	op, tables, queued := "?", int64(-1), false
+	if st.Maintenance != nil {
+		op = st.Maintenance.Operation + "/" + st.Maintenance.Phase
+		queued = st.Maintenance.AutoCompactionQueued
+	}
+	if st.Manifest != nil {
+		tables = st.Manifest.SSTableCount
+	}
+	ok := st.Lifecycle == harness.LifecycleReady && st.ImmutableMemtable == nil &&
+		st.Maintenance != nil && st.Maintenance.Operation == "NONE" && !queued && tables >= 0 && tables < 4 &&
+		st.ActiveMemtable != nil && st.NextSequence != nil
+	return ok, fmt.Sprintf("lifecycle=%s immutable=%v maintenance=%s autoCompactionQueued=%v tables=%d",
+		st.Lifecycle, st.ImmutableMemtable != nil, op, queued, tables)
 }
 
 // snapshot waits for idle and lists the running directory: s0 and l0.
