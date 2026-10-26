@@ -26,6 +26,30 @@ func hookOwner(hook string) string {
 	return ""
 }
 
+// agreementOf reports whether a row is either still a proposal to its
+// owner or agreed by that owner, and never by someone else.
+func agreementOf(r matrixRow) bool {
+	pending := map[string]string{"Paja": "Paje", "Dimi": "Dimija", "Mita": "Mite", "Boki": "Bokija"}[r.Owner]
+	return r.Agreement == "predlog, čeka saglasnost "+pending || r.Agreement == "saglasan "+r.Owner
+}
+
+func TestAgreementAcceptsOwnerConsent(t *testing.T) {
+	for _, c := range []struct {
+		owner, agreement string
+		want             bool
+	}{
+		{"Boki", agreeBoki, true},
+		{"Boki", "saglasan Boki", true},
+		{"Boki", "saglasan Paja", false},
+		{"Paja", agreeBoki, false},
+		{"Mita", "", false},
+	} {
+		if got := agreementOf(matrixRow{Owner: c.owner, Agreement: c.agreement}); got != c.want {
+			t.Errorf("owner %s agreement %q: %v, want %v", c.owner, c.agreement, got, c.want)
+		}
+	}
+}
+
 func TestMatrixHasARowPerMandatoryHook(t *testing.T) {
 	crash := slices.Sorted(maps.Keys(crashRows))
 	want := crashHooks()
@@ -47,7 +71,7 @@ func TestMatrixRowsAreComplete(t *testing.T) {
 		if r.Hook == "" || r.Logical == "" || r.Physical == "" || r.Reach == "" || len(r.ops) == 0 {
 			t.Errorf("%s: incomplete row", r.ID())
 		}
-		if r.Owner != hookOwner(r.Hook) || !strings.Contains(r.Agreement, "čeka saglasnost") {
+		if r.Owner != hookOwner(r.Hook) || !agreementOf(r) {
 			t.Errorf("%s: owner %q agreement %q", r.ID(), r.Owner, r.Agreement)
 		}
 		for _, list := range [][]string{r.crash, r.recovery, r.repeat} {

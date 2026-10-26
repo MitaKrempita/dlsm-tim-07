@@ -1485,8 +1485,6 @@ func retryFreshIDs(failed *dirState, st *harness.StorageStatus) error {
 // checked first (FORMAT.md "Zaglavlje segmenta"). The SSTable header
 // (magic, format version, §17.2) has no category in §29.4 yet: Dimi names
 // it in FORMAT.md "SSTable" and it is added to corruptSSTRegion then.
-// The node.json causes (expectFailedClone with nil) accept any non-empty
-// category until Boki names them in DESIGN.md.
 var corruptionCodes = map[string][]string{
 	corruptWALRecord:  {"CHECKSUM", "WAL_FRAME", "WAL_LENGTH_GUARD"},
 	corruptWALHeader:  {"CHECKSUM"},
@@ -1494,6 +1492,21 @@ var corruptionCodes = map[string][]string{
 	corruptSSTMissing: {"REFERENCED_FILE_MISSING"},
 	corruptSSTRegion:  {"DATA_BLOCK", "INDEX", "BLOOM", "FOOTER", "TRUNCATED_REGION", "MANIFEST_TABLE_MISMATCH"},
 }
+
+// guardCodes are the categories each startup guard over a clone must
+// report (DESIGN.md "Oporavak i politika oštećenja", CLAUDE.md §10-G13):
+// the clone always has a manifest and WAL segments, so a missing node.json
+// or a missing manifest is an incomplete non-empty volume (§14.2).
+var guardCodes = map[string][]string{
+	guardNoNodeJSON:  {"LAYOUT_INCOMPLETE"},
+	guardBadNodeJSON: {"NODE_IDENTITY"},
+	guardOtherNodeID: {"NODE_IDENTITY"},
+	guardNoManifest:  {"LAYOUT_INCOMPLETE"},
+}
+
+// lockHeldEvent is the log event of a second process that finds LOCK held
+// (CLAUDE.md §11, §10-G12; DESIGN.md "Oporavak i politika oštećenja").
+const lockHeldEvent = "engine.lock.held"
 
 // damageAndGuards runs the corruption iterations and the startup guards
 // over clones of the stopped campaign directory, then restores the source
@@ -1680,7 +1693,7 @@ func (r *mdlRun) expectFailedClone(s mdlStep, rec *cycleRecord, sub *harness.Sub
 		return r.fail(rec, "%v", err)
 	}
 	rec.IDs.FatalCode = st.LastFatalError.Code
-	if len(codes) > 0 && !slices.Contains(codes, st.LastFatalError.Code) {
+	if !slices.Contains(codes, st.LastFatalError.Code) {
 		return r.fail(rec, "kategorija %q nije jedna od %v (lastFatalError: %s)", st.LastFatalError.Code, codes, st.LastFatalError.Message)
 	}
 	rec.Checks = append(rec.Checks, checkRecord{Name: "fatal-category", Passed: true, Detail: st.LastFatalError.Code})
@@ -1726,7 +1739,7 @@ func (r *mdlRun) guard(s mdlStep) error {
 	if err != nil {
 		return r.fail(rec, "%v", err)
 	}
-	return r.expectFailedClone(s, rec, sub, opts, nil, func() { r.cov.guard(s.Guard, s.Step) })
+	return r.expectFailedClone(s, rec, sub, opts, guardCodes[s.Guard], func() { r.cov.guard(s.Guard, s.Step) })
 }
 
 // dirsOnlyGuard: directories without node.json are not a non-empty volume
@@ -1789,8 +1802,8 @@ func joinMissing(missing []string) error {
 }
 
 // lockGuard starts a second process with its own ports over the running
-// campaign directory: it must fail on LOCK (exit ≠ 0 and a log event about
-// the lock), and the first must stay READY with every file unchanged.
+// campaign directory: it must fail on LOCK (exit ≠ 0 and the log event
+// lockHeldEvent), and the first must stay READY with every file unchanged.
 func (r *mdlRun) lockGuard(s mdlStep) error {
 	rec := r.newRecord(s, "GUARD:"+s.Guard)
 	r.phase(s, "prepare")
@@ -1817,8 +1830,8 @@ func (r *mdlRun) lockGuard(s mdlStep) error {
 		return r.fail(rec, "%v", err)
 	}
 	events, err := harness.LogEvents(second.StdoutPath(exit.Start))
-	if err == nil && !slices.ContainsFunc(events, func(e string) bool { return strings.Contains(strings.ToLower(e), "lock") }) {
-		err = fmt.Errorf("log drugog procesa nema događaj o zauzetoj bravi (događaji: %v)", events)
+	if err == nil && !slices.Contains(events, lockHeldEvent) {
+		err = fmt.Errorf("log drugog procesa nema događaj %s (događaji: %v)", lockHeldEvent, events)
 	}
 	if err := immediate(rec, "second-logs-lock", err); err != nil {
 		return r.fail(rec, "%v", err)
