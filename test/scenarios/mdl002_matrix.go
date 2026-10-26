@@ -62,6 +62,9 @@ func with(base []string, extra ...string) []string {
 	return append(append([]string{}, base...), extra...)
 }
 
+// Agreement of an owner's rows: a proposal until the owner agrees, then
+// "saglasan <owner>" (DESIGN.md "CP1-MDL-002"). The owner changes only the
+// constant of their own rows.
 const (
 	agreePaja = "predlog, čeka saglasnost Paje"
 	agreeDimi = "predlog, čeka saglasnost Dimija"
