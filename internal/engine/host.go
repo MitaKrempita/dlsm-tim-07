@@ -10,7 +10,6 @@ package engine
 
 import (
 	"cmp"
-	"context"
 	"errors"
 	"fmt"
 	"slices"
@@ -62,13 +61,6 @@ func (e *Engine) MaintenanceViewLocked() MaintenanceView {
 		mv.Immutable = in
 	}
 	return mv
-}
-
-// RotateLocked belongs to Paja (rotate.go, §10.1); this stub is deleted
-// when rotate.go defines it. Until then a flush that needs a rotation
-// fails, and Mita's controller moves the engine to FAILED.
-func (e *Engine) RotateLocked(context.Context) error {
-	return errNotImplemented
 }
 
 // PublishMaintenanceLocked swaps in the view of next, a manifest that is
