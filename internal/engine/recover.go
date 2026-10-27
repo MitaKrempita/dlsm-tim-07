@@ -233,9 +233,9 @@ func (e *Engine) recoverVolume(ctx context.Context, rs *recoveryState) error {
 // validateTables is step 4. The validator maps each referenced path back to
 // its manifest entry, opens the table through openTable (streaming
 // validation, CLAUDE.md §10-D11) and returns the metadata the table itself
-// reports; ValidateReferences compares them with the entry (§18.2). Without
-// an opener a referenced table is FAILED, never skipped. A manifest without
-// tables calls nothing.
+// reports; ValidateReferences compares them with the entry (§18.2). A
+// table that does not open is FAILED with its category, never skipped. A
+// manifest without tables calls nothing.
 func (e *Engine) validateTables(_ context.Context, rs *recoveryState) error {
 	m := rs.class.manifest
 	entries := make(map[string]manifest.Table, len(m.SSTables))
@@ -248,10 +248,7 @@ func (e *Engine) validateTables(_ context.Context, rs *recoveryState) error {
 			return manifest.Table{}, fmt.Errorf("engine: %s is not in the manifest", filepath.Base(path))
 		}
 		t, err := e.openTable(entry)
-		if errors.Is(err, errTableOpenerUnavailable) {
-			return manifest.Table{}, &FatalError{Code: codeInternalError, Err: err,
-				Message: fmt.Sprintf("lsm/sst/%s: tableId %d: no SSTable validator configured", entry.File, entry.TableID)}
-		} else if err != nil {
+		if err != nil {
 			return manifest.Table{}, err
 		}
 		rs.tables = append(rs.tables, t)

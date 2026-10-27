@@ -185,10 +185,11 @@ func New(cfg Config) (*Engine, error) {
 		return nil, &ConfigError{Field: "Logger", Reason: "is nil"}
 	}
 	cfg.DataDir = filepath.Clean(cfg.DataDir)
+	tables := TableStore{DataDir: cfg.DataDir, Stats: cfg.Stats}
 	e := &Engine{
 		cfg:               cfg,
-		openTable:         openTableUnavailable,
-		tableIO:           tableIOUnavailable{},
+		openTable:         tables.OpenTable,
+		tableIO:           tables,
 		maintenanceStatus: idleMaintenanceStatus(),
 		engineMode:        EngineModeRecovering,
 		writerWake:        make(chan struct{}),
