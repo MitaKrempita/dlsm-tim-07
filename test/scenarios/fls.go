@@ -14,6 +14,6 @@ func flsScenarios() []Scenario {
 		{ID: "CP1-FLS-004", Title: "pad posle objavljivanja manifesta, pre brisanja WAL-a", Owner: "Mita", Params: maintenanceParams, Run: runFLS004},
 		{ID: "CP1-FLS-005", Title: "I/O greška pre preimenovanja manifesta", Owner: "Mita", Params: maintenanceParams, Run: runFLS005},
 		{ID: "CP1-FLS-006", Title: "otkaz posle preimenovanja manifesta, pre sinhronizacije direktorijuma", Owner: "Mita", Params: maintenanceParams, Run: runFLS006},
-		{ID: "CP1-FLS-007", Title: "vidljiv backpressure dok je flush pauziran", Owner: "Paja", Run: NotImplemented},
+		{ID: "CP1-FLS-007", Title: "vidljiv backpressure dok je flush pauziran", Owner: "Paja", Params: fls007Params, Run: runFLS007},
 	}
 }
