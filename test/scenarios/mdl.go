@@ -13,12 +13,8 @@ func mdlScenarios() []Scenario {
 		{
 			ID: "CP1-MDL-001", Title: "test modela mašine stanja sa zadatim seed-om", Owner: "Boki",
 			Budget: CampaignBudget,
-			// Proposal, awaiting Boki's agreement (DESIGN.md).
-			Params: []ParamSpec{
-				{Name: "operations", Kind: IntParam, Default: "10000", Min: 1, Max: 1_000_000,
-					Help: "broj sekvencijalnih klijentskih operacija (§29.6 MDL-001: najmanje 10 000; §30 broj operacija)"},
-			},
-			Run: NotImplemented,
+			Params: mdl001Params, // mdl001.go
+			Run:    runMDL001,
 		},
 		{
 			ID: "CP1-MDL-002", Title: "kampanja padova/failpoint-a sa zadatim seed-om", Owner: "Fića",

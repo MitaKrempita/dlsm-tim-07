@@ -168,6 +168,7 @@ func TestFullSuiteHasAnEntryPerID(t *testing.T) {
 	// Scenarios with a body fail here in their own early phase (no engine,
 	// no config template); the rest are not implemented yet.
 	implemented := map[string]bool{
+		"CP1-MDL-001": true,
 		"CP1-MDL-002": true,
 		"CP1-WAL-007": true,
 		"CP1-WAL-008": true,
