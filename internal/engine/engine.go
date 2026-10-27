@@ -12,6 +12,7 @@
 package engine
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"log/slog"
@@ -21,6 +22,7 @@ import (
 	"sync/atomic"
 
 	"dlsm/internal/manifest"
+	"dlsm/internal/record"
 	"dlsm/internal/stats"
 	"dlsm/internal/wal"
 )
@@ -312,7 +314,22 @@ func (e *Engine) Delete(ctx context.Context, key []byte) error {
 // len(value) == 0. value is a fresh copy. A bad block CRC or a short read
 // is a *StorageIOError, never found == false (I7).
 func (e *Engine) Get(ctx context.Context, key []byte) (value []byte, found bool, err error) {
-	return nil, false, errNotImplemented
+	if !record.ValidKey(key) {
+		return nil, false, ErrInvalidArgument
+	}
+	e.engineLock.RLock()
+	defer e.engineLock.RUnlock()
+	if lifecycle := e.Lifecycle(); lifecycle != LifecycleReady {
+		return nil, false, &NotReadyError{Lifecycle: lifecycle}
+	}
+	r, found, err := lookupView(e.view, key)
+	if err != nil {
+		return nil, false, e.readFailed("sstable.get", err)
+	}
+	if !found || r.Kind == record.KindDelete {
+		return nil, false, nil
+	}
+	return append(make([]byte, 0, len(r.Value)), r.Value...), true, nil
 }
 
 // Scan calls emit for each live key in [start, end), ascending, at most
@@ -321,5 +338,31 @@ func (e *Engine) Get(ctx context.Context, key []byte) (value []byte, found bool,
 // Scan returns an error, the caller discards everything emitted (PI
 // §18.6).
 func (e *Engine) Scan(ctx context.Context, start, end []byte, limit int, emit func(key, value []byte)) error {
-	return errNotImplemented
+	if !record.ValidKey(start) || !record.ValidKey(end) || bytes.Compare(start, end) >= 0 || limit < 1 {
+		return ErrInvalidArgument
+	}
+	e.engineLock.RLock()
+	defer e.engineLock.RUnlock()
+	if lifecycle := e.Lifecycle(); lifecycle != LifecycleReady {
+		return &NotReadyError{Lifecycle: lifecycle}
+	}
+	err := scanView(ctx, e.view, start, end, limit, func(r record.Record) { emit(r.Key, r.Value) })
+	if err != nil {
+		return e.readFailed("sstable.scan", err)
+	}
+	return nil
+}
+
+// readFailed handles an error GET or SCAN met in a source. A deadline or
+// cancellation of this request is returned as it is. Anything else is a
+// table read that failed (bad block CRC, short read, I/O error): the
+// engine goes FAILED and this request gets *StorageIOError, never
+// NOT_FOUND (I7; DESIGN.md "Oštećenje bloka tokom rada"). The transition
+// takes only stateMu, so the caller may hold engineLock.RLock.
+func (e *Engine) readFailed(op string, err error) error {
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return err
+	}
+	e.transition(EngineModeFailed, err)
+	return &StorageIOError{Op: op, Err: err}
 }

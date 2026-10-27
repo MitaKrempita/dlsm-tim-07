@@ -272,3 +272,137 @@ func TestTableStoreOpenRejectsMismatch(t *testing.T) {
 		t.Fatalf("validator on a truncated file: %v", err)
 	}
 }
+
+// readyEngineWithTable recovers a new volume to READY with the production
+// opener, publishes one real table (a=A1@1, b=B1@2, c=C1@3) through
+// PublishMaintenanceLocked and applies b=tombstone@4, d=""@5, a=A2@6 to
+// the active MemTable. It returns the engine and the table's path.
+func readyEngineWithTable(t *testing.T) (*Engine, string) {
+	t.Helper()
+	e := newInitEngine(t, filepath.Join(t.TempDir(), "data"), nil)
+	if err := e.Recover(testContext(t)); err != nil {
+		t.Fatal(err)
+	}
+	b, err := e.tableIO.NewBuilder(testContext(t), 1, 3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+	for _, r := range []record.Record{rec("a", 1, record.KindPut, "A1"), rec("b", 2, record.KindPut, "B1"), rec("c", 3, record.KindPut, "C1")} {
+		if err := b.Add(r); err != nil {
+			t.Fatal(err)
+		}
+	}
+	entry, err := b.Finalize(testContext(t), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.LockEngine()
+	defer e.UnlockEngine()
+	next := e.view.manifest
+	next.ManifestGeneration++
+	next.NextTableID = 2
+	next.FlushedThroughSequence = 3
+	next.SSTables = []manifest.Table{entry}
+	if err := e.PublishMaintenanceLocked(next, 0); err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range []record.Record{rec("b", 4, record.KindDelete, ""), rec("d", 5, record.KindPut, ""), rec("a", 6, record.KindPut, "A2")} {
+		e.view.active.Apply(r)
+	}
+	return e, filepath.Join(e.cfg.DataDir, "lsm", "sst", entry.File)
+}
+
+// corruptOnlyBlock flips one byte inside the table's only data block.
+func corruptOnlyBlock(t *testing.T, path string) {
+	t.Helper()
+	fi, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	insp, err := sstable.Inspect(path, fi.Size())
+	if err != nil || len(insp.Blocks) != 1 {
+		t.Fatalf("inspect: %v, %d blocks", err, len(insp.Blocks))
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data[insp.Blocks[0].Offset+10] ^= 0xff
+	if err := os.WriteFile(path, data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Engine.Get and Engine.Scan over a recovered engine whose table was
+// opened by the production opener (TableStore): the newest sequence wins
+// across the MemTable and the table, a tombstone is a miss, an empty value
+// is found and not nil, and invalid arguments touch nothing.
+func TestEngineGetScan(t *testing.T) {
+	e, _ := readyEngineWithTable(t)
+	ctx := testContext(t)
+	for key, want := range map[string]*string{"a": ptr("A2"), "b": nil, "c": ptr("C1"), "d": ptr(""), "e": nil} {
+		v, found, err := e.Get(ctx, []byte(key))
+		if err != nil || found != (want != nil) || found && (v == nil || string(v) != *want) {
+			t.Fatalf("Get(%s) = %q %v %v, want %v", key, v, found, err, want)
+		}
+	}
+	var got []string
+	scan := func(limit int) error {
+		got = nil
+		return e.Scan(ctx, []byte("a"), []byte("z"), limit, func(k, v []byte) { got = append(got, string(k)+"="+string(v)) })
+	}
+	if err := scan(10); err != nil || fmt.Sprint(got) != "[a=A2 c=C1 d=]" {
+		t.Fatalf("Scan limit 10 = %v %v", got, err)
+	}
+	if err := scan(2); err != nil || fmt.Sprint(got) != "[a=A2 c=C1]" {
+		t.Fatalf("Scan limit 2 = %v %v", got, err)
+	}
+	if _, _, err := e.Get(ctx, []byte("bad key")); !errors.Is(err, ErrInvalidArgument) {
+		t.Fatalf("Get(bad key) = %v", err)
+	}
+	for _, c := range []struct {
+		start, end string
+		limit      int
+	}{{"b", "a", 1}, {"a", "a", 1}, {"a", "b", 0}, {"", "b", 1}} {
+		if err := e.Scan(ctx, []byte(c.start), []byte(c.end), c.limit, func(_, _ []byte) {}); !errors.Is(err, ErrInvalidArgument) {
+			t.Fatalf("Scan(%+v) = %v", c, err)
+		}
+	}
+	if e.Lifecycle() != LifecycleReady {
+		t.Fatalf("lifecycle %s after reads", e.Lifecycle())
+	}
+}
+
+// A bad block met by GET or SCAN is 500 STORAGE_IO for that request and
+// FAILED with the block's category for the engine (I7, CLAUDE.md §10-D9);
+// every later request is NOT_READY, also one the MemTable could answer.
+func TestEngineReadCorruptionFails(t *testing.T) {
+	for _, op := range []string{"get", "scan"} {
+		t.Run(op, func(t *testing.T) {
+			e, path := readyEngineWithTable(t)
+			corruptOnlyBlock(t, path)
+			ctx := testContext(t)
+			var err error
+			if op == "get" {
+				_, _, err = e.Get(ctx, []byte("c"))
+			} else {
+				err = e.Scan(ctx, []byte("a"), []byte("z"), 10, func(_, _ []byte) {})
+			}
+			var storage *StorageIOError
+			if !errors.As(err, &storage) {
+				t.Fatalf("%s over a bad block = %v, want *StorageIOError", op, err)
+			}
+			st := e.Status()
+			if st.Lifecycle != LifecycleFailed || st.LastFatalError == nil || st.LastFatalError.Code != CategoryDataBlock {
+				t.Fatalf("status %s %+v, want FAILED %s", st.Lifecycle, st.LastFatalError, CategoryDataBlock)
+			}
+			var notReady *NotReadyError
+			if _, _, err := e.Get(ctx, []byte("a")); !errors.As(err, &notReady) {
+				t.Fatalf("Get after FAILED = %v, want *NotReadyError", err)
+			}
+		})
+	}
+}
+
+func ptr(s string) *string { return &s }
