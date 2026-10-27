@@ -69,9 +69,43 @@ func TestCheckWALCrashStates(t *testing.T) {
 			t.Errorf("%s accepted", name)
 		}
 	}
+	// A torn segment without uncovered records may be cut and then removed
+	// by step 13 in the same start: that counts as the cut.
+	gone := tree(t, map[string][]byte{walRel(1): cat(header, n(31, 'x'))})
+	if cut, err := checkWALCrashStates(s0, tail, map[string]bool{}, []*dirState{same, gone}); err != nil || cut != 2 {
+		t.Fatalf("removed torn segment: cut=%d err=%v", cut, err)
+	}
 	// Without a torn tail nothing may shrink.
 	if _, err := checkWALCrashStates(s0, nil, protected, []*dirState{cutState}); err == nil {
 		t.Error("cut without a torn tail accepted")
+	}
+}
+
+func TestSameRecords(t *testing.T) {
+	rec := func(seq int64, key string) walInspectRecord {
+		return walInspectRecord{MutationSequence: seq, Kind: "PUT", Key: key, ValueLength: 3}
+	}
+	seg := func(id int64, recs ...walInspectRecord) walInspectSegment {
+		return walInspectSegment{SegmentID: id, Status: "VALID", Records: recs}
+	}
+	// Sequences 1..2 are covered (flushedThroughSequence 2), 3..4 are not.
+	w0 := &walInspect{Segments: []walInspectSegment{seg(1, rec(1, "a"), rec(2, "b")), seg(2, rec(3, "c"), rec(4, "d"))}}
+	if err := sameRecords(w0, w0, 2, 1); err != nil {
+		t.Fatal(err)
+	}
+	coveredGone := &walInspect{Segments: []walInspectSegment{seg(2, rec(3, "c"), rec(4, "d"))}}
+	if err := sameRecords(w0, coveredGone, 2, 1); err != nil {
+		t.Fatalf("step 13 removed a covered segment: %v", err)
+	}
+	for name, w := range map[string]*walInspect{
+		"uncovered record lost": {Segments: []walInspectSegment{seg(1, rec(1, "a"), rec(2, "b")), seg(2, rec(3, "c"))}},
+		"replay appended copy":  {Segments: []walInspectSegment{seg(2, rec(3, "c"), rec(4, "d")), seg(5, rec(3, "c"))}},
+		"covered copy":          {Segments: []walInspectSegment{seg(1, rec(1, "a"), rec(2, "b")), seg(2, rec(3, "c"), rec(4, "d")), seg(5, rec(2, "b"))}},
+		"covered invented":      {Segments: []walInspectSegment{seg(2, rec(3, "c"), rec(4, "d")), seg(5, rec(1, "z"))}},
+	} {
+		if err := sameRecords(w0, w, 2, 1); err == nil {
+			t.Errorf("%s accepted", name)
+		}
 	}
 }
 

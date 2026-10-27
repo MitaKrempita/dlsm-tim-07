@@ -151,6 +151,13 @@ type walTail struct {
 	ValidEnd int64
 }
 
+func tailRel(t *walTail) string {
+	if t == nil {
+		return ""
+	}
+	return t.Rel
+}
+
 // checkWALCrashStates is the physical oracle over the listing s0 of the
 // crashed volume and the listings after each interrupted start. A WAL
 // segment of s0 only ever keeps a byte prefix of itself and never grows;
@@ -158,8 +165,8 @@ type walTail struct {
 // identical (the prefix rule then pins its bytes); a segment in protected
 // (records above flushedThroughSequence) never disappears; a segment that
 // disappeared never comes back; a new segment never holds more than its
-// header. It returns the number (from 1) of the first state with the cut,
-// or 0 when no state has it.
+// header. It returns the number (from 1) of the first state with the cut
+// (or with the torn segment gone), or 0 when no state has it.
 func checkWALCrashStates(s0 *dirState, tail *walTail, protected map[string]bool, states []*dirState) (int, error) {
 	cut := 0
 	prev := s0
@@ -206,6 +213,11 @@ func checkWALCrashStates(s0 *dirState, tail *walTail, protected map[string]bool,
 			if _, ok := cur.Files[rel]; !ok {
 				return cut, fmt.Errorf("stanje %d: segment %s sa nepokrivenim zapisima je uklonjen", n, rel)
 			}
+		}
+		// A torn segment that held no uncovered record may be removed by
+		// step 13; step 9 cut it before (spec §21.1), so it counts as cut.
+		if _, ok := cur.Files[tailRel(tail)]; tail != nil && !ok && cut == 0 {
+			cut = n
 		}
 		prev = cur
 	}
@@ -401,7 +413,7 @@ func runWAL008(ctx context.Context, env *Env) error {
 		if err != nil {
 			return err
 		}
-		if err = sameRecords(w0, w, n); err != nil {
+		if err = sameRecords(w0, w, s0.Manifest.FlushedThrough, n); err != nil {
 			return Fail(fmt.Sprintf("test/crash-%d", n), "%v", err)
 		}
 		states = append(states, d)
@@ -434,7 +446,7 @@ func runWAL008(ctx context.Context, env *Env) error {
 	if tst.NextSequence == nil || *tst.NextSequence != *cst.NextSequence {
 		return Fail("test/recovery", "nextSequence %s ≠ kontrolin %d", showSeq(tst.NextSequence), *cst.NextSequence)
 	}
-	active, err := oneActive(tst, maxWALID(s0, states))
+	active, err := oneActive(tst, maxWALIDOf(append([]*dirState{s0}, states...)...))
 	if err != nil {
 		return Fail("test/recovery", "%v", err)
 	}
@@ -717,8 +729,10 @@ func recoveryCounters(st *harness.StorageStatus, replayed, cut int64) error {
 	switch {
 	case st.Lifecycle != harness.LifecycleReady:
 		return fmt.Errorf("lifecycle %s", st.Lifecycle)
-	case st.Stats.WalAppendAttempts != 0 || st.Stats.WalBytesWritten != 0:
-		return fmt.Errorf("oporavak je dopisivao u WAL: walAppendAttempts=%d walBytesWritten=%d", st.Stats.WalAppendAttempts, st.Stats.WalBytesWritten)
+	case st.Stats.WalAppendAttempts != 0:
+		// Only walAppendAttempts is limited to mutation frames (§24);
+		// walBytesWritten may count the header of the new segment.
+		return fmt.Errorf("oporavak je dopisivao okvire u WAL: walAppendAttempts=%d", st.Stats.WalAppendAttempts)
 	case st.Stats.WalRecordsReplayed != replayed:
 		return fmt.Errorf("walRecordsReplayed=%d, očekivano %d", st.Stats.WalRecordsReplayed, replayed)
 	case st.Stats.WalTornTailsTruncated != cut:
@@ -754,12 +768,31 @@ func (r *wal008Run) interruptedStart(n *walNode, i int, hook string) error {
 	return nil
 }
 
-// sameRecords requires the valid records of w to be exactly those of w0:
-// replay appends no copy and the cut removes no complete frame.
-func sameRecords(w0, w *walInspect, n int) error {
-	a, b := w0.records(), w.records()
+// sameRecords requires the valid records of w above flushedThrough to be
+// exactly those of w0 (replay appends no copy, the cut removes no complete
+// frame), and every record of w at or below it to be one of w0, at most
+// once: step 13 may remove a fully covered segment (spec §21.1), never add
+// to one.
+func sameRecords(w0, w *walInspect, flushedThrough int64, n int) error {
+	split := func(recs []walInspectRecord) (covered, uncovered []walInspectRecord) {
+		for _, r := range recs {
+			if r.MutationSequence > flushedThrough {
+				uncovered = append(uncovered, r)
+			} else {
+				covered = append(covered, r)
+			}
+		}
+		return covered, uncovered
+	}
+	coveredA, a := split(w0.records())
+	coveredB, b := split(w.records())
 	if !slices.Equal(a, b) {
-		return fmt.Errorf("stanje %d: važeći WAL zapisi %d ≠ %d posle pada (replay dopisao ili odsečen kompletan okvir)", n, len(b), len(a))
+		return fmt.Errorf("stanje %d: nepokriveni WAL zapisi %d ≠ %d posle pada (replay dopisao ili odsečen kompletan okvir)", n, len(b), len(a))
+	}
+	for i, r := range coveredB {
+		if !slices.Contains(coveredA, r) || i > 0 && coveredB[i-1].MutationSequence == r.MutationSequence {
+			return fmt.Errorf("stanje %d: pokriven zapis seq %d nije iz izvora ili je dupliran", n, r.MutationSequence)
+		}
 	}
 	for _, s := range w.Segments {
 		if s.Status != "VALID" && s.Status != "TORN_TAIL" {
@@ -791,15 +824,12 @@ func tailStatus(w *walInspect, tail *walTail, cut bool) error {
 	return nil
 }
 
-// maxWALID is the largest WAL segment ID in s0 and in every state.
-func maxWALID(s0 *dirState, states []*dirState) int64 {
+// maxWALIDOf is the largest WAL segment ID, in wal/ or as a temporary in
+// tmp/ (CLAUDE.md §10-B17), over every listing.
+func maxWALIDOf(states ...*dirState) int64 {
 	var top int64
-	for _, d := range append([]*dirState{s0}, states...) {
-		for rel := range d.Files {
-			if id, ok := walSegmentID(rel); ok {
-				top = max(top, id)
-			}
-		}
+	for _, d := range states {
+		top = max(top, d.maxWALID())
 	}
 	return top
 }

@@ -42,6 +42,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"net/http"
 	"os"
 	"slices"
@@ -172,32 +173,83 @@ func resolveInvalid(segs []builtSegment, param int64) (int, error) {
 	return 0, fmt.Errorf("invalid-segment %d nema raniji neprazan segment", param)
 }
 
-// breakOrder returns a copy of segs whose segment idx restarts its
-// sequences at L (duplicate) or L−1 (decreasing), where L is the highest
-// sequence of the earlier segments; inside the segment they still rise by
-// one, so framing, CRC and the in-segment order stay valid.
-func breakOrder(segs []builtSegment, idx int, decreasing bool) ([]builtSegment, error) {
-	var highest int64
-	for _, s := range segs[:idx] {
-		for _, r := range s.Records {
-			highest = max(highest, r.Sequence)
-		}
-	}
-	start := highest
-	if decreasing {
-		start = highest - 1
-	}
-	if start < 1 {
-		return nil, fmt.Errorf("opadajući redni broj ispod %d nije moguć", highest)
-	}
+func cloneSegments(segs []builtSegment) []builtSegment {
 	out := make([]builtSegment, len(segs))
 	for i, s := range segs {
 		out[i] = builtSegment{WalSegmentID: s.WalSegmentID, Records: slices.Clone(s.Records)}
 	}
+	return out
+}
+
+// invalidLayout returns the layout of the invalid-order volumes, which
+// are independent of the valid one (spec §29.2): segs itself when two
+// segments hold records, otherwise segs with one record moved across a
+// boundary, so every records-per-segment the staff may choose (§30) still
+// has a boundary to break: the last record to the next segment, else the
+// first to the previous one, else (one segment only) the last record into
+// a new segment with the next ID.
+func invalidLayout(segs []builtSegment) []builtSegment {
+	out := cloneSegments(segs)
+	var full []int
+	for i, s := range out {
+		if len(s.Records) > 0 {
+			full = append(full, i)
+		}
+	}
+	if len(full) != 1 {
+		return out
+	}
+	i := full[0]
+	recs := out[i].Records
+	switch {
+	case i+1 < len(out):
+		out[i].Records = recs[:len(recs)-1]
+		out[i+1].Records = []builtRecord{recs[len(recs)-1]}
+	case i > 0:
+		out[i].Records = recs[1:]
+		out[i-1].Records = []builtRecord{recs[0]}
+	case out[i].WalSegmentID < math.MaxInt64:
+		out[i].Records = recs[:len(recs)-1]
+		out = append(out, builtSegment{WalSegmentID: out[i].WalSegmentID + 1, Records: []builtRecord{recs[len(recs)-1]}})
+	default: // the largest ID: the new segment goes before it
+		out[i].Records = recs[1:]
+		out = append([]builtSegment{{WalSegmentID: out[i].WalSegmentID - 1, Records: []builtRecord{recs[0]}}}, out...)
+	}
+	return out
+}
+
+// breakOrder returns a copy of segs whose segment idx restarts its
+// sequences at L (duplicate) or L−1 (decreasing), where L is the highest
+// sequence of the earlier segments; inside the segment they still rise by
+// one, so framing, CRC and the in-segment order stay valid. When L is 1,
+// the earlier sequences move up by one first, so L−1 is still a valid
+// sequence (never 0).
+func breakOrder(segs []builtSegment, idx int, decreasing bool) []builtSegment {
+	out := cloneSegments(segs)
+	highest := func() int64 {
+		var h int64
+		for _, s := range out[:idx] {
+			for _, r := range s.Records {
+				h = max(h, r.Sequence)
+			}
+		}
+		return h
+	}
+	if decreasing && highest() <= 1 {
+		for i := range out[:idx] {
+			for j := range out[i].Records {
+				out[i].Records[j].Sequence++
+			}
+		}
+	}
+	start := highest()
+	if decreasing {
+		start--
+	}
 	for j := range out[idx].Records {
 		out[idx].Records[j].Sequence = start + int64(j)
 	}
-	return out, nil
+	return out
 }
 
 // inspected is r as "inspect wal" shows it.
@@ -215,6 +267,19 @@ func inspectedRecords(recs []builtRecord) []walInspectRecord {
 		out = append(out, r.inspected())
 	}
 	return out
+}
+
+// protectingSegments returns the IDs of the segments that hold records, in
+// ascending order: over the initial manifest (flushedThroughSequence 0)
+// every record is replayed, so these are the segments that protect it.
+func protectingSegments(segs []builtSegment) []int64 {
+	ids := make([]int64, 0, len(segs))
+	for _, s := range segs {
+		if len(s.Records) > 0 {
+			ids = append(ids, s.WalSegmentID)
+		}
+	}
+	return ids
 }
 
 // checkPrepared requires "inspect wal" of a prepared volume to show
@@ -277,7 +342,8 @@ func runWAL007(ctx context.Context, env *Env) error {
 	recs := wal007History(gen, env.Params.Int("sequence-gap"))
 	deltaValue := wal007Value(gen, "D")
 	segs := layoutSegments(ids, counts, recs)
-	invalid, err := resolveInvalid(segs, env.Params.Int("invalid-segment"))
+	invSegs := invalidLayout(segs)
+	invalid, err := resolveInvalid(invSegs, env.Params.Int("invalid-segment"))
 	if err != nil {
 		return Fail("params", "%v", err)
 	}
@@ -285,7 +351,7 @@ func runWAL007(ctx context.Context, env *Env) error {
 	// Independent volumes; the invalid sets first, so a report also shows
 	// how far the cases that need no mutation path got.
 	for _, decreasing := range []bool{false, true} {
-		if err := r.invalidOrder(segs, invalid, decreasing); err != nil {
+		if err := r.invalidOrder(invSegs, invalid, decreasing); err != nil {
 			return err
 		}
 	}
@@ -315,10 +381,7 @@ func (r *wal007Run) invalidOrder(segs []builtSegment, idx int, decreasing bool) 
 	if decreasing {
 		name = "order-decreasing"
 	}
-	bad, err := breakOrder(segs, idx, decreasing)
-	if err != nil {
-		return Fail("params", "%s: %v", name, err)
-	}
+	bad := breakOrder(segs, idx, decreasing)
 	n, d0, err := r.prepare(name, bad)
 	if err != nil {
 		return err
@@ -352,11 +415,12 @@ func (r *wal007Run) invalidOrder(segs []builtSegment, idx int, decreasing bool) 
 	if err = r.save(n, "status-failed", st); err != nil {
 		return err
 	}
-	where := []string{fmt.Sprintf("segment %d", badID), "offset 24"}
-	if st.LastFatalError == nil || st.LastFatalError.Code != wal007SequenceOrd || !containsAll(st.LastFatalError.Message, where) {
-		return Fail(phase, "lastFatalError=%+v, očekivan %s sa %v", st.LastFatalError, wal007SequenceOrd, where)
+	// The category is compared exactly (CLAUDE.md §10-G13); the message
+	// only has to name the segment and the offset, in any wording.
+	if st.LastFatalError == nil || st.LastFatalError.Code != wal007SequenceOrd || !namesSegmentAndOffset(st.LastFatalError.Message, badID) {
+		return Fail(phase, "lastFatalError=%+v, očekivan %s sa segmentom %d i offset-om %d", st.LastFatalError, wal007SequenceOrd, badID, walSegmentHeaderBytes)
 	}
-	if err = waitFailedLog(ctx, n.node.StdoutPath(n.node.Starts()), wal007SequenceOrd, where); err != nil {
+	if err = waitFailedLog(ctx, n.node.StdoutPath(n.node.Starts()), wal007SequenceOrd, badID); err != nil {
 		return Fail(phase, "log: %v", err)
 	}
 	d1, err := readDirState(n.sub.DataDir, true)
@@ -394,35 +458,51 @@ func orderViolationAt(w *walInspect, segs []builtSegment, idx int) error {
 	return nil
 }
 
-func containsAll(s string, parts []string) bool {
-	for _, p := range parts {
-		if !strings.Contains(s, p) {
-			return false
+// namesSegmentAndOffset reports whether text holds the segment ID and the
+// offset of the first frame (24) as numbers, in any wording: "segment 9",
+// a file name with the 20-digit ID, "offset 24" or "byte 24" all count.
+// When the ID is 24 itself, the number must appear twice.
+func namesSegmentAndOffset(text string, walSegmentID int64) bool {
+	idSeen, offsetSeen := 0, 0
+	for _, tok := range strings.FieldsFunc(text, func(r rune) bool { return r < '0' || r > '9' }) {
+		v, err := strconv.ParseInt(tok, 10, 64)
+		if err != nil {
+			continue
+		}
+		if v == walSegmentID {
+			idSeen++
+		}
+		if v == walSegmentHeaderBytes {
+			offsetSeen++
 		}
 	}
-	return true
+	if walSegmentID == walSegmentHeaderBytes {
+		return idSeen >= 2
+	}
+	return idSeen > 0 && offsetSeen > 0
 }
 
 // waitFailedLog polls the JSON Lines log at path (bounded by ctx) for the
-// engine.failed event with category and every part in its message. The
-// event is written next to the status change, so it may trail it.
-func waitFailedLog(ctx context.Context, path, category string, parts []string) error {
+// engine.failed event with category whose message names the segment and
+// offset 24. The event is written next to the status change, so it may
+// trail it.
+func waitFailedLog(ctx context.Context, path, category string, walSegmentID int64) error {
 	tick := time.NewTicker(harness.DefaultPollInterval)
 	defer tick.Stop()
 	for {
-		found, err := hasFailedLog(path, category, parts)
+		found, err := hasFailedLog(path, category, walSegmentID)
 		if err != nil || found {
 			return err
 		}
 		select {
 		case <-ctx.Done():
-			return fmt.Errorf("nema engine.failed sa category=%s i %v u %s: %w", category, parts, path, ctx.Err())
+			return fmt.Errorf("nema engine.failed sa category=%s, segmentom %d i offset-om 24 u %s: %w", category, walSegmentID, path, ctx.Err())
 		case <-tick.C:
 		}
 	}
 }
 
-func hasFailedLog(path, category string, parts []string) (bool, error) {
+func hasFailedLog(path, category string, walSegmentID int64) (bool, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return false, err
@@ -437,7 +517,7 @@ func hasFailedLog(path, category string, parts []string) (bool, error) {
 			Message  string `json:"message"`
 		}
 		if json.Unmarshal(sc.Bytes(), &line) == nil && line.Event == "engine.failed" &&
-			line.Category == category && containsAll(line.Message, parts) {
+			line.Category == category && namesSegmentAndOffset(line.Message, walSegmentID) {
 			return true, nil
 		}
 	}
@@ -488,10 +568,10 @@ func (r *wal007Run) valid(segs []builtSegment, recs []builtRecord, deltaValue []
 		if im.EntryCount != int64(len(keys)) {
 			return Fail("valid/recovery", "oporavljena nepromenljiva MemTable ima %d ključeva, očekivano %d", im.EntryCount, len(keys))
 		}
-		for _, id := range im.WalSegmentIDs {
-			if !slices.ContainsFunc(segs, func(s builtSegment) bool { return s.WalSegmentID == id && len(s.Records) > 0 }) {
-				return Fail("valid/recovery", "oporavljena MemTable vezana za segment %d koji nije pripremljen neprazan", id)
-			}
+		// Bound to every old segment that protects it (§21.2 step 10): with
+		// flushedThroughSequence 0 that is every non-empty prepared segment.
+		if want := protectingSegments(segs); !slices.Equal(im.WalSegmentIDs, want) {
+			return Fail("valid/recovery", "oporavljena MemTable vezana za segmente %v, očekivano %v", im.WalSegmentIDs, want)
 		}
 	}
 	r.env.OraclePassed("valid: replay 6 zapisa, nextSequence, nov ACTIVE segment")
