@@ -206,16 +206,17 @@ func showInt64(p *int64) string {
 
 // mdl001BadRecord is one rejected request in the report.
 type mdl001BadRecord struct {
-	Index      int    `json:"index"`
-	Name       string `json:"name"`
-	Method     string `json:"method"`
-	Path       string `json:"path"`
-	BodyBytes  int    `json:"bodyBytes"`
-	RequestID  string `json:"requestId"`
-	WantCode   string `json:"wantCode"`
-	Outcome    string `json:"outcome"`
-	HTTPStatus int    `json:"httpStatus,omitempty"`
-	Code       string `json:"code,omitempty"`
+	Index      int               `json:"index"`
+	Name       string            `json:"name"`
+	Method     string            `json:"method"`
+	Path       string            `json:"path"`
+	BodyBytes  int               `json:"bodyBytes"`
+	Headers    map[string]string `json:"headers"` // as sent (sentHeaders); the trace shows the scenario's timeout
+	RequestID  string            `json:"requestId"`
+	WantCode   string            `json:"wantCode"`
+	Outcome    string            `json:"outcome"`
+	HTTPStatus int               `json:"httpStatus,omitempty"`
+	Code       string            `json:"code,omitempty"`
 }
 
 // mdl001InvalidPhase is the phase in the report: the snapshot before the
@@ -251,7 +252,7 @@ func (r *mdl001Run) invalidPhase() error {
 		res := r.call(d, b.Req)
 		r.rep.Counters.InvalidRequests++
 		p.Requests = append(p.Requests, mdl001BadRecord{Index: i, Name: b.Name, Method: b.Req.Method, Path: shortPath(b.Req.Path),
-			BodyBytes: len(b.Req.Body), RequestID: res.RequestID, WantCode: b.Code, Outcome: string(res.Outcome),
+			BodyBytes: len(b.Req.Body), Headers: sentHeaders(b.Req, r.cfg.RequestTimeoutMs), RequestID: res.RequestID, WantCode: b.Code, Outcome: string(res.Outcome),
 			HTTPStatus: res.HTTPStatus, Code: res.Envelope.Code})
 		if err := res.Expect(http.StatusBadRequest, b.Code); err != nil {
 			return r.failCall(phase+"/"+b.Name, d, res, err)
@@ -288,4 +289,22 @@ func shortPath(p string) string {
 		return p
 	}
 	return p[:64] + fmt.Sprintf("…(%d B)", len(p))
+}
+
+// headerOmitted stands for an X-Request-Id the request does not send.
+const headerOmitted = "(izostavljen)"
+
+// sentHeaders is what the client sends of X-Request-Timeout-Ms and
+// X-Request-Id for req called with the scenario's timeoutMs: a header of
+// the request replaces the timeout (harness.Client.Call), and the client's
+// own trace still shows timeoutMs, so the report keeps the real value.
+func sentHeaders(req harness.Request, timeoutMs int) map[string]string {
+	h := map[string]string{"X-Request-Timeout-Ms": strconv.Itoa(timeoutMs), "X-Request-Id": req.RequestID}
+	if v, ok := req.Header[http.CanonicalHeaderKey("X-Request-Timeout-Ms")]; ok {
+		h["X-Request-Timeout-Ms"] = strings.Join(v, ",")
+	}
+	if req.OmitRequestID {
+		h["X-Request-Id"] = headerOmitted
+	}
+	return h
 }

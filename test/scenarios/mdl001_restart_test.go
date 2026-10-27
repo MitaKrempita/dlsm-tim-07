@@ -73,14 +73,17 @@ func TestMDL001SeenTracksLargest(t *testing.T) {
 	if s.WALSegmentID != 9 || s.TableID != 12 {
 		t.Fatalf("immutable WAL and inputs not seen: %+v", s)
 	}
-	s.addDir(testDir()) // temporary table 9 < 12, WAL 4 < 9, generation 4 < 6
-	if s.TableID != 12 || s.WALSegmentID != 9 || s.ManifestGeneration != 6 {
+	s.addDir(testDir()) // tables 3 and 6 < 12, WAL 4 < 9, generation 4 < 6
+	if s.TableID != 12 || s.ReservedTableID != 9 || s.WALSegmentID != 9 || s.ManifestGeneration != 6 {
 		t.Fatalf("a smaller directory lowered a maximum: %+v", s)
 	}
+	// Published IDs come only from the manifest; orphan 7 and temporary 9
+	// are reserved, not published (spec §18: nextTableId covers the IDs
+	// reserved before that manifest, not after it).
 	var d mdl001Seen
 	d.addDir(testDir())
-	if want := (mdl001Seen{Sequence: 20, WALSegmentID: 4, TableID: 9, ManifestGeneration: 4}); d != want {
-		t.Fatalf("from directory: %+v, want %+v (temporary table 9, flushedThrough 20)", d, want)
+	if want := (mdl001Seen{Sequence: 20, WALSegmentID: 4, TableID: 6, ReservedTableID: 9, ManifestGeneration: 4}); d != want {
+		t.Fatalf("from directory: %+v, want %+v (published 6, temporary table 9, flushedThrough 20)", d, want)
 	}
 	d.addTables(15, 2)
 	if d.TableID != 15 {
@@ -127,6 +130,52 @@ func TestMDL001CheckRestartIDs(t *testing.T) {
 		if err := checkRestartIDs(seen, st); err == nil {
 			t.Errorf("%s: accepted", name)
 		}
+	}
+}
+
+// A SIGKILL during a flush or compaction leaves tmp/sst-9.sst.tmp (and
+// orphan 7) under a manifest with nextTableId 8. Recovery moves its
+// allocator past 9, but the status serves the durable manifest until the
+// next publication: nextTableId 8 is correct there.
+func TestMDL001RestartIgnoresReservedTableIDs(t *testing.T) {
+	var seen mdl001Seen
+	seen.addDir(testDir())
+	st := &harness.StorageStatus{
+		Lifecycle:      harness.LifecycleReady,
+		NextSequence:   harness.Int64(21),
+		ActiveMemtable: &harness.MemtableStatus{WalSegmentID: 5},
+		WALSegments:    []harness.WALSegmentStatus{{SegmentID: 5, Role: "ACTIVE"}},
+		Manifest:       &harness.ManifestStatus{ManifestGeneration: 4, NextTableID: 8},
+	}
+	if err := checkRestartIDs(seen, st); err != nil {
+		t.Fatalf("durable nextTableId 8 over reserved 9: %v", err)
+	}
+	st.Manifest.NextTableID = 6
+	if err := checkRestartIDs(seen, st); err == nil {
+		t.Fatal("nextTableId 6 at published table 6: accepted")
+	}
+}
+
+// After a restart every newly published table must be above every ID seen
+// before it, reserved ones included: the IDs never collide (spec §29.6).
+func TestMDL001NewTablesAbove(t *testing.T) {
+	known := map[int64]bool{3: true, 6: true}
+	if err := newTablesAbove(known, 9, []int64{3, 6, 10}); err != nil {
+		t.Fatalf("known 3, 6 and new 10 over floor 9: %v", err)
+	}
+	if !known[10] {
+		t.Fatal("new table 10 not remembered")
+	}
+	if err := newTablesAbove(known, 9, []int64{10}); err != nil {
+		t.Fatalf("table 10 seen again: %v", err)
+	}
+	for _, id := range []int64{9, 7, 1} { // the temporary ID, the orphan, an ID below both
+		if err := newTablesAbove(known, 9, []int64{id}); err == nil {
+			t.Errorf("new table %d at or below floor 9: accepted", id)
+		}
+	}
+	if err := newTablesAbove(map[int64]bool{}, 0, []int64{1, 2}); err != nil {
+		t.Fatalf("first tables without a restart: %v", err)
 	}
 }
 

@@ -37,9 +37,12 @@
 //     PUBLISHED, and an automatic compaction observed in maintenance status
 //     and published by compactionPublications. After every restart: the
 //     stopped directory's manifest references only present, well-named
-//     files and did not go back; nextSequence, the new ACTIVE WAL segment
-//     and nextTableId are above every sequence and ID seen before; orphan
-//     and temporary files are removed and never referenced; the status
+//     files and did not go back; nextSequence and the new ACTIVE WAL
+//     segment are above every sequence and ID seen before, nextTableId
+//     above every published table ID, and every table published after
+//     the restart above every table ID seen before it, orphans and
+//     temporary outputs included; orphan and temporary files are removed
+//     and never referenced; the status
 //     serves MANIFEST.json; maintenance back to NONE/IDLE. A bad request
 //     changes neither nextSequence, the WAL counters and segment lengths,
 //     the MemTables, the manifest nor any file. The final inspectors
@@ -62,6 +65,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"math/rand/v2"
@@ -115,19 +119,25 @@ var mdl001Params = []ParamSpec{
 		Help: "najveća generisana vrednost (§30 prazne vrednosti i vrednosti maksimalne veličine)"},
 	{Name: "request-timeout-ms", Kind: IntParam, Default: "5000", Min: 100, Max: 10_000,
 		Help: "X-Request-Timeout-Ms svake javne operacije (PI §17.2); ne podiže se da bi kampanja prošla"},
+	{Name: "value-shape", Kind: StringParam, Default: "10/15/40/30",
+		Help: "procenti PUT vrednosti prazne/ponovljene/1-64 B/65-4096 B, zbir najviše 100; ostatak je preko 4 KiB, od toga svaka deseta tačno max-value-bytes (§29.6 raspodela veličina vrednosti; §30)"},
+	{Name: "restart-at", Kind: StringParam, Default: "seed",
+		Help: "mesta restarta: seed (iz seed-a) ili granice odvojene zarezom, granica b je između operacija b-1 i b, u 1..operations-1, najmanje restarts komada (§29.6 mesta restarta; §30)"},
 }
 
 // mdl001Config holds the resolved parameters.
 type mdl001Config struct {
-	Operations       int       `json:"operations"`
-	KeySpace         int       `json:"keySpace"`
-	Mix              model.Mix `json:"mix"`
-	MaxValueBytes    int       `json:"maxValueBytes"`
-	MemtableMaxBytes int64     `json:"memtableMaxBytes"`
-	MinFlushes       int       `json:"minManualFlushes"`
-	MinCompactions   int       `json:"minCompactions"`
-	Restarts         int       `json:"restarts"`
-	RequestTimeoutMs int       `json:"requestTimeoutMs"`
+	Operations       int              `json:"operations"`
+	KeySpace         int              `json:"keySpace"`
+	Mix              model.Mix        `json:"mix"`
+	MaxValueBytes    int              `json:"maxValueBytes"`
+	MemtableMaxBytes int64            `json:"memtableMaxBytes"`
+	MinFlushes       int              `json:"minManualFlushes"`
+	MinCompactions   int              `json:"minCompactions"`
+	Restarts         int              `json:"restarts"`
+	RequestTimeoutMs int              `json:"requestTimeoutMs"`
+	Values           model.ValueShape `json:"valueShape"`
+	RestartAt        []int            `json:"restartAt"` // nil: the seed places the restarts
 }
 
 // mdl001ConfigFrom reads the resolved parameters.
@@ -136,7 +146,17 @@ func mdl001ConfigFrom(p Params) (mdl001Config, error) {
 	if err != nil {
 		return mdl001Config{}, err
 	}
+	values, err := parseValueShape(p.String("value-shape"))
+	if err != nil {
+		return mdl001Config{}, err
+	}
+	restartAt, err := parseRestartAt(p.String("restart-at"))
+	if err != nil {
+		return mdl001Config{}, err
+	}
 	return mdl001Config{
+		Values:           values,
+		RestartAt:        restartAt,
 		Operations:       int(p.Int("operations")),
 		KeySpace:         int(p.Int("key-space")),
 		Mix:              mix,
@@ -151,29 +171,69 @@ func mdl001ConfigFrom(p Params) (mdl001Config, error) {
 
 // parseMix parses "P/D/G/S": four decimal percentages that sum to 100.
 func parseMix(s string) (model.Mix, error) {
-	parts := strings.Split(s, "/")
-	if len(parts) != 4 {
-		return model.Mix{}, fmt.Errorf("mix %q: očekivano PUT/DELETE/GET/SCAN, npr. 45/20/20/15", s)
+	n, sum, err := parsePercents("mix", s, "PUT/DELETE/GET/SCAN, npr. 45/20/20/15")
+	if err != nil {
+		return model.Mix{}, err
 	}
-	var n [4]int
-	for i, part := range parts {
-		v, err := strconv.Atoi(part)
-		if err != nil || v < 0 || part != strconv.Itoa(v) {
-			return model.Mix{}, fmt.Errorf("mix %q: %q nije nenegativan ceo procenat", s, part)
-		}
-		n[i] = v
-	}
-	if n[0]+n[1]+n[2]+n[3] != 100 {
-		return model.Mix{}, fmt.Errorf("mix %q: zbir je %d, ne 100", s, n[0]+n[1]+n[2]+n[3])
+	if sum != 100 {
+		return model.Mix{}, fmt.Errorf("mix %q: zbir je %d, ne 100", s, sum)
 	}
 	return model.Mix{Put: n[0], Delete: n[1], Get: n[2], Scan: n[3]}, nil
 }
 
+// parseValueShape parses "E/R/S/M": the percentages of empty, repeated,
+// 1..64-byte and 65..4096-byte values, summing to at most 100.
+func parseValueShape(s string) (model.ValueShape, error) {
+	n, sum, err := parsePercents("value-shape", s, "prazne/ponovljene/1-64 B/65-4096 B, npr. 10/15/40/30")
+	if err != nil {
+		return model.ValueShape{}, err
+	}
+	if sum > 100 {
+		return model.ValueShape{}, fmt.Errorf("value-shape %q: zbir je %d, više od 100", s, sum)
+	}
+	return model.ValueShape{Empty: n[0], Repeat: n[1], Small: n[2], Medium: n[3]}, nil
+}
+
+// parsePercents parses four "/"-separated non-negative decimal integers.
+func parsePercents(name, s, want string) (n [4]int, sum int, err error) {
+	parts := strings.Split(s, "/")
+	if len(parts) != 4 {
+		return n, 0, fmt.Errorf("%s %q: očekivano %s", name, s, want)
+	}
+	for i, part := range parts {
+		v, err := strconv.Atoi(part)
+		if err != nil || v < 0 || part != strconv.Itoa(v) {
+			return n, 0, fmt.Errorf("%s %q: %q nije nenegativan ceo procenat", name, s, part)
+		}
+		n[i], sum = v, sum+v
+	}
+	return n, sum, nil
+}
+
+// parseRestartAt parses "seed" (nil: the seed places the restarts) or
+// comma-separated boundaries, returned sorted. Their range and number
+// depend on operations and restarts and are checked with the plan.
+func parseRestartAt(s string) ([]int, error) {
+	if s == "seed" {
+		return nil, nil
+	}
+	var out []int
+	for _, part := range strings.Split(s, ",") {
+		v, err := strconv.Atoi(part)
+		if err != nil || v < 0 || part != strconv.Itoa(v) {
+			return nil, fmt.Errorf("restart-at %q: %q nije granica (nenegativan ceo broj)", s, part)
+		}
+		out = append(out, v)
+	}
+	slices.Sort(out)
+	return out, nil
+}
+
 // genConfig is the team's default generator with the scenario's mix, key
-// space and largest value.
+// space, largest value and value shape.
 func (c mdl001Config) genConfig() model.GenConfig {
 	g := model.DefaultGenConfig()
-	g.Mix, g.KeySpace, g.MaxValueBytes = c.Mix, c.KeySpace, c.MaxValueBytes
+	g.Mix, g.KeySpace, g.MaxValueBytes, g.Values = c.Mix, c.KeySpace, c.MaxValueBytes, c.Values
 	return g
 }
 
@@ -275,6 +335,20 @@ func newMDL001Stream(seed uint64, cfg mdl001Config) (*mdl001Stream, error) {
 		Restarts:    drawBoundaries(r, cfg.Restarts, cfg.Operations),
 	}}
 	s.makeupSeed = r.Uint64()
+	// restart-at replaces only the places: the seeded ones are still
+	// drawn, so the operations and the rest of the schedule stay the seed's.
+	if cfg.RestartAt != nil {
+		if len(cfg.RestartAt) < cfg.Restarts {
+			return nil, fmt.Errorf("restart-at %v: %d mesta, restarts traži najmanje %d", cfg.RestartAt, len(cfg.RestartAt), cfg.Restarts)
+		}
+		for _, b := range cfg.RestartAt {
+			if b < 1 || b > cfg.Operations-1 {
+				return nil, fmt.Errorf("restart-at %v: granica %d van 1..%d", cfg.RestartAt, b, cfg.Operations-1)
+			}
+		}
+		s.schedule.Restarts = slices.Clone(cfg.RestartAt)
+		slices.Sort(s.schedule.Restarts)
+	}
 	return s, nil
 }
 
@@ -542,10 +616,12 @@ type mdl001Run struct {
 	node *harness.ChildProcess
 	cl   *harness.Client
 
-	epoch             int64      // resetEpoch of the measured interval of the current process
-	manualCompactions int64      // PUBLISHED manual compactions since epoch, for the automatic count
-	autoBase          int64      // automatic compactions counted by earlier processes
-	seen              mdl001Seen // largest sequence and IDs seen so far
+	epoch             int64          // resetEpoch of the measured interval of the current process
+	manualCompactions int64          // PUBLISHED manual compactions since epoch, for the automatic count
+	autoBase          int64          // automatic compactions counted by earlier processes
+	seen              mdl001Seen     // largest sequence and IDs seen so far
+	knownTables       map[int64]bool // every published table ID seen so far
+	tableFloor        int64          // largest table ID seen before the last restart (newTablesAbove)
 	phaseTime         map[string]time.Duration
 	flushDebt         int
 	compactDebt       int
@@ -573,7 +649,7 @@ func runMDL001(ctx context.Context, env *Env) (err error) {
 		return Fail("plan", "%v", err)
 	}
 	r := &mdl001Run{ctx: ctx, env: env, c: env.Case, cfg: cfg, plan: plan, stream: stream, keys: stream.gen.Keys(),
-		m: model.New(), makeup: harness.NewGen(stream.makeupSeed), began: time.Now(),
+		m: model.New(), makeup: harness.NewGen(stream.makeupSeed), began: time.Now(), knownTables: map[int64]bool{},
 		rep: &mdl001Report{SchemaVersion: 1, CaseID: env.Case.ID(), Seed: plan.Seed, MakeupSeed: plan.MakeupSeed,
 			PlanDigest: plan.Digest, Config: cfg, Schedule: plan.Schedule,
 			Maintenance: []mdl001MaintenanceRecord{}, Restarts: []mdl001RestartRecord{},
@@ -605,8 +681,10 @@ func (r *mdl001Run) finish(runErr error) error {
 	if err == nil {
 		_, err = r.c.SaveArtifact(mdl001Art, append(data, '\n'))
 	}
-	if err != nil && runErr == nil {
-		runErr = Fail("report", "%s: %v", mdl001Art, err)
+	if err != nil {
+		// A failed run keeps its own phase (the runner finds it with
+		// errors.As); the lost report is said beside it.
+		runErr = errors.Join(runErr, Fail("report", "%s: %v", mdl001Art, err))
 	}
 	return runErr
 }
@@ -665,7 +743,9 @@ func (r *mdl001Run) execute() error {
 		op := r.stream.gen.Next()
 		d := describeOp(op)
 		if !d.same(r.plan.Ops[i]) {
-			return Fail("plan", "operacija %d (%+v) nije jednaka planu (%+v): tok nije deterministički", i, d, r.plan.Ops[i])
+			index := i
+			return r.fail("plan", &mdl001Failure{OperationIndex: &index, Operation: &d},
+				"operacija %d (%+v) nije jednaka planu (%+v): tok nije deterministički", i, d, r.plan.Ops[i])
 		}
 		t := time.Now()
 		if err := r.runOp(op, d); err != nil {
@@ -846,7 +926,9 @@ func (r *mdl001Run) manualFlush(boundary int, reason string) (bool, error) {
 	g := out.ManifestGeneration
 	r.rep.Maintenance = append(r.rep.Maintenance, mdl001MaintenanceRecord{Boundary: boundary, Kind: "FLUSH", Reason: reason,
 		Result: out.Result, ManifestGeneration: &g, TableIDs: out.PublishedTableIDs})
-	r.seen.addTables(out.PublishedTableIDs...)
+	if err := r.tables(out.PublishedTableIDs...); err != nil {
+		return false, r.fail(r.phaseNow(), nil, "ručni flush (%s, %s): %v", reason, r.where, err)
+	}
 	r.env.RecordID("manifestGeneration", strconv.FormatInt(g, 10))
 	r.before = append(r.before, "FLUSH "+out.Result)
 	if out.Result != "PUBLISHED" {
@@ -857,7 +939,20 @@ func (r *mdl001Run) manualFlush(boundary int, reason string) (bool, error) {
 	if reason == reasonPrep {
 		r.rep.Counters.PrepFlushes++
 	}
+	// The engine queues an automatic compaction under engineLock before the
+	// flush answers (spec §20.1), so the status read right away shows it,
+	// unless the worker already finished it.
+	if _, err := r.readStatus("odmah posle ručnog flush-a"); err != nil {
+		return false, r.fail(r.phaseNow(), nil, "status posle ručnog flush-a (%s): %v", r.where, err)
+	}
 	return true, r.maintenanceScan("flush")
+}
+
+// tables takes published table IDs: the largest one seen, and the guard
+// that a table new to the run is above the last restart's floor.
+func (r *mdl001Run) tables(ids ...int64) error {
+	r.seen.addTables(ids...)
+	return newTablesAbove(r.knownTables, r.tableFloor, ids)
 }
 
 // manualCompaction runs one manual compaction over an idle node with at
@@ -893,9 +988,12 @@ func (r *mdl001Run) manualCompaction(boundary int, reason string) (bool, error) 
 	g := out.ManifestGeneration
 	r.rep.Maintenance = append(r.rep.Maintenance, mdl001MaintenanceRecord{Boundary: boundary, Kind: "COMPACTION", Reason: reason,
 		Result: out.Result, ManifestGeneration: &g, TableIDs: out.InputTableIDs, OutputTableID: out.OutputTableID})
-	r.seen.addTables(out.InputTableIDs...)
+	ids := slices.Clone(out.InputTableIDs)
 	if out.OutputTableID != nil {
-		r.seen.addTables(*out.OutputTableID)
+		ids = append(ids, *out.OutputTableID)
+	}
+	if err := r.tables(ids...); err != nil {
+		return false, r.fail(r.phaseNow(), nil, "ručni compaction (%s, %s): %v", reason, r.where, err)
 	}
 	r.env.RecordID("manifestGeneration", strconv.FormatInt(g, 10))
 	r.before = append(r.before, "COMPACTION "+out.Result)
@@ -951,6 +1049,16 @@ func (r *mdl001Run) waitIdle(what string) (*harness.StorageStatus, error) {
 func (r *mdl001Run) observe(st *harness.StorageStatus, where string) {
 	r.lastStatus, r.lastStatusAt = st, where
 	r.seen.addStatus(st)
+	ids := make([]int64, 0, len(st.SSTables))
+	for _, t := range st.SSTables {
+		ids = append(ids, t.TableID)
+	}
+	if m := st.Maintenance; m != nil {
+		ids = append(ids, m.InputTableIDs...)
+	}
+	if err := newTablesAbove(r.knownTables, r.tableFloor, ids); err != nil && r.statusErr == nil {
+		r.statusErr = fmt.Errorf("%v (%s)", err, where)
+	}
 	if st.Manifest != nil {
 		r.env.RecordID("manifestGeneration", strconv.FormatInt(st.Manifest.ManifestGeneration, 10))
 	}
@@ -979,10 +1087,13 @@ func (r *mdl001Run) observe(st *harness.StorageStatus, where string) {
 				g := st.Manifest.ManifestGeneration
 				a.ManifestGeneration = &g
 			}
-			if data, err := json.MarshalIndent(st, "", "  "); err == nil {
-				if path, err := r.c.SaveArtifact(mdl001AutoArt, append(data, '\n')); err == nil {
-					a.StatusArtifact = path
-				}
+			// The status is the evidence: without its artifact the run fails.
+			data, err := json.MarshalIndent(st, "", "  ")
+			if err == nil {
+				a.StatusArtifact, err = r.c.SaveArtifact(mdl001AutoArt, append(data, '\n'))
+			}
+			if err != nil && r.statusErr == nil {
+				r.statusErr = fmt.Errorf("%s: %v", mdl001AutoArt, err)
 			}
 		}
 	}

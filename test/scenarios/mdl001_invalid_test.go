@@ -313,3 +313,34 @@ func TestMDL001SnapshotDiff(t *testing.T) {
 		}
 	}
 }
+
+// The report records the headers actually sent: a header of the request
+// replaces the scenario's timeout, an omitted X-Request-Id is shown as
+// omitted (CLAUDE.md §10-K17).
+func TestMDL001BadRequestHeaders(t *testing.T) {
+	byName := map[string]mdl001BadRequest{}
+	for _, b := range mdl001BadRequests("CP1-MDL-001", 7, testKeys(t)) {
+		byName[b.Name] = b
+	}
+	for name, want := range map[string]map[string]string{
+		"timeout/put-below-100":      {"X-Request-Timeout-Ms": "99", "X-Request-Id": "CP1-MDL-001.7.bad-32"},
+		"timeout/put-empty":          {"X-Request-Timeout-Ms": "", "X-Request-Id": "CP1-MDL-001.7.bad-35"},
+		"base64/not-base64":          {"X-Request-Timeout-Ms": "5000", "X-Request-Id": "CP1-MDL-001.7.bad-0"},
+		"request-id/put-missing":     {"X-Request-Timeout-Ms": "5000", "X-Request-Id": headerOmitted},
+		"request-id/delete-too-long": {"X-Request-Timeout-Ms": "5000", "X-Request-Id": strings.Repeat("r", harness.MaxRequestIDLength+1)},
+	} {
+		b, ok := byName[name]
+		if !ok {
+			t.Fatalf("no bad request %s", name)
+		}
+		got := sentHeaders(b.Req, 5000)
+		if len(got) != len(want) {
+			t.Errorf("%s: headers %v, want %v", name, got, want)
+		}
+		for k, v := range want {
+			if got[k] != v {
+				t.Errorf("%s: %s = %q, want %q", name, k, got[k], v)
+			}
+		}
+	}
+}

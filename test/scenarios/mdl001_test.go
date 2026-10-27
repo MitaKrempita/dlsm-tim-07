@@ -16,6 +16,7 @@ func testMDL001Config() mdl001Config {
 	return mdl001Config{
 		Operations: 300, KeySpace: model.MinKeySpace, Mix: model.DefaultMix, MaxValueBytes: harness.MaxValueLength,
 		MemtableMaxBytes: 16384, MinFlushes: 20, MinCompactions: 5, Restarts: 10, RequestTimeoutMs: 5000,
+		Values: model.DefaultGenConfig().Values,
 	}
 }
 
@@ -28,6 +29,7 @@ func TestMDL001ParamsDefaults(t *testing.T) {
 	want := map[string]string{
 		"operations": "10000", "key-space": "512", "mix": "45/20/20/15", "min-manual-flushes": "20",
 		"min-compactions": "5", "restarts": "10", "max-value-bytes": "262144", "request-timeout-ms": "5000",
+		"value-shape": "10/15/40/30", "restart-at": "seed",
 	}
 	for name, v := range want {
 		if got := p.Values()[name]; got != v {
@@ -45,8 +47,96 @@ func TestMDL001ParamsDefaults(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.Mix != model.DefaultMix || cfg.Operations != 10000 || cfg.KeySpace != 512 || cfg.RequestTimeoutMs != 5000 {
+	if cfg.Mix != model.DefaultMix || cfg.Operations != 10000 || cfg.KeySpace != 512 || cfg.RequestTimeoutMs != 5000 ||
+		cfg.Values != model.DefaultGenConfig().Values || cfg.RestartAt != nil {
 		t.Errorf("config from defaults: %+v", cfg)
+	}
+}
+
+// The staff vary the value size distribution and the restart places
+// (spec §29.6 "Varijacije nastavnog osoblja"; CLAUDE.md §10-K11).
+func TestMDL001ParamsValueShapeAndRestartAt(t *testing.T) {
+	p, err := ResolveParams(mdl001Params, map[string]string{"value-shape": "50/0/50/0", "restart-at": "9,3,3"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := mdl001ConfigFrom(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Values != (model.ValueShape{Empty: 50, Small: 50}) || !slices.Equal(cfg.RestartAt, []int{3, 3, 9}) {
+		t.Errorf("config: values %+v, restartAt %v", cfg.Values, cfg.RestartAt)
+	}
+	for _, bad := range []map[string]string{
+		{"value-shape": "60/50/0/0"}, {"value-shape": "1/2/3"}, {"value-shape": "a/b/c/d"}, {"value-shape": "-1/0/0/0"},
+		{"restart-at": "x"}, {"restart-at": "1,,2"}, {"restart-at": " 1"}, {"restart-at": "1,-2"},
+	} {
+		p, err := ResolveParams(mdl001Params, bad)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := mdl001ConfigFrom(p); err == nil {
+			t.Errorf("%v: accepted", bad)
+		}
+	}
+}
+
+// The value shape reaches the generator: all-empty values give only empty
+// PUTs.
+func TestMDL001ValueShapeReachesGenerator(t *testing.T) {
+	cfg := testMDL001Config()
+	cfg.Values = model.ValueShape{Empty: 100}
+	p, err := buildMDL001Plan(5, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	puts := 0
+	for _, op := range p.Ops {
+		if op.Kind == "PUT" {
+			puts++
+			if *op.ValueLen != 0 {
+				t.Fatalf("operation %d: PUT of %d B with value-shape 100/0/0/0", op.Index, *op.ValueLen)
+			}
+		}
+	}
+	if puts == 0 {
+		t.Fatal("no PUT")
+	}
+}
+
+// restart-at replaces only the restart places: the other draws, and so
+// the operations and the maintenance schedule, stay those of the seed.
+func TestMDL001PlanRestartAt(t *testing.T) {
+	cfg := testMDL001Config()
+	seeded, err := buildMDL001Plan(3, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.RestartAt = []int{1, 1, 2, 3, 50, 100, 150, 200, 250, 299}
+	p, err := buildMDL001Plan(3, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(p.Schedule.Restarts, cfg.RestartAt) {
+		t.Errorf("restarts %v, want %v", p.Schedule.Restarts, cfg.RestartAt)
+	}
+	if !slices.Equal(p.Schedule.Flushes, seeded.Schedule.Flushes) || !slices.Equal(p.Schedule.Compactions, seeded.Schedule.Compactions) ||
+		!slices.EqualFunc(p.Ops, seeded.Ops, mdl001OpDesc.same) || p.MakeupSeed != seeded.MakeupSeed {
+		t.Error("restart-at changed another part of the plan")
+	}
+	if p.Digest == seeded.Digest {
+		t.Error("restart-at did not change the plan digest")
+	}
+	for name, at := range map[string][]int{
+		"before the first operation": {0, 1, 2, 3, 4, 5, 6, 7, 8, 9},
+		"after the last operation":   {1, 2, 3, 4, 5, 6, 7, 8, 9, 300},
+		"fewer than restarts":        {1, 2, 3},
+	} {
+		c := testMDL001Config()
+		c.RestartAt = at
+		if _, err := buildMDL001Plan(3, c); err == nil {
+			t.Errorf("%s %v: accepted", name, at)
+		}
 	}
 }
 

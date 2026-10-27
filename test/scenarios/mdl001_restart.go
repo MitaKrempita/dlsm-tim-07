@@ -28,12 +28,36 @@ import (
 // response or stopped directory (spec §29.6: sequence numbers and file IDs
 // never collide, the manifest never goes back). nextSequence and
 // nextTableId are not themselves seen IDs: they are what a restart is
-// checked against.
+// checked against. TableID is the largest published table ID (a manifest,
+// the status, a maintenance response); ReservedTableID the largest table
+// ID of a file in sst/ or tmp/ of a stopped directory, orphans and
+// temporary outputs included. The status serves the durable manifest's
+// nextTableId, which covers only the IDs reserved before that manifest
+// (spec §18), so a restart compares it with TableID; ReservedTableID
+// bounds the tables published after the restart (newTablesAbove).
 type mdl001Seen struct {
 	Sequence           int64 `json:"sequence"`
 	WALSegmentID       int64 `json:"walSegmentId"`
 	TableID            int64 `json:"tableId"`
+	ReservedTableID    int64 `json:"reservedTableId"`
 	ManifestGeneration int64 `json:"manifestGeneration"`
+}
+
+// newTablesAbove requires every table ID not in known to be above floor,
+// the largest table ID seen before the last restart, and adds it to
+// known: a table published after a restart never reuses an orphan, a
+// temporary output or an earlier table (spec §29.6, CLAUDE.md §10-E3).
+func newTablesAbove(known map[int64]bool, floor int64, ids []int64) error {
+	for _, id := range ids {
+		if known[id] {
+			continue
+		}
+		if id <= floor {
+			return fmt.Errorf("nova tabela %d nije veća od tableId %d viđenog pre restarta (sudar ID-jeva)", id, floor)
+		}
+		known[id] = true
+	}
+	return nil
 }
 
 func maxPtr(m *int64, p *int64) {
@@ -71,11 +95,12 @@ func (s *mdl001Seen) addStatus(st *harness.StorageStatus) {
 	}
 }
 
-// addDir takes the IDs of a stopped directory: WAL segments and tables in
-// their directories and in tmp/ (B17, E3), and the manifest.
+// addDir takes the IDs of a stopped directory: WAL segments in wal/ and
+// tmp/ (B17), tables in sst/ and tmp/ as reserved (E3), and the manifest
+// with its published tables.
 func (s *mdl001Seen) addDir(d *dirState) {
 	s.WALSegmentID = max(s.WALSegmentID, d.maxWALID())
-	s.TableID = max(s.TableID, d.maxTableID())
+	s.ReservedTableID = max(s.ReservedTableID, d.maxTableID())
 	if m := d.Manifest; m != nil {
 		s.ManifestGeneration = max(s.ManifestGeneration, m.Generation)
 		s.Sequence = max(s.Sequence, m.FlushedThrough)
@@ -93,7 +118,7 @@ func (s *mdl001Seen) addTables(ids ...int64) {
 // checkRestartIDs checks the first status after a restart's READY against
 // everything seen before it: nextSequence above every sequence, a new
 // ACTIVE WAL segment above every segment ID, nextTableId above every
-// table ID, and a manifest generation that did not go back.
+// published table ID, and a manifest generation that did not go back.
 func checkRestartIDs(seen mdl001Seen, st *harness.StorageStatus) error {
 	var errs []error
 	bad := func(format string, args ...any) { errs = append(errs, fmt.Errorf(format, args...)) }
@@ -310,6 +335,7 @@ type mdl001RestartRecord struct {
 	OrphanTableIDs            []int64    `json:"orphanTableIds"`
 	TempFiles                 []string   `json:"tempFiles"`
 	Seen                      mdl001Seen `json:"seenBefore"`
+	TableIDFloor              int64      `json:"tableIdFloor"` // every table published after this restart is above it
 	ReadyMs                   int64      `json:"readyMs"`
 	ResetEpoch                int64      `json:"resetEpoch"`
 	NextSequence              int64      `json:"nextSequence"`
@@ -377,8 +403,14 @@ func (r *mdl001Run) restart(boundary int) error {
 		return r.fail(phase+"/stopped", nil, "%v", err)
 	}
 	rec.StoppedManifestGeneration = stopped.Manifest.Generation
+	// Tables published after the last status and before the kill are new
+	// to the run: they are bounded by the floor of the previous restart.
+	if err := newTablesAbove(r.knownTables, r.tableFloor, stopped.Manifest.tableIDs()); err != nil {
+		return r.fail(phase+"/stopped", nil, "zaustavljen manifest: %v", err)
+	}
 	r.seen.addDir(stopped)
-	rec.Seen = r.seen
+	r.tableFloor = max(r.seen.TableID, r.seen.ReservedTableID)
+	rec.Seen, rec.TableIDFloor = r.seen, r.tableFloor
 
 	r.env.Phase(phase + "/ready")
 	readyFrom := time.Now()
