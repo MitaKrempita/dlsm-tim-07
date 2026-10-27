@@ -52,8 +52,6 @@ var (
 	// have rejected; the engine refuses it before touching any state
 	// (CLAUDE.md §10-B1).
 	ErrInvalidArgument = errors.New("engine: invalid argument")
-
-	errNotImplemented = errors.New("engine: not implemented")
 )
 
 // StorageIOError is a storage I/O failure or corruption found while

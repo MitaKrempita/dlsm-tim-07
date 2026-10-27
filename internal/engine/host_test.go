@@ -365,16 +365,6 @@ func TestWALRemovedAndSetMaintenance(t *testing.T) {
 	}
 }
 
-func TestRotateLockedNotImplemented(t *testing.T) {
-	f := newHostFixture(t)
-	f.e.LockEngine()
-	err := f.e.RotateLocked(testContext(t))
-	f.e.UnlockEngine()
-	if !errors.Is(err, errNotImplemented) {
-		t.Fatalf("RotateLocked = %v, want errNotImplemented until rotate.go (Paja)", err)
-	}
-}
-
 // TestMaintenanceFlushThroughEngineHost: Mita's real controller with the
 // engine as host publishes the immutable generation, removes its WAL
 // segment and returns to IDLE; Close stops the worker.
