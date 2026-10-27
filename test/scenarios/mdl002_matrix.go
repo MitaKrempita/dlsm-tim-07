@@ -67,7 +67,7 @@ func with(base []string, extra ...string) []string {
 // constant of their own rows.
 const (
 	agreePaja = "predlog, čeka saglasnost Paje"
-	agreeDimi = "predlog, čeka saglasnost Dimija"
+	agreeDimi = "saglasan Dimi"
 	agreeMita = "predlog, čeka saglasnost Mite"
 	agreeBoki = "predlog, čeka saglasnost Bokija"
 )
