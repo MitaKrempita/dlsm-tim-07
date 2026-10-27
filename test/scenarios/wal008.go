@@ -119,6 +119,11 @@ type walInspectSegment struct {
 		FrameOffset int64 `json:"frameOffset"`
 		EOF         int64 `json:"eof"`
 	} `json:"tornTail"`
+	Corruption *struct {
+		Offset   int64  `json:"offset"`
+		Category string `json:"category"`
+		Reason   string `json:"reason"`
+	} `json:"corruption"`
 	Records []walInspectRecord `json:"records"`
 }
 
@@ -255,17 +260,24 @@ func modelView(model kvState, keys []string) *wal008View {
 	return v
 }
 
-type wal008Run struct {
+// walCase is what the WAL scenarios of Boki (WAL-007, WAL-008) share:
+// nodes per subcase, start and stop, artifacts, inspect and status.
+type walCase struct {
 	ctx      context.Context
 	env      *Env
 	opts     harness.StartOptions
-	gen      *harness.Gen
-	model    kvState
-	touched  map[string]bool
 	artifact int
 }
 
-type wal008Node struct {
+type wal008Run struct {
+	walCase
+	gen     *harness.Gen
+	model   kvState
+	touched map[string]bool
+}
+
+// walNode is one node of a subcase with its client.
+type walNode struct {
 	sub  *harness.Subcase
 	node *harness.ChildProcess
 	cl   *harness.Client
@@ -278,8 +290,8 @@ func runWAL008(ctx context.Context, env *Env) error {
 		return Fail("params", "%v", err)
 	}
 	torn := env.Params.String("torn-tail") == "true"
-	r := &wal008Run{ctx: ctx, env: env, gen: harness.NewGen(env.Seed), model: kvState{}, touched: map[string]bool{},
-		opts: harness.StartOptions{TestMode: true, MemtableMaxBytes: env.Params.Int("memtable-max-bytes")}}
+	r := &wal008Run{gen: harness.NewGen(env.Seed), model: kvState{}, touched: map[string]bool{},
+		walCase: walCase{ctx: ctx, env: env, opts: harness.StartOptions{TestMode: true, MemtableMaxBytes: env.Params.Int("memtable-max-bytes")}}}
 
 	// Setup: confirmed base mutations, then the torn PUT (or an idle kill).
 	env.Phase("source/setup")
@@ -459,7 +471,7 @@ func runWAL008(ctx context.Context, env *Env) error {
 	if _, err = r.inspect(control, "wal"); err != nil {
 		return err
 	}
-	for _, n := range []*wal008Node{control, test} {
+	for _, n := range []*walNode{control, test} {
 		if _, err = r.inspect(n, "manifest"); err != nil {
 			return err
 		}
@@ -468,7 +480,7 @@ func runWAL008(ctx context.Context, env *Env) error {
 	return nil
 }
 
-func (r *wal008Run) newNode(name string) (*wal008Node, error) {
+func (r *walCase) newNode(name string) (*walNode, error) {
 	s, err := r.env.Case.Subcase(name)
 	if err != nil {
 		return nil, err
@@ -476,7 +488,7 @@ func (r *wal008Run) newNode(name string) (*wal008Node, error) {
 	return r.attach(s)
 }
 
-func (r *wal008Run) cloneNode(name string, src *wal008Node) (*wal008Node, error) {
+func (r *walCase) cloneNode(name string, src *walNode) (*walNode, error) {
 	s, err := r.env.Case.Subcase(name)
 	if err != nil {
 		return nil, err
@@ -487,15 +499,15 @@ func (r *wal008Run) cloneNode(name string, src *wal008Node) (*wal008Node, error)
 	return r.attach(s)
 }
 
-func (r *wal008Run) attach(s *harness.Subcase) (*wal008Node, error) {
+func (r *walCase) attach(s *harness.Subcase) (*walNode, error) {
 	node, err := r.env.Case.NewNode(s, "standalone", "")
 	if err != nil {
 		return nil, err
 	}
-	return &wal008Node{sub: s, node: node, cl: r.env.Case.NewClient(s, node)}, nil
+	return &walNode{sub: s, node: node, cl: r.env.Case.NewClient(s, node)}, nil
 }
 
-func (r *wal008Run) startReady(n *wal008Node, rules []harness.FailpointRule) error {
+func (r *walCase) startReady(n *walNode, rules []harness.FailpointRule) error {
 	opts := r.opts
 	opts.BootstrapRules = rules
 	ctx, cancel := context.WithTimeout(r.ctx, 20*time.Second)
@@ -509,7 +521,7 @@ func (r *wal008Run) startReady(n *wal008Node, rules []harness.FailpointRule) err
 	return nil
 }
 
-func (r *wal008Run) stop(n *wal008Node) error {
+func (r *walCase) stop(n *walNode) error {
 	if !n.node.Running() {
 		return nil
 	}
@@ -522,7 +534,7 @@ func (r *wal008Run) stop(n *wal008Node) error {
 	return err
 }
 
-func (r *wal008Run) save(n *wal008Node, name string, v any) error {
+func (r *walCase) save(n *walNode, name string, v any) error {
 	r.artifact++
 	b, err := json.MarshalIndent(v, "", "  ")
 	if err != nil {
@@ -532,7 +544,7 @@ func (r *wal008Run) save(n *wal008Node, name string, v any) error {
 	return err
 }
 
-func (r *wal008Run) apply(n *wal008Node, m mutation) error {
+func (r *wal008Run) apply(n *walNode, m mutation) error {
 	r.touched[m.Key] = true
 	res := n.cl.Call(r.ctx, mutationRequest(m))
 	if err := res.Expect(http.StatusOK, ""); err != nil {
@@ -546,7 +558,7 @@ func (r *wal008Run) apply(n *wal008Node, m mutation) error {
 // baseMutations confirms the fixed shapes (binary values, an empty value,
 // an overwrite, a DELETE of a present and of a missing key), then PUTs of
 // generated values up to base-mutations.
-func (r *wal008Run) baseMutations(n *wal008Node) error {
+func (r *wal008Run) baseMutations(n *walNode) error {
 	ms := []mutation{
 		{Kind: "PUT", Key: wal008Prefix + "a", Value: r.gen.Value(64)},
 		{Kind: "PUT", Key: wal008Prefix + "empty", Value: []byte{}},
@@ -569,7 +581,7 @@ func (r *wal008Run) baseMutations(n *wal008Node) error {
 // tornPut sends one PUT that wal.after-record-prefix cuts after
 // prefix-bytes bytes and CRASHes. Its value is prefix-bytes long, so the
 // frame is always longer than the cut.
-func (r *wal008Run) tornPut(n *wal008Node) error {
+func (r *wal008Run) tornPut(n *walNode) error {
 	prefix := r.env.Params.Int("prefix-bytes")
 	m := mutation{Kind: "PUT", Key: wal008TornKey, Value: r.gen.Value(int(prefix))}
 	r.touched[m.Key] = true
@@ -606,7 +618,7 @@ func (r *wal008Run) tornPut(n *wal008Node) error {
 	return nil
 }
 
-func (r *wal008Run) disk(n *wal008Node, name string) (*dirState, error) {
+func (r *walCase) disk(n *walNode, name string) (*dirState, error) {
 	d, err := readDirState(n.sub.DataDir, false)
 	if err != nil {
 		return nil, err
@@ -617,7 +629,7 @@ func (r *wal008Run) disk(n *wal008Node, name string) (*dirState, error) {
 	return d, r.save(n, "files-"+name, d.Files)
 }
 
-func (r *wal008Run) inspect(n *wal008Node, kind string) (harness.InspectResult, error) {
+func (r *walCase) inspect(n *walNode, kind string) (harness.InspectResult, error) {
 	res, err := r.env.Case.Inspect(r.ctx, n.sub, kind, "")
 	if err == nil && res.ExitCode != 0 {
 		err = fmt.Errorf("%s: inspect %s: exit %d: %s", n.sub.Name, kind, res.ExitCode, res.Stderr)
@@ -625,16 +637,27 @@ func (r *wal008Run) inspect(n *wal008Node, kind string) (harness.InspectResult, 
 	return res, err
 }
 
-func (r *wal008Run) inspectWAL(n *wal008Node, name string) (*walInspect, error) {
-	res, err := r.inspect(n, "wal")
+// inspectWAL requires "inspect wal" to exit 0 and decodes its output.
+func (r *walCase) inspectWAL(n *walNode, name string) (*walInspect, error) {
+	w, code, err := r.inspectWALAnyExit(n, name)
+	if err == nil && code != 0 {
+		err = fmt.Errorf("%s %s: inspect wal: exit %d", n.sub.Name, name, code)
+	}
+	return w, err
+}
+
+// inspectWALAnyExit decodes "inspect wal" also for a CORRUPT segment,
+// which the inspector reports with JSON on stdout and exit 1 (spec §25).
+func (r *walCase) inspectWALAnyExit(n *walNode, name string) (*walInspect, int, error) {
+	res, err := r.env.Case.Inspect(r.ctx, n.sub, "wal", "")
 	if err != nil {
-		return nil, err
+		return nil, res.ExitCode, err
 	}
 	var w walInspect
 	if err = json.Unmarshal([]byte(res.Stdout), &w); err != nil {
-		return nil, fmt.Errorf("%s %s: inspect wal JSON: %w", n.sub.Name, name, err)
+		return nil, res.ExitCode, fmt.Errorf("%s %s: inspect wal JSON (exit %d): %w %s", n.sub.Name, name, res.ExitCode, err, res.Stderr)
 	}
-	return &w, nil
+	return &w, res.ExitCode, nil
 }
 
 // checkSource requires every segment VALID except, with torn, exactly one
@@ -676,7 +699,7 @@ func (r *wal008Run) checkSource(s0 *dirState, w0 *walInspect, torn bool) (*walTa
 	return tail, protected, nil
 }
 
-func (r *wal008Run) status(n *wal008Node, name string) (*harness.StorageStatus, error) {
+func (r *walCase) status(n *walNode, name string) (*harness.StorageStatus, error) {
 	st, _, err := n.cl.StorageStatus(r.ctx)
 	if err != nil {
 		return nil, err
@@ -706,7 +729,7 @@ func recoveryCounters(st *harness.StorageStatus, replayed, cut int64) error {
 
 // interruptedStart starts n with one bootstrap CRASH rule on hook and
 // requires a CRASH exit on that hook without ready 200 in between.
-func (r *wal008Run) interruptedStart(n *wal008Node, i int, hook string) error {
+func (r *wal008Run) interruptedStart(n *walNode, i int, hook string) error {
 	phase := fmt.Sprintf("test/crash-%d", i)
 	token := fmt.Sprintf("wal008-r%d", i)
 	opts := r.opts
@@ -818,7 +841,7 @@ func probeRecord(w *walInspect, active int64, key string, valueLen int) error {
 }
 
 // view reads every key with GET and the whole prefix range with one SCAN.
-func (r *wal008Run) view(n *wal008Node, keys []string, name string) (*wal008View, error) {
+func (r *wal008Run) view(n *walNode, keys []string, name string) (*wal008View, error) {
 	v := &wal008View{Present: map[string][]byte{}}
 	for _, k := range keys {
 		res := n.cl.Get(r.ctx, k)
