@@ -18,17 +18,17 @@ Pokreće se jedan proces u Docker Compose profilu `standalone`, a trajno stanje 
 
 Mitin podsistem održavanja (`internal/manifest`, `internal/engine/{flush,compact,maintenance}.go`) koristi Bokijev `record.Iterator`, MemTable i Pajin WAL bez izmene njihovih paketa. Manifest greške podržavaju engine `Category()` ugovor; maintenance status i faze su objedinjeni. Test `TestMaintenanceUsesWALReplayAndMemtableIterator` proverava stvarni WAL → replay → MemTable → flush → compaction tok; host i SST builder u tom testu su zamene, pa to nije dokaz rada kompletnog servisa.
 
-Platforma (`dbctl`, slike, `dlsm serve`, HTTP slojevi, failpoint registar, harness i izvršavač testova) postoji. Mitin manifest, alokator i podsistem održavanja imaju implementaciju i unit provere, a svih 11 FLS/CMP scenarija ima telo. Paja je do sada predao WAL (`internal/wal`, `internal/fsio`) i `inspect wal`. Boki je predao `internal/record`, `internal/memtable`, `test/model`, skelet mehanizma sa stanjima i snimkom statusa, prvu inicijalizaciju sa `LOCK`-om i oporavak §21.1 (koraci 1–15, `engine/{engine,state,init,recover}.go`). `openEngine` u `cmd/dlsm` ih povezuje sa `dlsm serve`, pa čvor nad praznim volumenom ili volumenom bez SSTable postaje `READY`, a nad oštećenim ostaje živ u `FAILED`. Dok Dimi ne preda otvaranje SSTable, volumen čiji manifest referencira tabelu takođe daje `FAILED` (`INTERNAL_ERROR`), jer oporavak u koraku 4 ne može da je otvori. `Put`, `Delete`, `Get` i `Scan` su i dalje samo potpis sa greškom „nije implementirano“ (`errNotImplemented`), pa javni `PUT`, `DELETE`, `GET` i `SCAN` vraćaju `500 INTERNAL_ERROR`. Mutacija i rotacija (`engine/{mutate,rotate}.go`, Paja) i `internal/sstable` (samo `doc.go`, Dimi) još nedostaju. Održavanje je povezano kroz `MaintenanceHost`, ali dok Dimi ne preda `TableIO`, svaki flush koji ima šta da upiše i svaki compaction sa bar dve tabele propada pre čitanja ulaza, a mehanizam ostaje `READY` (flush i compaction bez posla su `NO_OP`). Tačne veze i granice dokaza su u `DESIGN.md` i [Mitinom planu](docs/tim/mita-implementation-plan.md).
+Platforma (`dbctl`, slike, `dlsm serve`, HTTP slojevi, failpoint registar, harness i izvršavač testova) postoji. Mitin manifest, alokator i podsistem održavanja imaju implementaciju i unit provere, a svih 11 FLS/CMP scenarija ima telo. Paja je do sada predao WAL (`internal/wal`, `internal/fsio`) i `inspect wal`. Boki je predao `internal/record`, `internal/memtable`, `test/model`, skelet mehanizma sa stanjima i snimkom statusa, prvu inicijalizaciju sa `LOCK`-om i oporavak §21.1 (koraci 1–15, `engine/{engine,state,init,recover}.go`). `openEngine` u `cmd/dlsm` ih povezuje sa `dlsm serve`, pa čvor nad praznim volumenom ili volumenom bez SSTable postaje `READY`, a nad oštećenim ostaje živ u `FAILED`. Dimi je predao `internal/sstable` (builder, reader, Bloom, strimovana validacija), čitanje i spajanje (`engine/{read,scan,tableio}.go`) i `inspect sstable`: oporavak u koraku 4 otvara i validira svaku referenciranu tabelu, održavanje gradi tabele kroz `TableStore`, a `Get` i `Scan` čitaju aktivnu i nepromenljivu MemTable i objavljene tabele. `Put` i `Delete` su i dalje samo potpis sa greškom „nije implementirano“ (`errNotImplemented`), pa javni `PUT` i `DELETE` vraćaju `500 INTERNAL_ERROR`; mutacija i rotacija (`engine/{mutate,rotate}.go`, Paja) još nedostaju. Zato flush ima šta da upiše samo kad oporavak vrati nepromenljivu generaciju, a ručni flush neprazne aktivne MemTable čeka Pajinu rotaciju. Tačne veze i granice dokaza su u `DESIGN.md` i [Mitinom planu](docs/tim/mita-implementation-plan.md).
 
 | Šta | Danas | Kad stignu upis i čitanje (Paja, Dimi) |
 |---|---|---|
 | `./dbctl build`, `check`, `status`, `logs`, `down`, `reset` | rade | isto |
 | `./dbctl up standalone` | čeka `READY` i vraća 0; prvo pokretanje inicijalizuje prazan volumen (`node.json`, prazan manifest, WAL segment 1) | isto |
 | `./dbctl test checkpoint-1 --list` | ispisuje tačno 33 ID-ja | isto |
-| `./dbctl test checkpoint-1 --seed N` | piše izveštaj; 21 scenario je `FAILED` u fazi `not-implemented`; 11 Mitinih i `CP1-MDL-002` dostižu `READY` i padaju na prvom `PUT`-u (`500 INTERNAL_ERROR`) u fazi pripreme; izlaz 1 | izvršavaju se stvarni tokovi nad povezanim mehanizmom |
-| `./dbctl inspect manifest` | registrisan; validan prazan manifest (uz postojeće `lsm/` i `lsm/sst/`) daje 0, neispravan ili nedostajući daje 1; neprazan, jer Dimijev puni validator SSTable još nije povezan, daje 1 sa `VALIDATOR_UNAVAILABLE` | puni validator proverava svaku referenciranu SSTable |
+| `./dbctl test checkpoint-1 --seed N` | piše izveštaj; 12 scenarija je `FAILED` u fazi `not-implemented`; 21 sa telom dostiže `READY` i pada na prvom `PUT`-u (`500 INTERNAL_ERROR`); `CP1-WAL-007` pre toga prolazi prvi oracle (`GET` posle replay-a tri segmenta); izlaz 1 | izvršavaju se stvarni tokovi nad povezanim mehanizmom |
+| `./dbctl inspect manifest` | registrisan; validan manifest (uz postojeće `lsm/` i `lsm/sst/`) daje 0, a svaka referencirana SSTable prolazi istu strimovanu validaciju kao pri pokretanju; neispravan ili nedostajući manifest i oštećena ili nedostajuća tabela daju 1 | isto |
 | `./dbctl inspect wal` | registrisan (Paja): `VALID` i `TORN_TAIL` daju 0, `CORRUPT` i nedostajući `lsm/wal/` daju 1 | isto |
-| `./dbctl inspect sstable <fajl-ili-tableId>` | dispečer radi, inspektor još ne postoji: izlaz 3 („inspektor još ne postoji“) | Dimi registruje svoj inspektor |
+| `./dbctl inspect sstable <fajl-ili-tableId>` | registrisan (Dimi): `VALID` daje 0, `CORRUPT` i nedostajuća tabela daju 1, cilj koji nije ni `tableId` ni ime tabele daje 2 | isto |
 | `./dbctl smoke` | pada u koraku 2 (`PUT` vraća `500 INTERNAL_ERROR`) | prolazi ceo tok |
 
 ## Preduslovi na domaćinu
@@ -59,7 +59,7 @@ Iz čistog checkout-a:
 ./dbctl down
 ```
 
-Sve komande vraćaju 0 samo pri uspehu. Za trenutne izlaze ovih komandi vidi „Trenutno stanje“; do Dimijevog inspektora `./dbctl inspect sstable 1` vraća 3.
+Sve komande vraćaju 0 samo pri uspehu. Za trenutne izlaze ovih komandi vidi „Trenutno stanje“.
 
 ## Komande `dbctl`
 
@@ -74,9 +74,9 @@ Sve komande vraćaju 0 samo pri uspehu. Za trenutne izlaze ovih komandi vidi „
 | `./dbctl status` | `docker compose ps --all --format json`, nepromenjen. Od Compose 2.21 ispisuje jedan JSON objekat po kontejneru po redu, a starije verzije v2 jedan JSON niz. Objekat nosi `State`, `Health`, `ExitCode` i `Status`. Lifecycle mehanizma i brojače daje `GET /admin/v1/status` na portu 8082. | 0 kad je status pročitan, i kad servis ne radi; ≠ 0 samo kad Docker ne odgovori |
 | `./dbctl logs [opcije]` | `docker compose logs` sa prosleđenim opcijama, npr. `./dbctl logs -f standalone`. Samo čita. | kod iz `docker compose logs` |
 | `./dbctl test checkpoint-1 …` | Pokreće izvršavač scenarija u slici `student-tests` (vidi „Testovi“). | kod izvršavača: 0 svi izabrani `PASSED`; 1 bar jedan nije `PASSED`; 2 pogrešna upotreba ili izveštaj ne može da se upiše. Pre izvršavača: kod iz `docker compose build`, odnosno `docker volume create`, kad build slike ili pravljenje volumena ne uspe (izveštaj se tada ne piše) |
-| `./dbctl inspect manifest` | Dekodira `MANIFEST.json` volumena `standalone` (vlasnik inspektora: Mita). Dok Dimijev validator SSTable nije povezan, neprazan manifest vraća 1 (`VALIDATOR_UNAVAILABLE`). | vidi „`inspect`“ |
+| `./dbctl inspect manifest` | Dekodira `MANIFEST.json` volumena `standalone` (vlasnik inspektora: Mita); svaku referenciranu SSTable proverava Dimijevim validatorom. | vidi „`inspect`“ |
 | `./dbctl inspect wal` | Klasifikuje svaki WAL segment kao `VALID`, `TORN_TAIL` ili `CORRUPT` i dekodira ga, bez popravke (Paja). | vidi „`inspect`“ |
-| `./dbctl inspect sstable <fajl-ili-tableId>` | Proverava i dekodira jednu SSTable (Dimi). Inspektor još nije registrovan, pa vraća 3. | vidi „`inspect`“ |
+| `./dbctl inspect sstable <fajl-ili-tableId>` | Proverava i dekodira jednu SSTable (Dimi): zaglavlje, blokove sa kontrolnim sumama, retki indeks, Bloom filter, footer i zapise. | vidi „`inspect`“ |
 | `./dbctl check` | `gofmt -l`, `go vet ./...` i `go test -race -count=1 ./...` u slici `golang:1.26.5-trixie` sa digest-om iz `Dockerfile`-a (`CGO_ENABLED=1`, `GOTOOLCHAIN=local`). Repo je montiran samo za čitanje. Pokreće se pre svakog commit-a. | 0 samo kad prođu sve tri provere |
 | `./dbctl smoke [--seed N] [--no-build]` | Dimni test na pravom kontejneru (vidi „Dimni test“). | 0 `PASSED`; 1 korak nije uspeo ili ostao je resurs; 2 pogrešna upotreba |
 
