@@ -1,8 +1,8 @@
 // Owner: Boki (proposals for Dimi and Mita).
 //
 // contracts.go states what the engine expects from internal/sstable (Dimi)
-// and the implemented internal/manifest API (Mita). The SSTable reader
-// contract is still a proposal awaiting Dimi.
+// and the implemented internal/manifest API (Mita). The SSTable contract
+// is agreed with Dimi and implemented by internal/sstable (tableio.go).
 //
 // The engine imports sstable and manifest, never the other way round. A Go
 // interface is satisfied only when the method signatures match exactly, so
@@ -18,7 +18,8 @@ package engine
 import "dlsm/internal/record"
 
 // Table is one open, validated, published SSTable as the view holds it.
-// Predlog, čeka Dimija.
+// Dogovoreno; Dimi saglasan: *sstable.Table satisfies it (tableio.go,
+// contracts_test.go).
 //
 // The metadata methods return the values validated when the table was
 // opened (CLAUDE.md §10-D11, D17); recovery compares them with the
@@ -63,35 +64,22 @@ type Table interface {
 // carry a stable fatal category for lastFatalError.code and the log field
 // "category" (CLAUDE.md §10-G13), e.g. DATA_BLOCK or MANIFEST_INVALID.
 // Like StorageIO and NotReady, the engine checks the behaviour with
-// errors.As, so those packages do not import the engine. Predlog, čeka
-// Dimija; wal and manifest already expose it.
+// errors.As, so those packages do not import the engine. Dimi saglasan:
+// wal, manifest and sstable (sstable.CorruptionError) expose it.
 type categorized interface {
 	error
 	Category() string
 }
 
-// Predlog, čeka Dimija: functions of internal/sstable the engine calls.
-//
-//	// Open opens the final table file at path and validates it by
-//	// streaming (CLAUDE.md §10-D11): header, every block with its CRC and
-//	// key order, sparse index, Bloom filter, footer. Only the sparse index
-//	// and the filter stay in memory, loaded from the file, never rebuilt
-//	// (§21.1 step 14). An error reports Category(): DATA_BLOCK, INDEX,
-//	// BLOOM, FOOTER or TRUNCATED_REGION. Validation reads count in c.
-//	func Open(path string, c *stats.Counters) (*Table, error)
-//
-//	// Build writes it, ascending by key, to the temporary file tmpPath in
-//	// lsm/tmp/ (§17.6): blocks of about 4096 B, sparse index, Bloom filter
-//	// sized for expectedEntries (CLAUDE.md §11), footer; then runs the same
-//	// streaming validation as Open on the file (CLAUDE.md §10-D17) and
-//	// returns its metadata. It rejects input that is not strictly
-//	// ascending (D1). It does not sync or rename: a TableIO adapter must
-//	// complete those steps in TableBuilder.Finalize exactly once.
-//	func Build(ctx context.Context, tmpPath string, tableID int64,
-//		expectedEntries int64, it record.Iterator, c *stats.Counters) (Meta, error)
-//
-// *sstable.Table then satisfies Table; a test in this package checks it
-// with var _ Table = (*sstable.Table)(nil).
+// The engine calls internal/sstable only through TableStore (tableio.go):
+// sstable.OpenSized for the view and recovery steps 4 and 14 (streaming
+// validation; only the sparse index and the Bloom filter stay in memory,
+// loaded from the file, never rebuilt), sstable.Validate for
+// manifest.TableValidator, and sstable.NewBuilder with Finalize for flush
+// and compaction (temporary file in lsm/tmp/, the same streaming
+// validation, sync, rename without replace, sync of sst/; §17.6,
+// CLAUDE.md §10-D17). An error reports Category(): HEADER, DATA_BLOCK,
+// INDEX, BLOOM, FOOTER or TRUNCATED_REGION.
 
 // Manifest publication uses internal/manifest's implemented API:
 //
