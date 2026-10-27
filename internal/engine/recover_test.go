@@ -27,6 +27,7 @@ import (
 
 	"dlsm/internal/failpoint"
 	"dlsm/internal/manifest"
+	"dlsm/internal/record"
 	"dlsm/internal/wal"
 )
 
@@ -136,9 +137,24 @@ func newRecoveryEngine(t *testing.T, root string, o *recoveryOpener, logBuf *byt
 	e := newInitEngine(t, root, logBuf)
 	if o != nil {
 		e.openTable = o.open
+		e.tableIO = noTableIO{}
 	}
 	return e
 }
+
+var errNoTableIO = errors.New("engine test: no TableIO")
+
+// noTableIO is the TableIO of engines whose tables come from a fake
+// opener: the flush of the recovered generation, queued right after READY,
+// fails at NewBuilder, so the state recovery left (the immutable
+// generation and the WAL segments it protects) stays for the assertions.
+type noTableIO struct{}
+
+func (noTableIO) NewBuilder(context.Context, int64, int64) (TableBuilder, error) {
+	return nil, errNoTableIO
+}
+
+func (noTableIO) Open(manifest.Table) (record.Iterator, error) { return nil, errNoTableIO }
 
 // TestRecoverValidatesBeforeCleanup: every corruption of the manifest or a
 // referenced table and every exhausted ID is FAILED with its category, and
@@ -162,8 +178,8 @@ func TestRecoverValidatesBeforeCleanup(t *testing.T) {
 			opener: &recoveryOpener{edit: func(m *manifest.Table) { m.EntryCount++ }}, contains: "entryCount"},
 		{name: "corrupt data block", code: CategoryDataBlock,
 			opener: &recoveryOpener{err: categoryError{CategoryDataBlock}}},
-		{name: "no validator configured", code: codeInternalError,
-			contains: manifest.TableFileName(1) + ": tableId 1: no SSTable validator configured"},
+		{name: "production opener validates the bytes", code: CategoryFooter,
+			contains: manifest.TableFileName(1)},
 		{name: "tableId exhausted", code: CategoryRangeExhausted, opener: &recoveryOpener{},
 			change:   func(v volume) { v.files["lsm/tmp/sst-"+exhaustedID+".sst.tmp"] = "x" },
 			contains: "tableId exhausted: lsm/tmp/sst-" + exhaustedID + ".sst.tmp"},

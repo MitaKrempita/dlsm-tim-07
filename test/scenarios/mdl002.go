@@ -1483,14 +1483,14 @@ func retryFreshIDs(failed *dirState, st *harness.StorageStatus) error {
 // WAL-003, §29.4 SST-006; CLAUDE.md §10-G13). One changed byte of the
 // 24-byte segment header always gives CHECKSUM, because the header CRC is
 // checked first (FORMAT.md "Zaglavlje segmenta"). The SSTable header
-// (magic, format version, §17.2) has no category in §29.4 yet: Dimi names
-// it in FORMAT.md "SSTable" and it is added to corruptSSTRegion then.
+// (magic, format version, §17.2) has no category in §29.4; the team's name
+// is HEADER (FORMAT.md "SSTable", "Redosled provera pri otvaranju").
 var corruptionCodes = map[string][]string{
 	corruptWALRecord:  {"CHECKSUM", "WAL_FRAME", "WAL_LENGTH_GUARD"},
 	corruptWALHeader:  {"CHECKSUM"},
 	corruptManifest:   {"MANIFEST_INVALID"},
 	corruptSSTMissing: {"REFERENCED_FILE_MISSING"},
-	corruptSSTRegion:  {"DATA_BLOCK", "INDEX", "BLOOM", "FOOTER", "TRUNCATED_REGION", "MANIFEST_TABLE_MISMATCH"},
+	corruptSSTRegion:  {"HEADER", "DATA_BLOCK", "INDEX", "BLOOM", "FOOTER", "TRUNCATED_REGION", "MANIFEST_TABLE_MISMATCH"},
 }
 
 // guardCodes are the categories each startup guard over a clone must

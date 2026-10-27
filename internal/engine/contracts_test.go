@@ -1,16 +1,19 @@
 // Owner: Boki.
 //
 // contracts_test.go checks at compile time that a type outside the engine,
-// using only record and standard types as internal/sstable will, can
-// satisfy engine.Table. When *sstable.Table exists, this check becomes
-// var _ engine.Table = (*sstable.Table)(nil).
+// using only record and standard types, can satisfy engine.Table, and that
+// the real *sstable.Table does (tableio.go repeats the latter in
+// production code).
 
 package engine_test
 
 import (
 	"dlsm/internal/engine"
 	"dlsm/internal/record"
+	"dlsm/internal/sstable"
 )
+
+var _ engine.Table = (*sstable.Table)(nil)
 
 type outsideTable struct{}
 

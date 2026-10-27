@@ -10,9 +10,10 @@ import (
 	"dlsm/internal/manifest"
 )
 
-var errTableValidatorUnavailable = errors.New("SSTable validator is not linked; complete reference validation is unavailable")
-
-// Wired once with Dimi's complete streaming validator when the SSTable format is available.
+// manifestTableValidator, when set, replaces the SSTable validator for
+// every reference (tests). nil means the real one: Dimi's streaming
+// validator with each file checked against its manifest entry
+// (manifestTableValidatorFor, inspect_sstable.go).
 var manifestTableValidator manifest.TableValidator
 
 func init() {
@@ -22,16 +23,17 @@ func init() {
 func inspectManifestFile(req InspectRequest) int {
 	m, err := manifest.Load(req.DataDir)
 	if err == nil {
-		err = manifest.ValidateReferences(req.DataDir, m, inspectManifestTable)
+		validate := manifestTableValidator
+		if validate == nil {
+			validate = manifestTableValidatorFor(m)
+		}
+		err = manifest.ValidateReferences(req.DataDir, m, validate)
 	}
 	if err != nil {
 		code, exitCode := "STORAGE_IO", exitFail
-		var invalid *manifest.ValidationError
-		if errors.As(err, &invalid) {
-			code = invalid.Category()
-		}
-		if errors.Is(err, errTableValidatorUnavailable) {
-			code = "VALIDATOR_UNAVAILABLE"
+		var categorized interface{ Category() string }
+		if errors.As(err, &categorized) {
+			code = categorized.Category()
 		}
 		_ = json.NewEncoder(req.Stderr).Encode(struct {
 			Status  string `json:"status"`
@@ -48,11 +50,4 @@ func inspectManifestFile(req InspectRequest) int {
 		return exitFail
 	}
 	return exitOK
-}
-
-func inspectManifestTable(path string) (manifest.Table, error) {
-	if manifestTableValidator == nil {
-		return manifest.Table{}, errTableValidatorUnavailable
-	}
-	return manifestTableValidator(path)
 }
