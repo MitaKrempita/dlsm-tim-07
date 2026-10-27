@@ -185,6 +185,7 @@ func TestFullSuiteHasAnEntryPerID(t *testing.T) {
 		"CP1-API-001": true,
 		"CP1-API-002": true,
 		"CP1-API-004": true,
+		"CP1-API-005": true,
 		"CP1-API-003": true,
 		"CP1-SST-001": true,
 		"CP1-SST-002": true,

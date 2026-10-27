@@ -12,6 +12,6 @@ func apiScenarios() []Scenario {
 		{ID: "CP1-API-002", Title: "brisanje postojećih i nepostojećih ključeva", Owner: "Boki", Params: api002Params, Run: runAPI002},
 		{ID: "CP1-API-003", Title: "ograničeno uređeno skeniranje", Owner: "Dimi", Params: api003Params, Run: runAPI003},
 		{ID: "CP1-API-004", Title: "konkurentne mutacije istog ključa", Owner: "Boki", Params: api004Params, Run: runAPI004},
-		{ID: "CP1-API-005", Title: "skeniranje konkurentno sa mutacijama", Owner: "Boki", Run: NotImplemented},
+		{ID: "CP1-API-005", Title: "skeniranje konkurentno sa mutacijama", Owner: "Boki", Params: api005Params, Run: runAPI005},
 	}
 }
