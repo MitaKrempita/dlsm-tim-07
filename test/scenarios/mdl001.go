@@ -1,13 +1,11 @@
 // Owner: Boki.
 //
 // mdl001.go runs CP1-MDL-001, the seeded state-machine model test (spec
-// §29.6; docs/tim/boki.md, task 9). Part 1 is here: the seeded plan, the
-// sequential run with every read compared to the model at once, manual
-// and automatic maintenance with evidence, and the failure report. Part 2
-// adds the planned restarts, the phase of invalid requests and the final
-// offline inspectors; until then the scenario ends FAILED in phase
-// "not-implemented" after every oracle of part 1 passed, never PASSED with
-// skipped coverage (spec §29.6 "Zabranjeni ishodi"; CLAUDE.md §10-K6).
+// §29.6; docs/tim/boki.md, task 9): the seeded plan, the sequential run
+// with every read compared to the model at once, manual and automatic
+// maintenance with evidence, and the failure report. The planned restarts
+// with their physical oracle and the final offline inspectors are in
+// mdl001_restart.go, the invalid-request phase in mdl001_invalid.go.
 // The seven parts of spec §28:
 //
 //  1. Initial state: an empty volume, MEMTABLE_MAX_BYTES = memtable-max-bytes,
@@ -15,26 +13,45 @@
 //     test/model.OpGen.
 //  2. Operations: operations seeded client operations by mix from
 //     model.OpGen, one at a time; at planned boundaries between two
-//     operations manual flushes, manual compactions and (part 2) restarts.
-//     The X-Request-Id of operation i is CP1-MDL-001.<seed>.op-<i>.
-//  3. Failpoint or damage: none.
+//     operations manual flushes, manual compactions and restarts (SIGKILL,
+//     a new process over the same directory, READY within 20 s). Then the
+//     makeup, the deterministic invalid-request phase, the final reads,
+//     and SIGKILL with inspect manifest, inspect wal and inspect sstable
+//     for every table. The X-Request-Id of operation i is
+//     CP1-MDL-001.<seed>.op-<i>, of bad request j CP1-MDL-001.<seed>.bad-<j>.
+//  3. Failpoint or damage: none; a restart is SIGKILL between operations,
+//     never during a client operation (maintenance may be running).
 //  4. Client outcome: PUT and DELETE must get 200, GET 200 or 404 as the
 //     model says, SCAN 200. Any other outcome (400, 500, 503, 504, a lost
 //     connection, a client timeout) fails the run at that index; the K3
 //     fate is only a diagnostic, the model never branches and no request
 //     is repeated (spec §29.6 "Dozvoljeni ishodi": no ambiguity here).
+//     Each bad request must get 400 VALUE_TOO_LARGE (the value one byte
+//     over the maximum) or 400 INVALID_REQUEST (everything else).
 //  5. Logical model: test/model.Model, changed only after a 200; every GET
-//     and SCAN is compared when it returns, and at the end every key and
-//     the scans by parts and over the whole range.
-//  6. Files and lifecycle: READY throughout; at least min-manual-flushes
-//     and min-compactions manual operations with result PUBLISHED, and an
-//     automatic compaction observed in maintenance status and published by
-//     compactionPublications; maintenance back to NONE/IDLE at the end.
+//     and SCAN is compared when it returns; after every restart and at the
+//     end every key and the scans by parts and over the whole range.
+//     Maintenance, restarts and bad requests never change it.
+//  6. Files and lifecycle: READY between restarts; at least
+//     min-manual-flushes and min-compactions manual operations with result
+//     PUBLISHED, and an automatic compaction observed in maintenance status
+//     and published by compactionPublications. After every restart: the
+//     stopped directory's manifest references only present, well-named
+//     files and did not go back; nextSequence, the new ACTIVE WAL segment
+//     and nextTableId are above every sequence and ID seen before; orphan
+//     and temporary files are removed and never referenced; the status
+//     serves MANIFEST.json; maintenance back to NONE/IDLE. A bad request
+//     changes neither nextSequence, the WAL counters and segment lengths,
+//     the MemTables, the manifest nor any file. The final inspectors
+//     report every authoritative file VALID.
 //  7. Invariants: I3 (the largest sequence wins across both MemTables and
-//     every table), I8 (tombstones survive flush and compaction), and
-//     maintenance never changes the logical state. Not proven: concurrency
-//     (one operation in flight), crash durability (part 2, MDL-002,
-//     WAL-*), any seed other than the one run.
+//     every table), I4 (orphans never become authoritative), I6 (repeated
+//     recovery gives the same state), I8 (tombstones survive flush,
+//     compaction and restart), I9 (READY only over a valid manifest and
+//     WAL). Not proven: linearizability of concurrent operations (one
+//     operation in flight), durability over an OS crash or a lying disk
+//     (SIGKILL keeps the page cache, CLAUDE.md §10-K13), a crash inside a
+//     mutation (MDL-002, WAL-*), any seed other than the one run.
 //
 // The plan and its rules are in DESIGN.md, "CP1-MDL-001".
 
@@ -93,7 +110,7 @@ var mdl001Params = []ParamSpec{
 	{Name: "min-compactions", Kind: IntParam, Default: "5", Min: 0, Max: 10_000,
 		Help: "najmanje ručnih compaction-a sa rezultatom PUBLISHED; NO_OP se ne broji (§29.6: najmanje 5)"},
 	{Name: "restarts", Kind: IntParam, Default: "10", Min: 0, Max: 10_000,
-		Help: "broj SIGKILL restarta između operacija (§29.6: najmanje 10; §30 mesta restarta; izvršava deo 2)"},
+		Help: "broj SIGKILL restarta između operacija (§29.6: najmanje 10; §30 mesta restarta)"},
 	{Name: "max-value-bytes", Kind: IntParam, Default: "262144", Min: 1, Max: harness.MaxValueLength,
 		Help: "najveća generisana vrednost (§30 prazne vrednosti i vrednosti maksimalne veličine)"},
 	{Name: "request-timeout-ms", Kind: IntParam, Default: "5000", Min: 100, Max: 10_000,
@@ -392,6 +409,8 @@ type mdl001Counters struct {
 	MakeupRounds               int `json:"makeupRounds"`
 	MakeupPuts                 int `json:"makeupPuts"`
 	MaintenanceScans           int `json:"maintenanceScans"`
+	Restarts                   int `json:"restarts"`
+	InvalidRequests            int `json:"invalidRequests"`
 	FinalGets                  int `json:"finalGets"`
 	FinalScans                 int `json:"finalScans"`
 }
@@ -481,23 +500,27 @@ type mdl001OpRecord struct {
 }
 
 type mdl001Report struct {
-	SchemaVersion        int                       `json:"schemaVersion"`
-	CaseID               string                    `json:"caseId"`
-	Seed                 string                    `json:"seed"`
-	MakeupSeed           string                    `json:"makeupSeed"`
-	PlanDigest           string                    `json:"planDigest"`
-	Config               mdl001Config              `json:"config"`
-	Schedule             mdl001Schedule            `json:"schedule"`
-	ResetEpoch           int64                     `json:"resetEpoch"`
-	Counters             mdl001Counters            `json:"counters"`
-	AutoCompaction       mdl001AutoEvidence        `json:"autoCompaction"`
-	Maintenance          []mdl001MaintenanceRecord `json:"maintenance"`
-	RestartsPlannedPart2 []int                     `json:"restartsPlannedForPart2"`
-	FinalModelDigest     string                    `json:"finalModelDigest,omitempty"`
-	DurationMs           int64                     `json:"durationMs"`
-	Result               string                    `json:"result"`
-	Error                string                    `json:"error,omitempty"`
-	Failure              *mdl001Failure            `json:"failure"`
+	SchemaVersion    int                       `json:"schemaVersion"`
+	CaseID           string                    `json:"caseId"`
+	Seed             string                    `json:"seed"`
+	MakeupSeed       string                    `json:"makeupSeed"`
+	PlanDigest       string                    `json:"planDigest"`
+	Config           mdl001Config              `json:"config"`
+	Schedule         mdl001Schedule            `json:"schedule"`
+	ResetEpoch       int64                     `json:"resetEpoch"`
+	Counters         mdl001Counters            `json:"counters"`
+	AutoCompaction   mdl001AutoEvidence        `json:"autoCompaction"`
+	Maintenance      []mdl001MaintenanceRecord `json:"maintenance"`
+	Restarts         []mdl001RestartRecord     `json:"restarts"`
+	Invalid          *mdl001InvalidPhase       `json:"invalidRequests"`
+	Inspect          []mdl001InspectRecord     `json:"finalInspect"`
+	Seen             mdl001Seen                `json:"seen"`
+	FinalModelDigest string                    `json:"finalModelDigest,omitempty"`
+	DurationMs       int64                     `json:"durationMs"`
+	PhaseMs          map[string]int64          `json:"phaseMs"`
+	Result           string                    `json:"result"`
+	Error            string                    `json:"error,omitempty"`
+	Failure          *mdl001Failure            `json:"failure"`
 }
 
 // --- run ---
@@ -519,8 +542,11 @@ type mdl001Run struct {
 	node *harness.ChildProcess
 	cl   *harness.Client
 
-	epoch             int64
-	manualCompactions int64 // PUBLISHED manual compactions, for the automatic count
+	epoch             int64      // resetEpoch of the measured interval of the current process
+	manualCompactions int64      // PUBLISHED manual compactions since epoch, for the automatic count
+	autoBase          int64      // automatic compactions counted by earlier processes
+	seen              mdl001Seen // largest sequence and IDs seen so far
+	phaseTime         map[string]time.Duration
 	flushDebt         int
 	compactDebt       int
 	where             string // the position for evidence, e.g. "granica 812"
@@ -550,7 +576,8 @@ func runMDL001(ctx context.Context, env *Env) (err error) {
 		m: model.New(), makeup: harness.NewGen(stream.makeupSeed), began: time.Now(),
 		rep: &mdl001Report{SchemaVersion: 1, CaseID: env.Case.ID(), Seed: plan.Seed, MakeupSeed: plan.MakeupSeed,
 			PlanDigest: plan.Digest, Config: cfg, Schedule: plan.Schedule,
-			Maintenance: []mdl001MaintenanceRecord{}, RestartsPlannedPart2: []int{}}}
+			Maintenance: []mdl001MaintenanceRecord{}, Restarts: []mdl001RestartRecord{},
+			Inspect: []mdl001InspectRecord{}, PhaseMs: map[string]int64{}}}
 	defer func() { err = r.finish(err) }()
 	env.RecordID("planDigest", plan.Digest)
 	data, err := json.MarshalIndent(plan, "", " ")
@@ -566,6 +593,10 @@ func runMDL001(ctx context.Context, env *Env) (err error) {
 // finish writes mdl001.json however the run ended.
 func (r *mdl001Run) finish(runErr error) error {
 	r.rep.DurationMs = time.Since(r.began).Milliseconds()
+	r.rep.Seen = r.seen
+	for name, d := range r.phaseTime {
+		r.rep.PhaseMs[name] = d.Milliseconds()
+	}
 	r.rep.Result = resultPassed
 	if runErr != nil {
 		r.rep.Result, r.rep.Error = resultFailed, runErr.Error()
@@ -594,6 +625,7 @@ func (r *mdl001Run) execute() error {
 
 	r.env.Phase("start")
 	r.where = "start"
+	t0 := time.Now()
 	if err := r.startReady(); err != nil {
 		return Fail("start", "dlsm serve ne dostiže READY na praznom volumenu: %v", err)
 	}
@@ -606,6 +638,7 @@ func (r *mdl001Run) execute() error {
 	if _, err := r.readStatus("posle reseta brojača"); err != nil {
 		return Fail("start", "status: %v", err)
 	}
+	r.spent("start", t0)
 
 	r.env.Phase("operations")
 	sch := r.plan.Schedule
@@ -634,19 +667,41 @@ func (r *mdl001Run) execute() error {
 		if !d.same(r.plan.Ops[i]) {
 			return Fail("plan", "operacija %d (%+v) nije jednaka planu (%+v): tok nije deterministički", i, d, r.plan.Ops[i])
 		}
+		t := time.Now()
 		if err := r.runOp(op, d); err != nil {
 			return err
 		}
+		r.spent("operations", t)
 	}
 	r.env.OraclePassed(fmt.Sprintf("MDL-001: svih %d operacija, svako čitanje jednako modelu", r.cfg.Operations))
-	if err := r.makeupPhase(); err != nil {
-		return err
+	if len(r.rep.Restarts) != len(sch.Restarts) {
+		return r.fail("coverage", nil, "izvršeno %d od %d planiranih restarta", len(r.rep.Restarts), len(sch.Restarts))
 	}
-	if err := r.finalOracle(); err != nil {
-		return err
+	for _, step := range []struct {
+		name string
+		run  func() error
+	}{
+		{"makeup", r.makeupPhase},
+		{"invalid-requests", r.invalidPhase},
+		{"final-oracle", r.finalOracle},
+		{"final-inspect", r.finalInspect},
+	} {
+		t := time.Now()
+		if err := step.run(); err != nil {
+			return err
+		}
+		r.spent(step.name, t)
 	}
-	return Fail("not-implemented", "deo 2 nije implementiran: %d restarta iz plana (granice %v), faza neispravnih zahteva i završni offline inspect; svi oracle-i dela 1 su prošli",
-		len(sch.Restarts), sch.Restarts)
+	return nil
+}
+
+// spent adds the time since t to the report's time of part name, so a run
+// over its budget shows where the time went.
+func (r *mdl001Run) spent(name string, t time.Time) {
+	if r.phaseTime == nil {
+		r.phaseTime = map[string]time.Duration{}
+	}
+	r.phaseTime[name] += time.Since(t)
 }
 
 func (r *mdl001Run) startReady() error {
@@ -729,10 +784,11 @@ func (r *mdl001Run) pushRecent(rec mdl001OpRecord) {
 }
 
 // boundary runs the maintenance planned before operation i (and the debt
-// of earlier boundaries) and notes the restarts left for part 2.
+// of earlier boundaries), then the restarts planned there.
 func (r *mdl001Run) boundary(i, nf, nc, nr int) error {
 	r.where = fmt.Sprintf("granica %d", i)
 	r.env.Phase(fmt.Sprintf("boundary-%05d", i))
+	t := time.Now()
 	debt := r.flushDebt
 	r.flushDebt = 0
 	for k, n := 0, debt+nf; k < n; k++ {
@@ -745,6 +801,8 @@ func (r *mdl001Run) boundary(i, nf, nc, nr int) error {
 			break
 		}
 	}
+	r.spent("flushes", t)
+	t = time.Now()
 	debt = r.compactDebt
 	r.compactDebt = 0
 	for k, n := 0, debt+nc; k < n; k++ {
@@ -757,9 +815,13 @@ func (r *mdl001Run) boundary(i, nf, nc, nr int) error {
 			break
 		}
 	}
+	r.spent("compactions", t)
 	for k := 0; k < nr; k++ {
-		r.rep.RestartsPlannedPart2 = append(r.rep.RestartsPlannedPart2, i)
-		r.sub.Note(fmt.Sprintf("restart planiran na granici %d; izvršava ga deo 2", i))
+		t = time.Now()
+		if err := r.restart(i); err != nil {
+			return err
+		}
+		r.spent("restarts", t)
 	}
 	_ = r.env.RecordModel(r.modelSummary(i))
 	r.env.OraclePassed(fmt.Sprintf("MDL-001: operacije 0..%d i održavanje na granici %d jednaki modelu", i-1, i))
@@ -784,6 +846,7 @@ func (r *mdl001Run) manualFlush(boundary int, reason string) (bool, error) {
 	g := out.ManifestGeneration
 	r.rep.Maintenance = append(r.rep.Maintenance, mdl001MaintenanceRecord{Boundary: boundary, Kind: "FLUSH", Reason: reason,
 		Result: out.Result, ManifestGeneration: &g, TableIDs: out.PublishedTableIDs})
+	r.seen.addTables(out.PublishedTableIDs...)
 	r.env.RecordID("manifestGeneration", strconv.FormatInt(g, 10))
 	r.before = append(r.before, "FLUSH "+out.Result)
 	if out.Result != "PUBLISHED" {
@@ -830,6 +893,10 @@ func (r *mdl001Run) manualCompaction(boundary int, reason string) (bool, error) 
 	g := out.ManifestGeneration
 	r.rep.Maintenance = append(r.rep.Maintenance, mdl001MaintenanceRecord{Boundary: boundary, Kind: "COMPACTION", Reason: reason,
 		Result: out.Result, ManifestGeneration: &g, TableIDs: out.InputTableIDs, OutputTableID: out.OutputTableID})
+	r.seen.addTables(out.InputTableIDs...)
+	if out.OutputTableID != nil {
+		r.seen.addTables(*out.OutputTableID)
+	}
 	r.env.RecordID("manifestGeneration", strconv.FormatInt(g, 10))
 	r.before = append(r.before, "COMPACTION "+out.Result)
 	if out.Result != "PUBLISHED" {
@@ -878,10 +945,12 @@ func (r *mdl001Run) waitIdle(what string) (*harness.StorageStatus, error) {
 	return st, r.statusErr
 }
 
-// observe keeps the last status, checks that the counters are those of
-// the measured interval and collects the automatic compaction evidence.
+// observe keeps the last status and the IDs it shows, checks that the
+// counters are those of the measured interval and collects the automatic
+// compaction evidence.
 func (r *mdl001Run) observe(st *harness.StorageStatus, where string) {
 	r.lastStatus, r.lastStatusAt = st, where
+	r.seen.addStatus(st)
 	if st.Manifest != nil {
 		r.env.RecordID("manifestGeneration", strconv.FormatInt(st.Manifest.ManifestGeneration, 10))
 	}
@@ -897,8 +966,8 @@ func (r *mdl001Run) observe(st *harness.StorageStatus, where string) {
 		mm.InputTableIDs = slices.Clone(m.InputTableIDs)
 		a.SeenInStatus, a.SeenAt, a.Maintenance = true, where, &mm
 	}
-	auto := st.Stats.CompactionPublications - r.manualCompactions
-	if auto < 0 && r.statusErr == nil {
+	auto := r.autoBase + st.Stats.CompactionPublications - r.manualCompactions
+	if st.Stats.CompactionPublications < r.manualCompactions && r.statusErr == nil {
 		r.statusErr = fmt.Errorf("compactionPublications %d manji od %d objavljenih ručnih compaction-a (%s)",
 			st.Stats.CompactionPublications, r.manualCompactions, where)
 	}
@@ -996,22 +1065,10 @@ func (r *mdl001Run) finalOracle() error {
 	if st.Maintenance.Phase != "IDLE" {
 		return r.fail("final-oracle", nil, "maintenance.phase %s u mirovanju, očekivano IDLE", st.Maintenance.Phase)
 	}
-	for _, k := range r.keys {
-		d := mdl001OpDesc{Index: -1, Kind: "GET", Key: k}
-		res := r.call(d, harness.GetRequest(k))
-		r.rep.Counters.FinalGets++
-		if err := checkGetResult(res, r.m, k); err != nil {
-			return r.failCall("final-oracle/get", d, res, err)
-		}
-	}
-	ranges := append(scanParts(r.keys, mdl001ScanPart), [2]string{r.keys[0], model.ScanCeiling})
-	for _, p := range ranges {
-		d := mdl001OpDesc{Index: -1, Kind: "SCAN", Start: p[0], End: p[1], Limit: model.MaxScanLimit}
-		res := r.call(d, harness.ScanRequest(d.Start, d.End, d.Limit))
-		r.rep.Counters.FinalScans++
-		if err := checkScanResult(res, r.m, d.Start, d.End, d.Limit); err != nil {
-			return r.failCall("final-oracle/scan", d, res, err)
-		}
+	gets, scans, err := r.readAll("final-oracle")
+	r.rep.Counters.FinalGets, r.rep.Counters.FinalScans = gets, scans
+	if err != nil {
+		return err
 	}
 	if st, err = r.readStatus("posle završnih čitanja"); err != nil {
 		return r.fail("final-oracle", nil, "status: %v", err)
@@ -1028,7 +1085,7 @@ func (r *mdl001Run) finalOracle() error {
 	}
 	r.rep.FinalModelDigest = r.m.Digest()
 	_ = r.env.RecordModel(r.modelSummary(r.cfg.Operations))
-	r.env.OraclePassed("MDL-001 deo 1: završni GET svih ključeva, SCAN po delovima i celog opsega, pokrivenost održavanja")
+	r.env.OraclePassed("MDL-001: završni GET svih ključeva, SCAN po delovima i celog opsega, pokrivenost održavanja")
 	return nil
 }
 
