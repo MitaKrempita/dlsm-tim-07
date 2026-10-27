@@ -6,8 +6,8 @@
 // (CLAUDE.md §1). Put and Delete share one mutation path (mutate.go,
 // Paja); Get and Scan delegate to read.go and scan.go (Dimi). New, Close,
 // Lifecycle and Maintenance are implemented (task 3); Recover runs
-// recovery steps 1-15 (task 5, recover.go); Put, Delete, Get and Scan are
-// still stubs.
+// recovery steps 1-15 (task 5, recover.go); Put and Delete validate and
+// call mutate (mutate.go).
 
 package engine
 
@@ -299,13 +299,19 @@ func (e *Engine) Maintenance() *Maintenance {
 // for a key or value the API layer should have rejected (no state is
 // touched, CLAUDE.md §10-B1).
 func (e *Engine) Put(ctx context.Context, key, value []byte) error {
-	return errNotImplemented
+	if !record.ValidKey(key) || len(value) > record.MaxValueLen {
+		return ErrInvalidArgument
+	}
+	return e.mutate(ctx, record.KindPut, key, value)
 }
 
 // Delete writes a tombstone for key (spec §4). It is a full mutation also
 // when key is absent or already deleted (API-002). Errors as Put.
 func (e *Engine) Delete(ctx context.Context, key []byte) error {
-	return errNotImplemented
+	if !record.ValidKey(key) {
+		return ErrInvalidArgument
+	}
+	return e.mutate(ctx, record.KindDelete, key, nil)
 }
 
 // Get returns the newest version of key over the active and immutable

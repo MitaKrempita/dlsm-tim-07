@@ -8,7 +8,7 @@ package scenarios
 
 func walScenarios() []Scenario {
 	return []Scenario{
-		{ID: "CP1-WAL-001", Title: "prekid posle potvrđenih mutacija", Owner: "Paja", Run: NotImplemented},
+		{ID: "CP1-WAL-001", Title: "prekid posle potvrđenih mutacija", Owner: "Paja", Params: wal001Params, Run: runWAL001},
 		{ID: "CP1-WAL-002", Title: "nepotpun završni okvir na više mesta preseka", Owner: "Paja", Run: NotImplemented},
 		{ID: "CP1-WAL-003", Title: "oštećenje kompletnog okvira", Owner: "Paja", Run: NotImplemented},
 		{ID: "CP1-WAL-004", Title: "ubrizgane greške dopisivanja i force-a", Owner: "Paja", Run: NotImplemented},

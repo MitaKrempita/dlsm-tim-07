@@ -170,6 +170,7 @@ func TestFullSuiteHasAnEntryPerID(t *testing.T) {
 	implemented := map[string]bool{
 		"CP1-MDL-001": true,
 		"CP1-MDL-002": true,
+		"CP1-WAL-001": true,
 		"CP1-WAL-007": true,
 		"CP1-WAL-008": true,
 		"CP1-FLS-001": true,
