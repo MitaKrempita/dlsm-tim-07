@@ -66,7 +66,7 @@ func with(base []string, extra ...string) []string {
 // "saglasan <owner>" (DESIGN.md "CP1-MDL-002"). The owner changes only the
 // constant of their own rows.
 const (
-	agreePaja = "predlog, čeka saglasnost Paje"
+	agreePaja = "saglasan Paja"
 	agreeDimi = "saglasan Dimi"
 	agreeMita = "predlog, čeka saglasnost Mite"
 	agreeBoki = "predlog, čeka saglasnost Bokija"
@@ -117,7 +117,7 @@ var crashRows = map[string]matrixRow{
 		Reach:    "PUT-ovi dok status ne pokaže activeMemtable.rotationRequired=true bez nepromenljive, pa ciljni PUT koji izvršava rotaciju pre dodele sequence (CLAUDE.md §11)",
 		ops:      []string{opRotation},
 		crash:    with(commonCrashChecks, chkManifestOld, chkRotationNewSegment),
-		recovery: with(commonRecoveryChecks, chkNoTornTail)},
+		recovery: with(commonRecoveryChecks, chkReplayed, chkNoTornTail)},
 	"rotation.after-switch.before-flush": {Owner: "Paja", Agreement: agreePaja,
 		Logical:  "Isti potvrđeni model preko obe generacije.",
 		Physical: "Oporavak ponovo primenjuje svaki nepokriven zapis stare generacije, bezbedno klasifikuje novi segment i stvara nov aktivni par.",
