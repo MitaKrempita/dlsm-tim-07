@@ -3,12 +3,15 @@
 // view.go is the set of sources a reader sees (spec §11, §12.1 step 1):
 // the active MemTable, the immutable one if any, and the published
 // SSTables of the current manifest. GET (read.go) and SCAN (scan.go, Dimi)
-// read through it; flush and compaction (flush.go, compact.go, Mita)
-// replace it. Only the type and its accessor are agreed so far.
+// read through it; rotation (rotate.go, Paja) and publications
+// (PublishMaintenanceLocked for Mita's flush and compaction) replace it.
 
 package engine
 
-import "dlsm/internal/memtable"
+import (
+	"dlsm/internal/manifest"
+	"dlsm/internal/memtable"
+)
 
 // view is replaced as a whole, never edited, except that the active
 // MemTable takes mutations under the engineLock write lock. Rotation and
@@ -35,14 +38,41 @@ type view struct {
 	// winner of a key is chosen by MutationSequence, never by table order
 	// (CLAUDE.md §10-D8).
 	tables []Table
-	// manifestGeneration and flushedThroughSequence are those of the
-	// manifest the tables came from, so a view always names one manifest.
-	manifestGeneration     int64
-	flushedThroughSequence int64
+	// manifest is the published manifest the tables came from, so a view
+	// always names one manifest; its SSTables are in ascending tableId,
+	// entry i describing tables[i]. Never modified.
+	manifest manifest.Manifest
 }
 
-// viewLocked returns the current view. The caller holds engineLock, read
-// or write, and does not use the result after releasing it.
+// viewLocked returns the current view, nil before recovery has built one.
+// The caller holds engineLock, read or write, and does not use the result
+// after releasing it.
 func (e *Engine) viewLocked() *view {
-	panic("engine: viewLocked not implemented (task 3)")
+	return e.view
+}
+
+// setViewLocked replaces the whole view. The caller holds engineLock for
+// writing, so no reader holds the old view any more; the old view is never
+// changed afterwards.
+func (e *Engine) setViewLocked(v *view) {
+	e.view = v
+}
+
+// maxSequence is the highest sequence visible through v, tombstones
+// included: in the active and immutable MemTables and in the published
+// tables (lastAcceptedSequence, §24; MaintenanceView.MaxSequence).
+func (v *view) maxSequence() int64 {
+	var highest int64
+	for _, m := range []*memtable.MemTable{v.active, v.immutable} {
+		if m == nil {
+			continue
+		}
+		if _, maxSequence, ok := m.SequenceRange(); ok {
+			highest = max(highest, maxSequence)
+		}
+	}
+	for _, t := range v.manifest.SSTables {
+		highest = max(highest, t.MaxSequence)
+	}
+	return highest
 }

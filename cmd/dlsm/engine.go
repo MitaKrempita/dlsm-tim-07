@@ -7,6 +7,10 @@
 // interfaces of internal/httpapi. The seam is a proposal waiting for
 // Boki's agreement (DESIGN.md, "cmd/dlsm").
 //
+// The types of the engine and of httpapi are translated by engineAdapter
+// (engine_adapter.go), which wraps *engine.Engine and the instance's
+// *engine.Maintenance; no shared package holds them.
+//
 // Until internal/engine has a constructor, openEngine reports
 // errEngineUnavailable and the process stays in RECOVERING: the admin
 // port answers (health, status, failpoints), the public port answers 503
@@ -20,6 +24,7 @@ import (
 	"log/slog"
 	"sync/atomic"
 
+	"dlsm/internal/engine"
 	"dlsm/internal/httpapi"
 	"dlsm/internal/stats"
 )
@@ -66,14 +71,47 @@ type Engine interface {
 // may then abandon recovery, and nothing durable depends on it finishing.
 type EngineFactory func(ctx context.Context, cfg EngineConfig) (Engine, error)
 
-// errEngineUnavailable means the build has no engine constructor yet.
+// errEngineUnavailable is returned by a factory without an engine; serve
+// then stays in RECOVERING with health, status and failpoints working. Only
+// the platform tests use it: openEngine never returns it.
 var errEngineUnavailable = errors.New("the storage engine is not implemented in this build")
 
-// openEngine is the production factory. Replace its body with a call to
-// the internal/engine constructor (and, if needed, a small adapter) once
-// it exists.
-func openEngine(context.Context, EngineConfig) (Engine, error) {
-	return nil, errEngineUnavailable
+// openEngine is the production factory (body: Boki). It builds the engine
+// with engine.New from cfg, runs Recover(ctx) and maps the outcomes:
+//
+//   - *engine.ConfigError from New, or an error matching engine.ErrLockHeld:
+//     return it; nothing was touched and serve exits 1;
+//   - nil, a *engine.FatalError, or any error once ctx is done: return the
+//     adapter and a nil error, so the process stays alive READY or FAILED,
+//     or serve closes the engine it is stopping;
+//   - anything else is an unknown outcome and is returned as an error.
+//
+// The adapter is newEngineAdapter(e, e.Maintenance()). Recover creates the
+// maintenance controller right before READY, so it is read only after
+// Recover returns and is nil when Recover did not reach READY (FAILED or
+// abandoned); the admin API calls Flush and Compact only in READY.
+func openEngine(ctx context.Context, cfg EngineConfig) (Engine, error) {
+	e, err := engine.New(engine.Config{
+		DataDir: cfg.DataDir, NodeID: cfg.NodeID, MemtableMaxBytes: cfg.MemtableMaxBytes,
+		Stats: cfg.Stats, Logger: cfg.Logger,
+	})
+	if err != nil {
+		// *engine.ConfigError: nothing was touched, serve exits 1.
+		return nil, err
+	}
+	err = e.Recover(ctx)
+	var fatal *engine.FatalError
+	switch {
+	case errors.Is(err, engine.ErrLockHeld):
+		// Another process owns the data directory; nothing was touched.
+		return nil, err
+	case err == nil, errors.As(err, &fatal), ctx.Err() != nil:
+		// READY; FAILED with lastFatalError (the process stays alive); or
+		// still RECOVERING because serve is stopping and will close it.
+		return newEngineAdapter(e, e.Maintenance()), nil
+	}
+	// Recover returns nothing else; an unknown outcome is not served.
+	return nil, err
 }
 
 // engineHolder is what both ports see: a PendingEngine until the factory

@@ -323,3 +323,66 @@ func TestCheckSSTTruncateTo(t *testing.T) {
 		}
 	}
 }
+
+func TestMaintenanceIdle(t *testing.T) {
+	seq := int64(5)
+	idle := func() *harness.StorageStatus {
+		return &harness.StorageStatus{
+			Lifecycle:      harness.LifecycleReady,
+			Maintenance:    &harness.MaintenanceStatus{Operation: "NONE", Phase: "IDLE"},
+			Manifest:       &harness.ManifestStatus{SSTableCount: 3},
+			ActiveMemtable: &harness.MemtableStatus{},
+			NextSequence:   &seq,
+		}
+	}
+	cases := []struct {
+		name   string
+		mutate func(*harness.StorageStatus)
+		want   bool
+	}{
+		{"idle", func(*harness.StorageStatus) {}, true},
+		{"automatic compaction queued", func(st *harness.StorageStatus) { st.Maintenance.AutoCompactionQueued = true }, false},
+		{"four tables", func(st *harness.StorageStatus) { st.Manifest.SSTableCount = 4 }, false},
+		{"operation running", func(st *harness.StorageStatus) { st.Maintenance.Operation = "COMPACTION" }, false},
+		{"immutable memtable", func(st *harness.StorageStatus) { st.ImmutableMemtable = &harness.ImmutableMemtableStatus{} }, false},
+		{"not ready", func(st *harness.StorageStatus) { st.Lifecycle = harness.LifecycleRecovering }, false},
+		{"no maintenance object", func(st *harness.StorageStatus) { st.Maintenance = nil }, false},
+	}
+	for _, c := range cases {
+		st := idle()
+		c.mutate(st)
+		got, state := maintenanceIdle(st)
+		if got != c.want {
+			t.Errorf("%s: idle = %v, want %v (%s)", c.name, got, c.want, state)
+		}
+	}
+	queued := idle()
+	queued.Maintenance.AutoCompactionQueued = true
+	if _, state := maintenanceIdle(queued); !strings.Contains(state, "autoCompactionQueued=true") {
+		t.Errorf("wait log hides the queued compaction: %q", state)
+	}
+}
+
+// Every damage and every startup guard over a clone requires a named
+// category; an empty list would accept no FAILED at all.
+func TestEveryCloneFailureHasCategories(t *testing.T) {
+	for _, kind := range corruptionKinds {
+		if len(corruptionCodes[kind]) == 0 {
+			t.Errorf("corruption %s: no categories", kind)
+		}
+	}
+	for _, kind := range guardKinds {
+		if kind == guardDirsOnly || kind == guardSecondProcess {
+			continue // initializes, or fails on LOCK without a status
+		}
+		if len(guardCodes[kind]) == 0 {
+			t.Errorf("guard %s: no categories", kind)
+		}
+	}
+	for kind, want := range map[string]string{guardNoNodeJSON: "LAYOUT_INCOMPLETE", guardBadNodeJSON: "NODE_IDENTITY",
+		guardOtherNodeID: "NODE_IDENTITY", guardNoManifest: "LAYOUT_INCOMPLETE"} {
+		if !slices.Equal(guardCodes[kind], []string{want}) {
+			t.Errorf("guard %s: categories %v, want [%s] (DESIGN.md)", kind, guardCodes[kind], want)
+		}
+	}
+}

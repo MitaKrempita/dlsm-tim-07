@@ -4,16 +4,25 @@
 // the methods the public API calls. They satisfy httpapi.Store
 // structurally, so this package never imports httpapi or net/http
 // (CLAUDE.md §1). Put and Delete share one mutation path (mutate.go,
-// Paja); Get and Scan delegate to read.go and scan.go (Dimi). Only the
-// signatures are agreed so far (task 0); every body is a stub.
+// Paja); Get and Scan delegate to read.go and scan.go (Dimi). New, Close,
+// Lifecycle and Maintenance are implemented (task 3); Recover runs
+// recovery steps 1-15 (task 5, recover.go); Put, Delete, Get and Scan are
+// still stubs.
 
 package engine
 
 import (
 	"context"
+	"errors"
 	"log/slog"
+	"os"
+	"path/filepath"
+	"sync"
+	"sync/atomic"
 
+	"dlsm/internal/manifest"
 	"dlsm/internal/stats"
+	"dlsm/internal/wal"
 )
 
 // DefaultMemtableMaxBytes is the spec default for MEMTABLE_MAX_BYTES
@@ -54,8 +63,103 @@ type Config struct {
 // Engine is one local LSM engine over one data directory. Locks, view,
 // lifecycle, nextSequence, ID allocators and the LOCK file handle are
 // fields of the instance, never package variables. It must not be copied.
+//
+// Lock order: maintenanceLock (Maintenance) → engineLock → stateMu or
+// Maintenance.mu. stateMu and Maintenance.mu are leaves: nothing else is
+// taken, waited for or written to disk while one is held, and they are
+// never held together (DESIGN.md, "Vlasništvo nad bravama i redosled
+// brava"). Fields marked [Paja] are used by mutate.go and rotate.go.
 type Engine struct {
-	// Fields come with task 3.
+	// cfg is the validated configuration, DataDir cleaned. Read-only after
+	// New.
+	cfg Config
+	// openTable opens one published SSTable from its manifest entry and
+	// validates it by streaming (CLAUDE.md §10-D11). It is the engine's only
+	// way to open a table: recovery steps 4 and 14 and every view
+	// publication (PublishMaintenanceLocked) go through it. Read-only after
+	// New; tests replace it before the engine is shared.
+	openTable func(manifest.Table) (Table, error)
+	// tableIO builds and reads tables for flush and compaction; Recover hands
+	// it to the maintenance controller (step 15). Read-only after New; tests
+	// replace it before Recover.
+	tableIO TableIO
+
+	// engineLock is the §13.1 lock: PUT and DELETE hold it for writing
+	// through the whole mutation path, GET and SCAN for reading from taking
+	// the view to the end of the read, rotation and publications for
+	// writing (CLAUDE.md §7, "Brave").
+	engineLock sync.RWMutex
+
+	// The fields below up to allocator are guarded by engineLock: changed
+	// only under the write lock, read under the read or write lock.
+
+	// view is the readers' set of sources, replaced only as a whole
+	// (view.go).
+	view *view
+	// wal appends to the active segment; nil until recovery creates it. [Paja]
+	wal *wal.Writer
+	// walSegments are the live segments in ascending walSegmentId, each with
+	// its §24 role. [Paja]
+	walSegments []walSegment
+	// nextSequence is the next sequence to assign; 0 while not known yet
+	// (CLAUDE.md §11, question 4). [Paja]
+	nextSequence int64
+	// sequenceExhausted is set when no positive sequence remains (§6); the
+	// status then shows nextSequence null. [Paja]
+	sequenceExhausted bool
+	// nextWALSegmentID is the ID the next rotation gives its segment. [Paja]
+	nextWALSegmentID int64
+	// lastDurableSequence is the highest sequence of a synced WAL frame
+	// (set right after Sync, before the MemTable) or, after recovery, of a
+	// valid WAL frame. [Paja]
+	lastDurableSequence int64
+	// backpressuredWriters counts writers waiting on backpressure. [Paja]
+	backpressuredWriters int64
+	// maintenanceStatus is the last Maintenance.Status() the controller
+	// reported through SetMaintenanceLocked.
+	maintenanceStatus MaintenanceStatus
+
+	// allocator, maintenance and lockFile are set by Recover before the
+	// engine is handed to anyone (openEngine returns after Recover), then
+	// only read; Close closes lockFile under engineLock.
+	allocator   *manifest.Allocator // shared with Maintenance; has its own mutex
+	maintenance *Maintenance
+	lockFile    *os.File // LOCK, held for the life of the process (CLAUDE.md §10-A13)
+
+	// recoverCalled makes a second Recover fail without changing anything.
+	recoverCalled atomic.Bool
+	closeOnce     sync.Once
+	closeErr      error // result of the one Close, guarded by closeOnce
+
+	// stateMu guards engineMode, lastFatalError and writerWake and orders
+	// every status Store. It is always the last lock taken; nothing waits
+	// and nothing does I/O under it, so the maintenance worker can go to
+	// FAILED without engineLock (DESIGN.md, lock rule 6).
+	stateMu sync.Mutex
+	// engineMode is one of the EngineMode constants; only transition
+	// changes it.
+	engineMode string
+	// lastFatalError is set once, on entering FAILED, and never changed.
+	lastFatalError *FatalErrorStatus
+	// writerWake is closed by every mode change, so writers waiting on
+	// backpressure wake up and recheck (CLAUDE.md §10-C5). It is replaced by
+	// a fresh channel except in FAILED, where it stays closed. [Paja]
+	writerWake chan struct{}
+
+	// status is the published snapshot. Stored only under stateMu, loaded
+	// without any lock (CLAUDE.md §10-H3).
+	status atomic.Pointer[Status]
+}
+
+// walSegment is one entry of Engine.walSegments.
+type walSegment struct {
+	walSegmentID int64
+	role         string // WALRole constant
+	// minSequence and maxSequence are 0 for an empty segment (null in the
+	// status). For the ACTIVE segment the status takes them and sizeBytes
+	// from the writer, so they are filled when rotation freezes it.
+	minSequence, maxSequence int64
+	sizeBytes                int64
 }
 
 // New validates cfg and returns an engine in lifecycle RECOVERING. It
@@ -66,7 +170,31 @@ type Engine struct {
 // It rejects an empty or relative DataDir, an empty NodeID,
 // MemtableMaxBytes <= 0, a nil Stats and a nil Logger.
 func New(cfg Config) (*Engine, error) {
-	return nil, errNotImplemented
+	switch {
+	case cfg.DataDir == "":
+		return nil, &ConfigError{Field: "DataDir", Reason: "is empty"}
+	case !filepath.IsAbs(cfg.DataDir):
+		return nil, &ConfigError{Field: "DataDir", Reason: "is not an absolute path"}
+	case cfg.NodeID == "":
+		return nil, &ConfigError{Field: "NodeID", Reason: "is empty"}
+	case cfg.MemtableMaxBytes <= 0:
+		return nil, &ConfigError{Field: "MemtableMaxBytes", Reason: "must be > 0"}
+	case cfg.Stats == nil:
+		return nil, &ConfigError{Field: "Stats", Reason: "is nil"}
+	case cfg.Logger == nil:
+		return nil, &ConfigError{Field: "Logger", Reason: "is nil"}
+	}
+	cfg.DataDir = filepath.Clean(cfg.DataDir)
+	e := &Engine{
+		cfg:               cfg,
+		openTable:         openTableUnavailable,
+		tableIO:           tableIOUnavailable{},
+		maintenanceStatus: idleMaintenanceStatus(),
+		engineMode:        EngineModeRecovering,
+		writerWake:        make(chan struct{}),
+	}
+	e.publishStatusLocked() // nobody else holds e yet
+	return e, nil
 }
 
 // Recover runs startup recovery (spec §21.1, steps 1-15), including first
@@ -95,23 +223,65 @@ func New(cfg Config) (*Engine, error) {
 // every step survives a crash and a rerun (CLAUDE.md §10-G7), so stopping
 // there leaves nothing the next start cannot recover.
 //
+// The steps are in recover.go; READY is reached only in step 15, after
+// every other step succeeded (I9).
+//
 // The factory contract is aligned with Fića's proposal (cmd/dlsm/engine.go)
 // and waits for confirmation in the PR.
 func (e *Engine) Recover(ctx context.Context) error {
-	return errNotImplemented
+	if !e.recoverCalled.CompareAndSwap(false, true) {
+		return errRecoverCalled
+	}
+	_, err := e.recoverThrough(ctx, 15)
+	return err
 }
 
 // Close stops the maintenance worker and releases LOCK (spec §3: graceful
-// shutdown must work, but durability never depends on it).
+// shutdown must work, but durability never depends on it: every
+// acknowledged mutation is already synced). It also closes the active WAL
+// writer and the open tables. A second call does nothing and returns the
+// result of the first. Lifecycle is not changed.
 func (e *Engine) Close() error {
-	return errNotImplemented
+	e.closeOnce.Do(func() {
+		var errs []error
+		if e.maintenance != nil {
+			// Without engineLock: the worker may be waiting for it to finish
+			// its job (maintenanceLock → engineLock).
+			errs = append(errs, e.maintenance.Close())
+		}
+		e.engineLock.Lock()
+		defer e.engineLock.Unlock()
+		if e.wal != nil {
+			errs = append(errs, e.wal.Close())
+		}
+		if e.view != nil {
+			for _, t := range e.view.tables {
+				errs = append(errs, t.Close())
+			}
+		}
+		if e.lockFile != nil {
+			// Closing the descriptor releases the flock; the file stays
+			// (CLAUDE.md §10-A13).
+			errs = append(errs, e.lockFile.Close())
+		}
+		e.closeErr = errors.Join(errs...)
+	})
+	return e.closeErr
 }
 
 // Lifecycle returns RECOVERING, READY or FAILED from the atomically
 // published status snapshot. It never takes engineLock (CLAUDE.md
 // §10-H3), so a PAUSE inside a critical section cannot block it.
 func (e *Engine) Lifecycle() string {
-	panic("engine: Lifecycle not implemented (task 3)")
+	return e.status.Load().Lifecycle
+}
+
+// Maintenance returns this instance's maintenance controller (flush and
+// compaction, maintenance.go), the one Close stops. openEngine in cmd/dlsm
+// passes it to newEngineAdapter after Recover returns. It is nil until
+// Recover has created it (task 5).
+func (e *Engine) Maintenance() *Maintenance {
+	return e.maintenance
 }
 
 // Put durably writes key=value (spec §9). It returns nil only after the

@@ -5,8 +5,9 @@
 // e2e_test.go runs the real dlsm binary as a child process through
 // test/harness, the way the scenario runner does (PI §25.2): it builds
 // ./cmd/dlsm into a temporary directory and drives serve, healthcheck and
-// inspect over their real interfaces. Until internal/engine exists, serve
-// stays in RECOVERING, which is exactly what is checked here.
+// inspect over their real interfaces. A bootstrap PAUSE on a recovery hook
+// holds serve in RECOVERING, which is checked first; after release the real
+// engine finishes recovery of an empty volume and becomes READY.
 
 package main
 
@@ -247,7 +248,7 @@ func cleanEnv() []string {
 func TestServeEndToEnd(t *testing.T) {
 	bin := buildDlsm(t, t.TempDir())
 
-	t.Run("recovering without engine", func(t *testing.T) {
+	t.Run("bootstrap pause in recovering", func(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 		defer cancel()
 		c, s := e2eCase(t, bin, "dlsm-serve-recovering")
@@ -255,7 +256,6 @@ func TestServeEndToEnd(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		before := listDir(t, s.DataDir)
 		err = node.Start(ctx, harness.StartOptions{TestMode: true, BootstrapRules: []harness.FailpointRule{{
 			Token: "boot-1", Name: "recovery.after-manifest-load", Action: harness.ActionPause,
 		}}})
@@ -264,6 +264,12 @@ func TestServeEndToEnd(t *testing.T) {
 		}
 		client := c.NewClient(s, node)
 		waitLive(ctx, t, client, node)
+		// Recovery stops at the bootstrap pause (spec §26.3); everything
+		// below until the release is observed while the process is
+		// RECOVERING.
+		if _, err := harness.WaitToken(ctx, client, node, "boot-1"); err != nil {
+			t.Fatal(err)
+		}
 
 		res := client.Live(ctx)
 		var health struct {
@@ -314,7 +320,7 @@ func TestServeEndToEnd(t *testing.T) {
 
 		// A bootstrap rule is visible through the token API (spec §26.3).
 		st, _, err := client.FailpointStatus(ctx, "boot-1")
-		if err != nil || st.State != harness.TokenArmed || st.Name != "recovery.after-manifest-load" || st.Action != harness.ActionPause {
+		if err != nil || st.State != harness.TokenTriggered || st.Name != "recovery.after-manifest-load" || st.Action != harness.ActionPause {
 			t.Fatalf("bootstrap token: %+v, %v", st, err)
 		}
 		if _, err := client.ArmFailpoint(ctx, "t-1", harness.FailpointRule{Name: "wal.before-append", Action: harness.ActionIOError}); err != nil {
@@ -364,6 +370,22 @@ func TestServeEndToEnd(t *testing.T) {
 			t.Fatalf("healthcheck: exit %d stdout %q, want 1 and nothing", code, out)
 		}
 
+		// Release: recovery of the empty volume finishes and the engine
+		// becomes READY.
+		if res, err := client.ReleaseFailpoint(ctx, "boot-1"); err != nil || res.HTTPStatus != 200 {
+			t.Fatalf("release boot-1: %v, %v", res, err)
+		}
+		if err := harness.WaitReady(ctx, client, node); err != nil {
+			t.Fatal(err)
+		}
+		status, _, err = client.StorageStatus(ctx)
+		if err != nil || status.Lifecycle != "READY" || status.EngineMode != "SERVING" || status.LastFatalError != nil {
+			t.Fatalf("storage status after release: %+v, %v", status, err)
+		}
+		if code, out := exitCode(t, bin, cleanEnv(), "healthcheck", "--config="+config); code != 0 || out != "" {
+			t.Fatalf("healthcheck when READY: exit %d stdout %q, want 0 and nothing", code, out)
+		}
+
 		// SIGTERM: orderly stop, exit 0 (spec §3).
 		if err := syscall.Kill(pidOf(t, c, "node"), syscall.SIGTERM); err != nil {
 			t.Fatal(err)
@@ -382,8 +404,8 @@ func TestServeEndToEnd(t *testing.T) {
 		}{
 			{"serve.started", map[string]any{"testMode": true, "bootstrapRules": float64(1), "memtableMaxBytes": float64(1048576)}},
 			{"lifecycle.changed", map[string]any{"lifecycle": "RECOVERING"}},
-			{"engine.unavailable", map[string]any{"lifecycle": "RECOVERING"}},
 			{"failpoint.armed", map[string]any{"token": "boot-1"}},
+			{"engine.opened", map[string]any{"lifecycle": "READY"}},
 			{"serve.stopping", nil},
 			{"serve.stopped", map[string]any{"exitCode": float64(0)}},
 		} {
@@ -391,10 +413,11 @@ func TestServeEndToEnd(t *testing.T) {
 				t.Errorf("no %s event with %v in the log", want.name, want.attrs)
 			}
 		}
-		// serve itself never touches the data directory; only the engine
-		// does, and there is none yet.
-		if after := listDir(t, s.DataDir); !slices.Equal(before, after) {
-			t.Fatalf("data directory changed: %v -> %v", before, after)
+		// The engine initialized the empty volume (spec §14.2).
+		for _, rel := range []string{"LOCK", "node.json", "lsm/MANIFEST.json", "lsm/wal", "lsm/sst", "lsm/tmp"} {
+			if _, err := os.Stat(filepath.Join(s.DataDir, rel)); err != nil {
+				t.Errorf("after first start: %v", err)
+			}
 		}
 	})
 
