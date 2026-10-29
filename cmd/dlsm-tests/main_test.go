@@ -118,7 +118,15 @@ func TestUsageErrors(t *testing.T) {
 
 func TestOneCaseNotImplemented(t *testing.T) {
 	opts := testOptions(t)
-	code, out, _ := runT(t, scenarios.All(), opts, "checkpoint-1", "--case", "CP1-WAL-005", "--seed", "12345")
+	// The registry entry keeps its owner; its body and parameters are
+	// cleared, so the test does not depend on which scenarios are written.
+	list := scenarios.All()
+	for i := range list {
+		if list[i].ID == "CP1-WAL-005" {
+			list[i].Run, list[i].Params = scenarios.NotImplemented, nil
+		}
+	}
+	code, out, _ := runT(t, list, opts, "checkpoint-1", "--case", "CP1-WAL-005", "--seed", "12345")
 	if code != 1 {
 		t.Fatalf("exit %d, want 1", code)
 	}
@@ -171,6 +179,9 @@ func TestFullSuiteHasAnEntryPerID(t *testing.T) {
 		"CP1-MDL-001": true,
 		"CP1-MDL-002": true,
 		"CP1-WAL-001": true,
+		"CP1-WAL-004": true,
+		"CP1-WAL-005": true,
+		"CP1-WAL-006": true,
 		"CP1-WAL-007": true,
 		"CP1-WAL-008": true,
 		"CP1-FLS-001": true,
