@@ -179,6 +179,8 @@ func TestFullSuiteHasAnEntryPerID(t *testing.T) {
 		"CP1-MDL-001": true,
 		"CP1-MDL-002": true,
 		"CP1-WAL-001": true,
+		"CP1-WAL-002": true,
+		"CP1-WAL-003": true,
 		"CP1-WAL-004": true,
 		"CP1-WAL-005": true,
 		"CP1-WAL-006": true,
