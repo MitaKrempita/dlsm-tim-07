@@ -14,6 +14,8 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"os"
+	"path/filepath"
 	"time"
 
 	"dlsm/test/harness"
@@ -188,4 +190,9 @@ func activeSegment(st *harness.StorageStatus) (active, greatest int64) {
 		}
 	}
 	return active, greatest
+}
+
+// readFileBytes reads a file of a stopped data directory.
+func readFileBytes(dataDir, rel string) ([]byte, error) {
+	return os.ReadFile(filepath.Join(dataDir, rel))
 }
