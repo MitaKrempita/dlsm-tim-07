@@ -583,6 +583,11 @@ case "$cmd" in
 	check)
 		# Linux and Go 1.26.5 from the same tag@digest as the Dockerfile build
 		# stage; a Go toolchain on the host is not authoritative.
+		# -buildvcs=false: on a Linux host the bind mount keeps the host
+		# user's UID, git in the container (root) refuses the repository as
+		# "dubious ownership", and every go build a test runs (cmd/dlsm
+		# e2e_test.go) fails on VCS stamping. The images carry no VCS stamp
+		# either: the Dockerfile copies no .git.
 		image=$(sed -n 's/^FROM \(golang:[^ ]*@sha256:[0-9a-f]\{64\}\) AS build$/\1/p' Dockerfile)
 		if [ -z "$image" ]; then
 			echo "dbctl: no pinned golang build image in Dockerfile" >&2
@@ -593,6 +598,7 @@ case "$cmd" in
 			--workdir /src \
 			--env GOTOOLCHAIN=local \
 			--env CGO_ENABLED=1 \
+			--env GOFLAGS=-buildvcs=false \
 			"$image" sh -euc '
 				unformatted=$(gofmt -l .)
 				if [ -n "$unformatted" ]; then
