@@ -399,7 +399,7 @@ func (r *runner) runCase(p plan) (res CaseResult) {
 	env := scenarios.NewEnv(c, r.inv.Seed, p.params)
 	c.Trace.Note("", fmt.Sprintf("scenario %s seed %s run %s budget %s", p.caseID, harness.FormatSeed(r.inv.Seed), r.inv.Opts.RunID, budget))
 
-	ctx, cancel := context.WithTimeout(r.ctx, budget)
+	ctx, cancel := harness.WithBudget(r.ctx, budget)
 	defer cancel()
 	done := make(chan error, 1)
 	go func() {
