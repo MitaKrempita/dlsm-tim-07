@@ -80,6 +80,46 @@ type cycleCtx struct {
 	prefixBytes    int64
 	trigger        *evidenceRecord
 	neverReady     []error // per repeated recovery crash
+	// E3: the tables in sst/ and tmp/ after the previous recovery, and
+	// the greatest table ID the process started there may not allocate.
+	liveTables   map[int64]bool
+	tableIDFloor int64
+}
+
+// tableIDs is every table ID in sst/ and tmp/ of the listings and in the
+// tables of the statuses.
+func tableIDs(dirs []*dirState, sts ...*harness.StorageStatus) []int64 {
+	var ids []int64
+	for _, d := range dirs {
+		if d == nil {
+			continue
+		}
+		for id := range d.sstFiles() {
+			ids = append(ids, id)
+		}
+		ids = append(ids, d.tmpTableIDs()...)
+	}
+	for _, st := range sts {
+		if st == nil {
+			continue
+		}
+		for _, t := range st.SSTables {
+			ids = append(ids, t.TableID)
+		}
+	}
+	slices.Sort(ids)
+	return slices.Compact(ids)
+}
+
+// tableIDFloor is the greatest table ID a process started on d may not
+// allocate (§18.3): every ID in sst/ and tmp/ and every ID below the
+// manifest's nextTableId.
+func tableIDFloor(d *dirState) int64 {
+	f := d.maxTableID()
+	if d.Manifest != nil {
+		f = max(f, d.Manifest.NextTableID-1)
+	}
+	return f
 }
 
 // last is the newest stopped listing before the final healthy start.
@@ -316,17 +356,45 @@ var checkFuncs = map[string]checkFunc{
 		}
 		return nil
 	},
-	// E3: nextTableId above every table ID on disk.
+	// E3, spec §18.3. The status serves the durable manifest's
+	// nextTableId, which §18.2 puts above the IDs reserved before that
+	// manifest only: an orphan or temporary output of an interrupted flush
+	// or compaction may sit at it, and recovery's allocator goes past it.
+	// So a collision is checked on tables, per process: a table the
+	// crashed process made (not live after the previous recovery) is above
+	// that recovery's floor, and a table the recovered process made (not
+	// in the stopped manifest) is above the floor of the stopped
+	// directory. A deleted orphan's ID may come back after a later restart,
+	// since no file holds it any more.
 	chkTableIDFresh: func(cc *cycleCtx) error {
 		if cc.s1.Manifest == nil {
 			return errors.New("status nema manifest")
 		}
-		got, top := cc.s1.Manifest.NextTableID, cc.last().maxTableID()
-		if got <= top {
-			return fmt.Errorf("nextTableId %d nije iznad najvećeg ID-ja na disku %d", got, top)
-		}
+		got := cc.s1.Manifest.NextTableID
 		if m := cc.last().Manifest; m != nil && got < m.NextTableID {
 			return fmt.Errorf("nextTableId %d manji od %d u manifestu", got, m.NextTableID)
+		}
+		for _, t := range cc.s1.SSTables {
+			if t.TableID >= got {
+				return fmt.Errorf("nextTableId %d nije iznad objavljene tabele %d", got, t.TableID)
+			}
+		}
+		for _, id := range tableIDs(append([]*dirState{cc.l0, cc.f1, cc.stopped}, cc.repeats...), cc.s0) {
+			if !cc.liveTables[id] && id <= cc.tableIDFloor {
+				return fmt.Errorf("tabela %d pre pada nije iznad praga prethodnog oporavka %d", id, cc.tableIDFloor)
+			}
+		}
+		// Recovery keeps only the stopped manifest's tables; a table at the
+		// ID of a temporary or orphan file it removed is a collision.
+		last := cc.last()
+		if last.Manifest == nil {
+			return fmt.Errorf("zaustavljen MANIFEST.json nije čitljiv: %v", last.ManifestErr)
+		}
+		floor := tableIDFloor(last)
+		for _, id := range tableIDs([]*dirState{cc.after}, cc.s1) {
+			if !slices.Contains(manifestIDs(last.Manifest), id) && id <= floor {
+				return fmt.Errorf("tabela %d posle oporavka nije iznad najvećeg ID-ja zaustavljenog direktorijuma %d", id, floor)
+			}
 		}
 		return nil
 	},

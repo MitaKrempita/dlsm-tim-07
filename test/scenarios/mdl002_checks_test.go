@@ -218,10 +218,42 @@ func TestRecoveryChecks(t *testing.T) {
 	if err := checkFuncs[chkWALIDFresh](cc); err == nil {
 		t.Error("reused WAL segment ID accepted")
 	}
+	// The status serves the durable manifest's nextTableId 7; the
+	// temporary output 7 is above it only for recovery's allocator (§18.3).
 	s1.Manifest.NextTableID = 7
-	if err := checkFuncs[chkTableIDFresh](cc); err == nil {
-		t.Error("nextTableId at a temporary output's ID accepted")
+	cc.liveTables, cc.tableIDFloor = map[int64]bool{3: true}, 3
+	if err := checkFuncs[chkTableIDFresh](cc); err != nil {
+		t.Errorf("nextTableId of the durable manifest: %v", err)
 	}
+	s1.Manifest.NextTableID = 6
+	if err := checkFuncs[chkTableIDFresh](cc); err == nil {
+		t.Error("nextTableId below the stopped manifest's accepted")
+	}
+	s1.Manifest.NextTableID = 3
+	cc.last().Manifest.NextTableID = 3
+	if err := checkFuncs[chkTableIDFresh](cc); err == nil {
+		t.Error("nextTableId at a published table accepted")
+	}
+	s1.Manifest.NextTableID, cc.last().Manifest.NextTableID = 7, 7
+	cc.tableIDFloor = 5 // the previous recovery's floor
+	if err := checkFuncs[chkTableIDFresh](cc); err == nil {
+		t.Error("a table of the crashed process at the previous floor accepted")
+	}
+	cc.liveTables[5], cc.liveTables[7] = true, true
+	if err := checkFuncs[chkTableIDFresh](cc); err != nil {
+		t.Errorf("tables live after the previous recovery: %v", err)
+	}
+	// The recovered process: above the stopped directory's tmp/ 7.
+	running := cc.after
+	cc.after = tree(t, map[string][]byte{pathManifest: []byte(testManifest), sstRel(3): n(1, 3), sstRel(7): n(1, 7)})
+	if err := checkFuncs[chkTableIDFresh](cc); err == nil {
+		t.Error("a table of the recovered process at a temporary output's ID accepted")
+	}
+	cc.after = tree(t, map[string][]byte{pathManifest: []byte(testManifest), sstRel(3): n(1, 3), sstRel(8): n(1, 8)})
+	if err := checkFuncs[chkTableIDFresh](cc); err != nil {
+		t.Errorf("a table of the recovered process above the stopped directory: %v", err)
+	}
+	cc.after = running
 	s1.Stats.WalAppendAttempts = 1
 	if err := checkFuncs[chkNoRecoveryAppend](cc); err == nil {
 		t.Error("an append during recovery accepted")

@@ -136,6 +136,10 @@ type mdlRun struct {
 	cov   *coverage
 	rep   *campaignReport
 	cycle int // crash cycles with evidence
+	// chkTableIDFresh: tables in sst/ and tmp/ after the last recovery,
+	// and the greatest table ID the process started there may not allocate.
+	liveTables   map[int64]bool
+	tableIDFloor int64
 
 	sub  *harness.Subcase
 	node *harness.ChildProcess
@@ -151,9 +155,10 @@ func runMDL002(ctx context.Context, env *Env) (err error) {
 	}
 	r := &mdlRun{
 		ctx: ctx, env: env, c: env.Case, cfg: cfg, plan: plan,
-		gen:   harness.NewGen(plan.opSeed),
-		model: newCandidates(),
-		cov:   newCoverage(cfg.Cycles),
+		gen:        harness.NewGen(plan.opSeed),
+		model:      newCandidates(),
+		cov:        newCoverage(cfg.Cycles),
+		liveTables: map[int64]bool{},
 		rep: &campaignReport{SchemaVersion: 1, CaseID: env.Case.ID(), Seed: plan.Seed, Plan: plan,
 			Cycles: []*cycleRecord{}, Holes: []string{}},
 	}
@@ -332,6 +337,19 @@ func stderrTail(p *harness.ChildProcess) string {
 
 // restart starts a new process over the campaign directory without any
 // failpoint and waits for READY (spec §29: a restart is a new process).
+// resetTableFloor records the tables of a new process: stopped is the
+// directory it recovered, running its listing after READY. A flush or
+// compaction started after READY may already have its output in tmp/;
+// the next cycle sees that table as live.
+func (r *mdlRun) resetTableFloor(stopped, running *dirState) {
+	r.liveTables = map[int64]bool{}
+	r.tableIDFloor = tableIDFloor(stopped)
+	for _, id := range tableIDs([]*dirState{running}) {
+		r.liveTables[id] = true
+		r.tableIDFloor = max(r.tableIDFloor, id)
+	}
+}
+
 func (r *mdlRun) restart() error {
 	if r.node.Running() {
 		return errors.New("restart: the process is still running")
@@ -916,9 +934,11 @@ func (r *mdlRun) recoverAndCheck(rec *cycleRecord, cc *cycleCtx, row matrixRow, 
 		return r.fail(rec, "%v", err)
 	}
 	r.recordIDs(rec, cc)
+	cc.liveTables, cc.tableIDFloor = r.liveTables, r.tableIDFloor
 	if err := runChecks(append(slices.Clone(row.repeat), row.recovery...), cc, rec); err != nil {
 		return r.fail(rec, "red %s: %v", row.ID(), err)
 	}
+	r.resetTableFloor(cc.last(), cc.after)
 	r.env.OraclePassed(fmt.Sprintf("korak %d %s: fizički oracle", s.Step, row.ID()))
 	rec.Result = resultPassed
 	return nil
@@ -1567,6 +1587,11 @@ func (r *mdlRun) damageAndGuards() error {
 	if err := r.restart(); err != nil {
 		return Fail(r.env.Progress().Phase, "zdrav izvor ne dostiže READY posle iteracija oštećenja: %v", err)
 	}
+	running, err := readDirState(r.node.DataDir(), true)
+	if err != nil {
+		return Fail(r.env.Progress().Phase, "%v", err)
+	}
+	r.resetTableFloor(source, running)
 	if _, err := r.verifyModel("zdrav izvor posle iteracija oštećenja"); err != nil {
 		return Fail(r.env.Progress().Phase, "%v", err)
 	}
