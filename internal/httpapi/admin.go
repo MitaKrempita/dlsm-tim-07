@@ -276,7 +276,7 @@ func (h *adminHandler) serve(w http.ResponseWriter, r *http.Request, requestID s
 	case opNodeStatus:
 		writeJSON(w, http.StatusOK, requestID, false, nodeStatusBody(h.status.Status()))
 	case opStorageStatus:
-		writeJSON(w, http.StatusOK, requestID, false, h.storageStatusBody(h.status.Status()))
+		writeJSON(w, http.StatusOK, requestID, false, h.storageStatusBody())
 	case opFlush:
 		return h.maintain(w, r, requestID, op, received, timeoutMs, func(ctx context.Context) (any, error) {
 			res, err := h.maintenance.Flush(ctx)
@@ -604,13 +604,18 @@ type storageStatus struct {
 	Stats stats.Snapshot `json:"stats"`
 }
 
-// storageStatusBody normalises one snapshot (StorageStatus doc) and adds
-// the counters.
-func (h *adminHandler) storageStatusBody(snap StatusSnapshot) storageStatus {
+// storageStatusBody loads the engine status and the counters from one
+// instant (stats.Counters.SnapshotWith) and normalises the status
+// (StorageStatus doc). Two separate loads could pair a counter with a
+// status from before or after it changed, e.g. flushPublications already
+// counting a flush whose manifest generation the status does not show.
+func (h *adminHandler) storageStatusBody() storageStatus {
+	var snap StatusSnapshot
+	counters := h.stats.SnapshotWith(func() { snap = h.status.Status() })
 	return storageStatus{
 		ProtocolVersion: protocolVersion,
 		StorageStatus:   normalize(snap.Storage),
-		Stats:           h.stats.Snapshot(),
+		Stats:           counters,
 	}
 }
 
