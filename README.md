@@ -16,20 +16,24 @@ Pokreće se jedan proces u Docker Compose profilu `standalone`, a trajno stanje 
 
 ## Trenutno stanje
 
-Mitin podsistem održavanja (`internal/manifest`, `internal/engine/{flush,compact,maintenance}.go`) koristi Bokijev `record.Iterator`, MemTable i Pajin WAL bez izmene njihovih paketa. Manifest greške podržavaju engine `Category()` ugovor; maintenance status i faze su objedinjeni. Test `TestMaintenanceUsesWALReplayAndMemtableIterator` proverava stvarni WAL → replay → MemTable → flush → compaction tok; host i SST builder u tom testu su zamene, pa to nije dokaz rada kompletnog servisa.
+Svi delovi mehanizma su predati i povezani sa `dlsm serve`:
+- WAL i `inspect wal`, put mutacije i rotacija (Paja: `internal/wal`, `internal/fsio`, `engine/{mutate,rotate}.go`);
+- SSTable, čitanje i spajanje i `inspect sstable` (Dimi: `internal/sstable`, `engine/{read,scan,tableio}.go`);
+- manifest, alokator, flush, compaction i `inspect manifest` (Mita: `internal/manifest`, `engine/{flush,compact,maintenance}.go`);
+- zapis, MemTable, model, stanja, prva inicijalizacija sa `LOCK`-om i oporavak §21.1 (Boki: `internal/record`, `internal/memtable`, `test/model`, `engine/{engine,state,init,recover}.go`).
 
-Platforma (`dbctl`, slike, `dlsm serve`, HTTP slojevi, failpoint registar, harness i izvršavač testova) postoji. Mitin manifest, alokator i podsistem održavanja imaju implementaciju i unit provere, a svih 11 FLS/CMP scenarija ima telo. Paja je do sada predao WAL (`internal/wal`, `internal/fsio`) i `inspect wal`. Boki je predao `internal/record`, `internal/memtable`, `test/model`, skelet mehanizma sa stanjima i snimkom statusa, prvu inicijalizaciju sa `LOCK`-om i oporavak §21.1 (koraci 1–15, `engine/{engine,state,init,recover}.go`). `openEngine` u `cmd/dlsm` ih povezuje sa `dlsm serve`, pa čvor nad praznim volumenom ili volumenom bez SSTable postaje `READY`, a nad oštećenim ostaje živ u `FAILED`. Dimi je predao `internal/sstable` (builder, reader, Bloom, strimovana validacija), čitanje i spajanje (`engine/{read,scan,tableio}.go`) i `inspect sstable`: oporavak u koraku 4 otvara i validira svaku referenciranu tabelu, održavanje gradi tabele kroz `TableStore`, a `Get` i `Scan` čitaju aktivnu i nepromenljivu MemTable i objavljene tabele. `Put` i `Delete` su i dalje samo potpis sa greškom „nije implementirano“ (`errNotImplemented`), pa javni `PUT` i `DELETE` vraćaju `500 INTERNAL_ERROR`; mutacija i rotacija (`engine/{mutate,rotate}.go`, Paja) još nedostaju. Zato flush ima šta da upiše samo kad oporavak vrati nepromenljivu generaciju, a ručni flush neprazne aktivne MemTable čeka Pajinu rotaciju. Tačne veze i granice dokaza su u `DESIGN.md` i [Mitinom planu](docs/tim/mita-implementation-plan.md).
+Svih 33 scenarija ima telo i pokreće produkcioni binar kao proces dete. Na `main`-u od 2026-10-30, `./dbctl test checkpoint-1 --seed 12345` daje 33 passed, 0 failed, 0 skipped za oko 40 s, a `./dbctl smoke` prolazi na pravom kontejneru. Tačne veze i granice dokaza su u `DESIGN.md`.
 
-| Šta | Danas | Kad stignu upis i čitanje (Paja, Dimi) |
-|---|---|---|
-| `./dbctl build`, `check`, `status`, `logs`, `down`, `reset` | rade | isto |
-| `./dbctl up standalone` | čeka `READY` i vraća 0; prvo pokretanje inicijalizuje prazan volumen (`node.json`, prazan manifest, WAL segment 1) | isto |
-| `./dbctl test checkpoint-1 --list` | ispisuje tačno 33 ID-ja | isto |
-| `./dbctl test checkpoint-1 --seed N` | piše izveštaj; 12 scenarija je `FAILED` u fazi `not-implemented`; 21 sa telom dostiže `READY` i pada na prvom `PUT`-u (`500 INTERNAL_ERROR`); `CP1-WAL-007` pre toga prolazi prvi oracle (`GET` posle replay-a tri segmenta); izlaz 1 | izvršavaju se stvarni tokovi nad povezanim mehanizmom |
-| `./dbctl inspect manifest` | registrisan; validan manifest (uz postojeće `lsm/` i `lsm/sst/`) daje 0, a svaka referencirana SSTable prolazi istu strimovanu validaciju kao pri pokretanju; neispravan ili nedostajući manifest i oštećena ili nedostajuća tabela daju 1 | isto |
-| `./dbctl inspect wal` | registrisan (Paja): `VALID` i `TORN_TAIL` daju 0, `CORRUPT` i nedostajući `lsm/wal/` daju 1 | isto |
-| `./dbctl inspect sstable <fajl-ili-tableId>` | registrisan (Dimi): `VALID` daje 0, `CORRUPT` i nedostajuća tabela daju 1, cilj koji nije ni `tableId` ni ime tabele daje 2 | isto |
-| `./dbctl smoke` | pada u koraku 2 (`PUT` vraća `500 INTERNAL_ERROR`) | prolazi ceo tok |
+| Šta | Stanje |
+|---|---|
+| `./dbctl build`, `check`, `status`, `logs`, `down`, `reset` | rade |
+| `./dbctl up standalone` | čeka `READY` i vraća 0; prvo pokretanje inicijalizuje prazan volumen (`node.json`, prazan manifest, WAL segment 1) |
+| `./dbctl test checkpoint-1 --list` | ispisuje tačno 33 ID-ja |
+| `./dbctl test checkpoint-1 --seed N` | izvršava svih 33 nad stvarnim tokovima i piše `reports/checkpoint-1-N.json`; izlaz 0 samo kad su svi `PASSED` |
+| `./dbctl inspect manifest` | validan manifest (uz postojeće `lsm/` i `lsm/sst/`) daje 0, a svaka referencirana SSTable prolazi istu strimovanu validaciju kao pri pokretanju; neispravan ili nedostajući manifest i oštećena ili nedostajuća tabela daju 1 |
+| `./dbctl inspect wal` | `VALID` i `TORN_TAIL` daju 0, `CORRUPT` i nedostajući `lsm/wal/` daju 1 |
+| `./dbctl inspect sstable <fajl-ili-tableId>` | `VALID` daje 0, `CORRUPT` i nedostajuća tabela daju 1, cilj koji nije ni `tableId` ni ime tabele daje 2 |
+| `./dbctl smoke` | prolazi ceo tok (`PUT`, `docker compose kill`, `up`, `GET`) u sopstvenom Compose projektu |
 
 ## Preduslovi na domaćinu
 
@@ -189,7 +193,7 @@ Izlazni kodovi:
 - 0: `VALID` ili `TORN_TAIL`;
 - 1: `CORRUPT`, nedostajući objekat ili nepodržana verzija;
 - 2: pogrešna upotreba;
-- 3: inspektor za tu vrstu još ne postoji (trenutno samo `sstable`);
+- 3: inspektor za tu vrstu nije registrovan (danas nedostižno, jer su registrovana sva tri: `manifest`, `wal` i `sstable`);
 - 4: greška samog `dbctl`-a (Docker, kopija, `unpause`, zauzeta brava, kontejner u stanju `restarting`);
 - 125–127: greška samog `docker run`.
 
