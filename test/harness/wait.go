@@ -21,8 +21,9 @@ import (
 const (
 	// DefaultPollInterval paces every wait.
 	DefaultPollInterval = 20 * time.Millisecond
-	// DefaultWaitTimeout bounds a wait whose context has no deadline: the
-	// standalone readiness budget of spec File 01 §26.1.
+	// DefaultWaitTimeout bounds a wait whose context has no deadline, or
+	// only the scenario budget (WithBudget): the standalone readiness
+	// budget of spec File 01 §26.1.
 	DefaultWaitTimeout = 20 * time.Second
 	// pollCallTimeout bounds one poll request.
 	pollCallTimeout = 2 * time.Second
@@ -35,9 +36,29 @@ const (
 	LifecycleFailed     = "FAILED"
 )
 
+// budgetKey marks the deadline of a scenario budget (WithBudget).
+type budgetKey struct{}
+
+// WithBudget returns the context of one scenario run, ended after d. Its
+// deadline bounds the whole scenario, not one wait: a wait under it alone
+// still ends after its own default (DefaultWaitTimeout), so a condition
+// that never comes fails as a wait timeout with the last state seen, not
+// as the scenario budget running out. A deadline the caller sets for one
+// wait (context.WithTimeout under this context) is kept as before.
+func WithBudget(parent context.Context, d time.Duration) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithTimeout(parent, d)
+	deadline, _ := ctx.Deadline()
+	return context.WithValue(ctx, budgetKey{}, deadline), cancel
+}
+
+// withDefaultTimeout bounds ctx by d unless ctx has a deadline of its own.
+// The scenario budget's deadline is not its own (WithBudget): a caller
+// timeout that reaches past the budget looks the same and gets d too.
 func withDefaultTimeout(ctx context.Context, d time.Duration) (context.Context, context.CancelFunc) {
-	if _, ok := ctx.Deadline(); ok {
-		return context.WithCancel(ctx)
+	if deadline, ok := ctx.Deadline(); ok {
+		if budget, isBudget := ctx.Value(budgetKey{}).(time.Time); !isBudget || !deadline.Equal(budget) {
+			return context.WithCancel(ctx)
+		}
 	}
 	return context.WithTimeout(ctx, d)
 }

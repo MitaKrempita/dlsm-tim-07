@@ -81,7 +81,7 @@ Sve komande vraćaju 0 samo pri uspehu. Za trenutne izlaze ovih komandi vidi „
 | `./dbctl inspect manifest` | Dekodira `MANIFEST.json` volumena `standalone` (vlasnik inspektora: Mita); svaku referenciranu SSTable proverava Dimijevim validatorom. | vidi „`inspect`“ |
 | `./dbctl inspect wal` | Klasifikuje svaki WAL segment kao `VALID`, `TORN_TAIL` ili `CORRUPT` i dekodira ga, bez popravke (Paja). | vidi „`inspect`“ |
 | `./dbctl inspect sstable <fajl-ili-tableId>` | Proverava i dekodira jednu SSTable (Dimi): zaglavlje, blokove sa kontrolnim sumama, retki indeks, Bloom filter, footer i zapise. | vidi „`inspect`“ |
-| `./dbctl check` | `gofmt -l`, `go vet ./...` i `go test -race -count=1 ./...` u slici `golang:1.26.5-trixie` sa digest-om iz `Dockerfile`-a (`CGO_ENABLED=1`, `GOTOOLCHAIN=local`). Repo je montiran samo za čitanje. Pokreće se pre svakog commit-a. | 0 samo kad prođu sve tri provere |
+| `./dbctl check` | `gofmt -l`, `go vet ./...` i `go test -race -count=1 ./...` u slici `golang:1.26.5-trixie` sa digest-om iz `Dockerfile`-a (`CGO_ENABLED=1`, `GOTOOLCHAIN=local`, `GOFLAGS=-buildvcs=false`). Repo je montiran samo za čitanje. Na Linux hostu montirani fajlovi pripadaju korisniku, a ne root-u iz kontejnera, pa bi git odbio repo („dubious ownership“) i svaki `go build` iz testa pao na upisu VCS podataka. Pokreće se pre svakog commit-a. | 0 samo kad prođu sve tri provere |
 | `./dbctl smoke [--seed N] [--no-build]` | Dimni test na pravom kontejneru (vidi „Dimni test“). | 0 `PASSED`; 1 korak nije uspeo ili ostao je resurs; 2 pogrešna upotreba |
 
 Promenljive koje `docker-compose.yml` čita iz shell-a koji poziva `dbctl`:

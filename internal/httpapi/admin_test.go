@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -412,6 +413,58 @@ func TestAdminStorageStatusNormalizes(t *testing.T) {
 	if !strings.Contains(string(r.body["immutableMemtable"]), `"walSegmentIds":[]`) ||
 		!strings.Contains(string(r.body["maintenance"]), `"inputTableIds":[]`) {
 		t.Fatalf("nil slices encoded as null: %s", r.raw)
+	}
+}
+
+// generationSource publishes a manifest generation atomically, like the
+// engine's status pointer.
+type generationSource struct{ generation atomic.Int64 }
+
+func (s *generationSource) Lifecycle() string { return LifecycleReady }
+
+func (s *generationSource) Status() StatusSnapshot {
+	return StatusSnapshot{Storage: StorageStatus{Lifecycle: LifecycleReady,
+		Manifest: ManifestStatus{ManifestGeneration: s.generation.Load()}}}
+}
+
+// TestAdminStorageStatusOneInstant: the engine publishes a flush's status
+// and then counts flushPublications (internal/engine/flush.go), so in any
+// one instant flushPublications <= manifest.generation. A body that loads
+// the status and the counters separately can count a flush whose
+// generation it does not show (§24: one internally consistent snapshot).
+func TestAdminStorageStatusOneInstant(t *testing.T) {
+	src := &generationSource{}
+	h := newAdminHarnessWith(t, true, src, newFakeEngine())
+	stop := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			src.generation.Add(1)
+			h.stats.Inc(stats.FlushPublications)
+		}
+	}()
+	defer func() { close(stop); <-done }()
+
+	for i := 0; i < 2000; i++ {
+		r := h.do("GET", "/admin/v1/storage/status", "", nil)
+		var m ManifestStatus
+		var s stats.Snapshot
+		if err := json.Unmarshal(r.body["manifest"], &m); err != nil {
+			t.Fatal(err)
+		}
+		if err := json.Unmarshal(r.body["stats"], &s); err != nil {
+			t.Fatal(err)
+		}
+		if s.FlushPublications > m.ManifestGeneration {
+			t.Fatalf("request %d: flushPublications %d counts a flush the status does not show (generation %d)",
+				i, s.FlushPublications, m.ManifestGeneration)
+		}
 	}
 }
 

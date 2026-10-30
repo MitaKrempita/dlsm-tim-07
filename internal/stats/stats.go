@@ -139,6 +139,19 @@ func (c *Counters) Snapshot() Snapshot {
 	return c.snapshotLocked()
 }
 
+// SnapshotWith calls read while no increment and no reset can happen, and
+// returns the counters of that instant. The status handler loads the
+// engine's published status in read, so the status and its stats come
+// from one instant (§24: one internally consistent snapshot). read must
+// not take long, do I/O, reach a failpoint hook or touch c (CLAUDE.md
+// §10-H3); loading an atomically published snapshot is what it is for.
+func (c *Counters) SnapshotWith(read func()) Snapshot {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	read()
+	return c.snapshotLocked()
+}
+
 // Reset is the single atomic boundary of §24.1: it sets every counter to
 // 0 and increments resetEpoch. It returns the new resetEpoch and the
 // final values of the epoch it ended. It does not touch failpoint

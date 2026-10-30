@@ -180,6 +180,38 @@ func TestWaitReadyStopsOnProcessExit(t *testing.T) {
 	}
 }
 
+// TestWaitBoundUnderBudget: the scenario budget alone does not become the
+// bound of one wait; a deadline set for the wait does.
+func TestWaitBoundUnderBudget(t *testing.T) {
+	const d = 150 * time.Millisecond
+	budget, cancel := WithBudget(context.Background(), time.Hour)
+	defer cancel()
+	cases := []struct {
+		name string
+		ctx  func() (context.Context, context.CancelFunc)
+		max  time.Duration // the wait's deadline is at most this far away
+		min  time.Duration // and at least this far
+	}{
+		{"no deadline", func() (context.Context, context.CancelFunc) { return context.WithCancel(context.Background()) }, d, 0},
+		{"budget only", func() (context.Context, context.CancelFunc) { return context.WithCancel(budget) }, d, 0},
+		{"own deadline under the budget", func() (context.Context, context.CancelFunc) { return context.WithTimeout(budget, time.Minute) }, time.Minute, d},
+		{"own deadline without budget", func() (context.Context, context.CancelFunc) {
+			return context.WithTimeout(context.Background(), time.Minute)
+		}, time.Minute, d},
+	}
+	for _, tc := range cases {
+		parent, cancelParent := tc.ctx()
+		ctx, cancelWait := withDefaultTimeout(parent, d)
+		deadline, ok := ctx.Deadline()
+		left := time.Until(deadline)
+		cancelWait()
+		cancelParent()
+		if !ok || left > tc.max || left < tc.min {
+			t.Errorf("%s: deadline in %v (set %v), want %v..%v", tc.name, left, ok, tc.min, tc.max)
+		}
+	}
+}
+
 func TestWaitReadyBoundedByDeadline(t *testing.T) {
 	cl, rt, tr := newAdmin(t, func(w http.ResponseWriter, r *http.Request) {
 		jsonReply(w, 503, `{"lifecycle":"RECOVERING"}`)
