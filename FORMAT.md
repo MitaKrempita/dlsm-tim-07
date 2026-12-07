@@ -332,3 +332,29 @@ Primer (`nodeId` `standalone`, 41 B):
 Objava (samo pri prvoj inicijalizaciji, §14.2 korak 2): `lsm/tmp/node.json.tmp` (polazna vrednost, Boki) → svi bajtovi → `Sync` → rename bez zamene u `<DataDir>/node.json` (postojeći konačni fajl se nikad ne prepisuje) → `Sync` direktorijuma `<DataDir>`. Zaostali `lsm/tmp/node.json.tmp` se nikad ne usvaja: briše se posle klasifikacije volumena i broji u `temporaryFilesRemoved`. Kasnije se `node.json` samo čita; ne pravi se ponovo i ne menja.
 
 **Početni manifest** (§14.2 korak 3) ima bajtove iz odeljka „MANIFEST.json“ (`json.Marshal` istog tipa `manifest.Manifest`) i isti put kroz `lsm/tmp/MANIFEST-00000000000000000000.tmp`, ali ga piše `init.go` bez `manifest.*` failpoint-a i sa rename-om bez zamene (`DESIGN.md`, „Prva inicijalizacija“).
+
+---
+
+# CP2 — dopune (CP2 §34.2)
+
+„CP2 §N“ upućuje na `docs/spec/Checkpoint_2.md`. Promena formata ide po `CLAUDE.md` §8.3.
+
+## Kanonski digest mutacije
+
+## Identitet operacije u CP1 WAL zapisu
+
+## Identitet operacije u SSTable zapisu
+
+## Replikacioni dnevnik: zaglavlje
+
+## Replikacioni dnevnik: P/C/A okviri, kontrolni zbir i force granice
+
+## Veza APPLIED → mehanizam i klasifikacija inspektora
+
+## Korenski node.json i partition.json (klaster)
+
+## replicaSetDigest i kanonski bajtovi konfiguracije
+
+## Digest rezultata podskeniranja
+
+## Verzije formata i nekompatibilan volumen

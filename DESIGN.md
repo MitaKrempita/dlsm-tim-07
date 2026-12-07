@@ -589,3 +589,29 @@ Osam izbora koje §37 prepušta timu, politike koje specifikacija traži „doku
 
 - Oporavak veruje da bajtovi uspešnog `Sync` kasnije ne nestaju (§16.4). Zato se odsecanje bajtova već potvrđenog završnog WAL okvira ne razlikuje od prekinutog dopisivanja: oporavak ga odseca kao nepotpun kraj i CP1 ne obećava oporavak od takvog oštećenja. Uređaj koji lažno prijavi uspešan force nije pokriven (WAL-001).
 - `Sync` direktorijuma i ostali testovi trajnosti merodavni su samo u Linux kontejneru; rezultat na macOS ili Windows hostu nije (§18.1).
+
+---
+
+# CP2 — dopune (CP2 §34.1)
+
+„CP2 §N“ upućuje na `docs/spec/Checkpoint_2.md`. Odeljci se popunjavaju u istom commit-u kad i kod (CLAUDE.md §9); vlasnik je oblast iz `CLAUDE.md` §4.
+
+## Granice modula upravljačkog sloja i sloja podataka
+
+## Beleženje i validacija pogleda na metapodatke
+
+## Vlasništvo nad direktorijumima i objektima po čvoru i particiji
+
+## Putanja poziva usmeravanja za lokalnu i udaljenu primarnu repliku
+
+## Konkurentnost particija, barijere čitanja, redosled brava i pozadinski radnici
+
+## Scatter–gather validacija i k-struko spajanje
+
+## Životni ciklus čvora i particija
+
+## Pamćenje identiteta operacije u mehanizmu
+
+## Konstante ponavljanja i razmaka
+
+## CP2 odstupanja od preporuka

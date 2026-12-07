@@ -2,16 +2,16 @@
 
 Važi za sve članove tima i sve AI agente u ovom repozitorijumu. Odgovaraj na srpskom.
 
-**Merodavnost:** `docs/spec/Checkpoint_1.md` i `docs/spec/Project_Info.md` → ovaj fajl → sve ostalo. Ako se ovaj fajl i specifikacija razlikuju, važi specifikacija; prijavi razliku članu tima. Nikad ne popunjavaj prazninu pretpostavkom „kako baze obično rade“. Unutar specifikacije `Project_Info.md` važi za zajedničko okruženje i garancije celog projekta, a `Checkpoint_1.md` za tačnu implementaciju i testove CP1: konkretnije CP1 pravilo važi za CP1, ali ne slabi garanciju iz `Project_Info.md` (PI „Izrazi koji određuju obaveznost pravila“, PI §28 „Završno pravilo“). Numerisano pravilo ili tabela pobeđuje uvod (P0.x), rečnik i slike (PI „Izrazi koji određuju obaveznost pravila“; CP1 „Normativni jezik“, „Slike i izvori za uređivanje“).
+**Merodavnost:** `docs/spec/Checkpoint_2.md`, `docs/spec/Checkpoint_1.md` i `docs/spec/Project_Info.md` → ovaj fajl → sve ostalo. `Checkpoint_2.md` važi za klaster (metapodaci, usmeravanje, replikacija, distribuirani scan); `Checkpoint_1.md` i dalje važi za lokalni mehanizam i standalone profil, jer svih 33 CP1 testa mora da prolazi i u CP2 (CP2 §2, §36.3). Ako se ovaj fajl i specifikacija razlikuju, važi specifikacija; prijavi razliku članu tima. Nikad ne popunjavaj prazninu pretpostavkom „kako baze obično rade“. Unutar specifikacije `Project_Info.md` važi za zajedničko okruženje i garancije celog projekta, a `Checkpoint_1.md` za tačnu implementaciju i testove CP1: konkretnije CP1 pravilo važi za CP1, ali ne slabi garanciju iz `Project_Info.md` (PI „Izrazi koji određuju obaveznost pravila“, PI §28 „Završno pravilo“). Numerisano pravilo ili tabela pobeđuje uvod (P0.x), rečnik i slike (PI „Izrazi koji određuju obaveznost pravila“; CP1 „Normativni jezik“, „Slike i izvori za uređivanje“).
 
-**Nacrt CP2:** `docs/spec/Checkpoint_2.md` je nacrt sledeće kontrolne tačke i nije „specifikacija“ u smislu ovog fajla: za implementaciju važi dokument trenutne kontrolne tačke (PI §28 „Završno pravilo“). Za CP1 nije merodavan i ništa iz njega se ne ugrađuje unapred (npr. dodatna polja WAL zapisa iz CP2 §12.1, što §2.1 zabranjuje). Čita se samo kao ograničenje da CP1 kod ne zatvori put CP2, nikad kao CP1 zahtev: za jezgro granica ponovne upotrebe (CLAUDE.md §1; CP2 §2, CP2 §11, CP2 §12), za platformu, harness i failpoint registar ograničenje koje vlasnik upisuje u `docs/tim/<ime>.md` ili `DESIGN.md` uz oznaku „nacrt CP2 §N“.
+**CP2 je trenutna kontrolna tačka.** CP1 je završen i ocenjen (izveštaj `reports/checkpoint-1-12345.json`, tag `cp1`). Zaglavlje `Checkpoint_2.md` i dalje kaže „nacrt“, ali je to dokument trenutne kontrolne tačke (PI §28 „Završno pravilo“) i tim ga primenjuje kao specifikaciju; razlika prema kasnijem izdanju prijavljuje se timu. Ono što CP2 odlaže za CP3 (CP2 §6, §39, §40.3) se ne ugrađuje unapred. Podela CP2 rada po oblastima: `docs/tim/cp2/README.md`.
 
 **Oznake:** goli `§N` je odeljak `Checkpoint_1.md` (u tabeli CLAUDE.md §3 fajl određuje kolona, a u spisku koji počinje sa „Iz `docs/spec/<fajl>`:“ taj fajl), `PI §N` odeljak `Project_Info.md`, `CP2 §N` odeljak nacrta `Checkpoint_2.md`; odeljak ovog fajla piše se `CLAUDE.md §N`, a stavka iz CLAUDE.md §10 `CLAUDE.md §10-K3` (u ovom fajlu i kratko `K3`, osim grupe I: goli `I1`–`I9` su invarijante). U specifikaciji „File 01“ i „dokument 01“ su `Project_Info.md`, „dokument 03“ je `Checkpoint_1.md`, „dokument 04“ nacrt `Checkpoint_2.md`.
 
 ## 0. Pravila koja se nikad ne krše
 
 1. **Ne nagađaj.** Pre rada na komponenti pročitaj njen odeljak specifikacije (CLAUDE.md §3). Ako pravilo nije jasno: stani, navedi odeljak i pitaj člana tima.
-2. **Bez zabranjenih zamena** (PI §8.3, PI §14.3). Nikakva gotova baza, LSM ili KV biblioteka (RocksDB, Pebble, Badger, bbolt, LevelDB, SQLite…); za korisničke podatke ni gotov WAL, SSTable ili Bloom filter, ni replicirani dnevnik, broker poruka ili okvir za sharding, failover i catch-up (Raft samo za metapodatke); bez `encoding/gob`. Nova zavisnost samo uz odluku tima; ako je nejasno da li zamenjuje mehanizam koji se ocenjuje, prvo se traži odobrenje (pitanje asistentu, CLAUDE.md §11), pa tek onda usvajanje.
+2. **Bez zabranjenih zamena** (PI §8.3, PI §14.3). Nikakva gotova baza, LSM ili KV biblioteka (RocksDB, Pebble, Badger, bbolt, LevelDB, SQLite…); za korisničke podatke ni gotov WAL, SSTable ili Bloom filter, ni replicirani dnevnik, broker poruka ili okvir za sharding, failover i catch-up (Raft samo za metapodatke); bez `encoding/gob`. Jedini izuzetak za bbolt: `raft-boltdb/v2` kao skladište dnevnika i stabilnog stanja HashiCorp Raft-a na čvorovima `meta-*`, samo za metapodatke (PI §8.2 dozvoljava Raft implementaciju za upravljački sloj, PI §14.1 zabranjuje bibliotečkoj bazi samo korisničke vrednosti; CLAUDE.md §11); skladišni čvor ga ne linkuje. Nova zavisnost samo uz odluku tima; ako je nejasno da li zamenjuje mehanizam koji se ocenjuje, prvo se traži odobrenje (pitanje asistentu, CLAUDE.md §11), pa tek onda usvajanje.
 3. **Redosled trajnosti:** svi bajtovi WAL okvira upisani → `Sync()` uspeo → MemTable → odgovor `200`. Nikad drugačije.
 4. **I/O greška na putu upisa** (append ili `Sync`) → `FAILED`. Bez ponovnog pokušaja, bez daljeg dopisivanja. Greška nikad ne postaje uspeh.
 5. **Oštećenje nije odsustvo.** Kompletan zapis, blok ili referenciran fajl sa lošom kontrolnom sumom → izričit otkaz. Nikad `NOT_FOUND`, nikad preskakanje, nikad tiha popravka.
@@ -19,21 +19,25 @@ Važi za sve članove tima i sve AI agente u ovom repozitorijumu. Odgovaraj na s
 7. **Brisanje je poslednje.** Stari WAL ili SSTable briše se tek kad je novi manifest trajan (sync fajla + rename + sync direktorijuma).
 8. **Testovi:** bez `time.Sleep` kao dokaza; bez slabljenja oracle-a da test prođe; bez prepoznavanja ID-ja testa u produkcionom kodu; bez lažiranja brojača, statusa ili logova.
 9. **Referentni model** (`test/model`) i logički oracle scenarija ne koriste produkcioni kod za razrešavanje i poređenje zapisa, merge, WAL, MemTable, SSTable ni compaction (§28.3, §29.6): `test/model` ne uvozi `internal/{engine,wal,memtable,sstable,manifest,record}`; deli se samo Base64 pomoćna funkcija.
-10. **Van obima, ne dodavati** (§36, PI §9): group commit, block/page cache, leveled ili size-tiered compaction, brisanje tombstone zapisa, kompresija i šifrovanje, TTL, mmap i zero-copy, benchmark-i, autentikacija i TLS (ni na admin i failpoint API-ju), paginacija ili token za nastavak `SCAN`-a; u CP1 ni mreža između čvorova, particije, replikacija, Raft.
+10. **Van obima, ne dodavati** (§36, PI §9): group commit, block/page cache, leveled ili size-tiered compaction, brisanje tombstone zapisa, kompresija i šifrovanje, TTL, mmap i zero-copy, benchmark-i, autentikacija i TLS (ni na admin i failpoint API-ju), paginacija ili token za nastavak `SCAN`-a. U CP2 ni (CP2 §39): failover, promocija ili promena epohe i dodele, oporavak nerazrešene pripreme, catch-up i popravka replika, hinted handoff, anti-entropy, dinamičko članstvo, Raft za korisničke vrednosti, kvorum za čitanje i čitanja sa pomoćnih replika, transakcije i globalni snapshot, compaction replikacionog dnevnika, uklanjanje tombstone-a između replika.
 11. **Git:** bez `Co-Authored-By`, bez „Generated with Claude Code“, bez linka sesije (CLAUDE.md §9).
 12. **Posle svakog zadatka objasni** članu tima šta je urađeno i zašto (CLAUDE.md §8.7). Tim brani kod usmeno i asistent pita bilo kog člana o bilo kom delu.
+13. **Uspeh mutacije u klasteru** tek posle trajnog `APPLIED` iste operacije (ID i digest) na primarnoj i bar jednoj različitoj dodeljenoj pomoćnoj replici (D6). `PREPARE` nikad nije vidljiv (D4). Tačka linearizacije je force lokalnog `COMMIT` na primarnoj (CP2 §5).
+14. **CP2 ne nagađa oporavak** (CP2 §6, §13.1): usamljen `PREPARE` → `UNRESOLVED_PREPARE`, particija `RECOVERY_REQUIRED`; ni COMMIT ni odbacivanje. Kad metapodaci nisu dostupni, čvor čeka ili javlja `METADATA_UNAVAILABLE`, nikad ne računa mapu iz formule (CP2 §10).
 
 ## 1. Projekat ukratko
 
-- **CP1 (trenutno):** lokalni LSM mehanizam na jednom čvoru: WAL, MemTable (aktivna + najviše jedna nepromenljiva), SSTable (blokovi, retki indeks, Bloom filter), manifest, flush, major compaction, oporavak. 33 obavezna testa, 21 failpoint. Jedan Docker servis `standalone`, volumen na `/var/lib/dlsm`.
-- **CP2/CP3:** skladišni čvor u jednom procesu drži po jednu instancu ovog mehanizma za svaku repliku particije koju čuva (16 particija, faktor replikacije 3, kvorum upisa 2, Raft samo za metapodatke; PI §13, CP2 §11). U CP2 svih 33 CP1 testa i dalje moraju da prolaze u standalone profilu, a lokalni format na disku menja se samo uz verziju i kompatibilnost ili dokumentovanu migraciju (CP2 §2). Ne izmišljaj CP2 pravila unapred.
+- **CP1 (završen, ocenjen):** lokalni LSM mehanizam na jednom čvoru: WAL, MemTable (aktivna + najviše jedna nepromenljiva), SSTable (blokovi, retki indeks, Bloom filter), manifest, flush, major compaction, oporavak. 33 obavezna testa, 21 failpoint. Jedan Docker servis `standalone`, volumen na `/var/lib/dlsm`.
+- **CP2 (trenutno):** particionisanje, usmeravanje i replikacija u zdravom sistemu. `meta-1..3` (Raft grupa metapodataka, tačna mapa 16 particija, revizija 1), `storage-1..5` (ulazni čvorovi i replike); skladišni čvor u jednom procesu drži po jednu instancu CP1 mehanizma i jedan replikacioni dnevnik za svaku repliku particije koju čuva (faktor replikacije 3, kvorum upisa 2, Raft samo za metapodatke; PI §13, CP2 §11). Protokol PREPARE → COMMIT → `applyCommitted` → APPLIED, uspeh posle kvoruma primene; distribuirani scatter–gather `SCAN`. 30 obaveznih testova, 17 novih failpoint-a. Svih 33 CP1 testa i dalje prolazi u standalone profilu, a lokalni format na disku menja se samo uz verziju i kompatibilnost ili dokumentovanu migraciju (CP2 §2).
+- **CP3:** failover, epohe, catch-up, fencing, padovi na granicama replikacije. Ne ugrađuje se unapred.
 - **Granica ponovne upotrebe (§2.1; jedan mehanizam po replici: PI §27, CP2 §11):** mehanizam se pravi konstruktorom iz cele konfiguracije (direktorijum podataka, `nodeId`, prag MemTable) i ne čita env; konfiguraciju mu predaje `cmd/dlsm`. Brave, pogled, `LOCK`, `nextSequence`, alokatori ID-jeva, brojači i prag su polja instance, nikad promenljive paketa; procesno globalni su samo registar failpoint-a i `fsio` hook. Jezgro (`internal/engine` i paketi ispod) ne zna za HTTP ni imena Docker servisa i nema heširanje ključa u particiju ni izbor lidera (Bloom SHA-256 je deo jezgra). Kasnije dodavanje epohe particije i identiteta operacije (CP2 §12) ne sme tražiti prepisivanje algoritama trajnosti (§2.1).
-- **Ocena CP1:** 12 implementacija + 6 testovi + 7 odbrana (minimum 4 od 7).
+- **Ocena CP1 i CP2:** 12 implementacija + 6 testovi + 7 odbrana (minimum 4 od 7). CP2 implementacija: metapodaci i raspored 2, rutiranje 2, replikacija 5, čitanja i scan 3 (CP2 §36.1). CP2 se ne prihvata ako je narušen CP1 ugovor trajnosti.
 
 ## 2. Stack
 
 - **Go 1.26.5** (izbor tima umesto Java osnove, PI §13; verzija fiksirana, PI §14.2). `go.mod` sa `go 1.26.5` i `go.sum` u repou; dok nema spoljnih modula `go.sum` je prazan i commit-uje se ručno jer ga `go mod tidy` ne pravi. Build u Docker-u: `GOTOOLCHAIN=local`, produkcioni binar `CGO_ENABLED=0`. Ne spuštaj verziju i ne koristi novije API-je.
-- **CP1 koristi samo standardnu biblioteku.** HashiCorp Raft v1.7.3 dolazi tek u CP2 i samo za metapodatke.
+- **CP1 koristi samo standardnu biblioteku.** CP2 dodaje samo HashiCorp Raft v1.7.3 i `raft-boltdb/v2` (fiksne verzije u `go.mod`/`go.sum`), samo u `internal/metaserver`; skladišni čvor i jezgro ih ne uvoze. Zavisnost se dodaje u istom commit-u sa prvim kodom koji je koristi (inače je `go mod tidy` briše).
+- **CP2 imena (CP2 §14.1):** `partitionSequence`, `partitionEpoch` (u JSON-u `epoch`), `metadataRevision`, `operationId` (torka, tekst `p<p>-e<e>-s<s>`), `operationDigest`, `messageId`, `requestId`, `commitIndex`, `appliedIndex`, `preparedIndex`. Lokalni `mutationSequence` (CP2 „localEngineSequence“) i `partitionSequence` su različiti prostori i nikad se ne porede ni mešaju; isto važi za Raft mandat, Raft indeks, reviziju i epohu (CP2 §8).
 - Paketi: `net/http`, `encoding/json`, `encoding/binary` (BigEndian), `hash/crc32` (Castagnoli), `crypto/sha256`, `log/slog`, `sync`, `sync/atomic`, `context`, `os`, `io`, `slices`, `container/heap`, `math/rand/v2`.
 - MemTable: sortirani slice + `slices.BinarySearchFunc` (osnova tima). Go nema uređenu mapu u standardnoj biblioteci.
 - Imena (CP1 „Mapa identifikatora i verzija“): u kodu i dokumentima `mutationSequence`, `walSegmentId`, `memtableGeneration`, `tableId`, `manifestGeneration`; nikad goli `version`, `generation`, `id` kao ime promenljive ili polja strukture. JSON ključevi su tačno kao u specifikaciji (primeri i pravila polja, §24) i ne preimenuju se: `generation` u `MANIFEST.json` i u objektima `manifest`, `activeMemtable` i `immutableMemtable` statusa (polja `immutableMemtable` daje samo tekst §24, ne primer), `segmentId`, `formatVersion`, `id` u izveštaju, a `manifestGeneration` u odgovorima flush-a i compaction-a i u `standaloneStorage`; npr. `MemtableGeneration int64` sa tagom `json:"generation"`. Odgovori iz §23 i §24 nose `protocolVersion: 1`.
@@ -64,6 +68,24 @@ Fajlovi specifikacije su veliki (CP1 3865, PI 1320, nacrt CP2 3098 linija), a br
 
 Invarijante (§7; po njima se projektuje i brani, CLAUDE.md §8.7 ih navodi po broju): I1 uspeh tek posle `Sync` kompletnog WAL zapisa · I2 ni MemTable ni čitalac pre uspešnog `Sync` · I3 pobeđuje najveći `sequence` (aktivna, nepromenljiva, sve objavljene SSTable) · I4 SSTable objavljuje samo manifest · I5 objavljena SSTable se ne menja na mestu · I6 oporavak je idempotentan · I7 oštećenje nije odsustvo · I8 tombstone je prava verzija (indeks, Bloom, flush, compaction) · I9 `READY` samo kad manifest, svaka referencirana SSTable, redni brojevi i aktivni WAL čine važeće stanje.
 
+**CP2** (`docs/spec/Checkpoint_2.md`, 3098 linija; isti način traženja, npr. ``Grep "^#### `CP2-REP-004`" docs/spec/Checkpoint_2.md``):
+
+| Tema | Checkpoint_2.md |
+|---|---|
+| Šta se menja, brzi vodič, pojmovni uvod P0.1–P0.16 | pre „Deo I“ |
+| Cilj, ponovna upotreba CP1, profil, semantika, ugovor, granica otkaza, invarijante D1–D12 | §1–§7 |
+| Mapa metapodataka, bootstrap, linearizabilno čitanje, keš | §8–§10 |
+| Mehanizam po replici, raspored `partitions/p-NN`, `applyCommitted`, pokretanje čvora | §11–§13 |
+| Identiteti, kanonski digest, usmeravanje | §14, §15 |
+| Replikacioni dnevnik, PREPARE, COMMIT, protokol primarne, brave, neizvesnost, konvergencija | §16–§22 |
+| Tačkasto čitanje, podskeniranje, scatter–gather | §23–§25 |
+| Interni/admin API, kodovi grešaka, status, brojači, logovi, inspekcija | §26–§28 |
+| Failpoint-i, mrežna pravila, stanja particije | §29, §30 |
+| Testovi (30), model, varijacije osoblja | §31–§33 |
+| Predaja, `PROTOCOL.md`, komande, rubrika, odbrana, redosled rada, van obima, odluke | §34–§40, Dodatak A i B |
+
+Invarijante CP2 (§7; prefiks D, ne mešati sa I1–I9 i G1–G17): D1 jedna deterministička particija po ključu · D2 nadležnost samo iz potvrđene mape · D3 jedan uređen `(partitionId, epoch, partitionSequence)` · D4 PREPARE nevidljiv · D5 COMMIT trajan i monoton · D6 uspeh posle trajnog kvoruma primene · D7 idempotentni ponovljeni pokušaji · D8 konflikt identiteta je izričit neuspeh · D9 čitanje sa primarne pokriva commit indeks · D10 ograničeno usmeravanje · D11 scan potpun ili neuspešan · D12 Raft i replikacija podataka odvojeni.
+
 ## 4. Tim i vlasništvo
 
 | Član | Oblast | Paketi i fajlovi | Testovi |
@@ -74,7 +96,19 @@ Invarijante (§7; po njima se projektuje i brani, CLAUDE.md §8.7 ih navodi po b
 | **Boki** | Jezgro, konkurentnost, oporavak | `internal/record`, `internal/memtable`, `internal/engine/{engine,state,init,recover}.go`, `test/model` | API-001, 002, 004, 005, WAL-007, WAL-008, MDL-001 |
 | **Fića** | Platforma i test infrastruktura | `cmd/dlsm`, `cmd/dlsm-tests`, `internal/{httpapi,failpoint,stats}`, `test/harness`, `Dockerfile`, `docker-compose.yml`, `dbctl`, `config/cluster.json`, `README.md` | MDL-002 |
 
-Detalji po članu: `docs/tim/<ime>.md`. Radi u paketima člana za kog radiš. Izmena tuđeg paketa ili zajedničkog interfejsa ide kao mali zaseban commit uz napomenu vlasniku. Ne refaktoriši tuđi kod usput.
+Tabela iznad je vlasništvo CP1 koda; važi za ispravke tog koda. Detalji po članu: `docs/tim/<ime>.md`.
+
+**CP2 oblasti** (detalji: `docs/tim/cp2/`; članovi još nisu dodeljeni, dogovor tima; kad se dogovore, ime se upisuje ovde i u zaglavlje dokumenta oblasti):
+
+| Oblast | Tema | Paketi i fajlovi | Testovi | Vlasnik |
+|---|---|---|---|---|
+| **A** | Upravljački sloj i raspored čvora | `internal/{partition,metadata,metaserver,metaclient,node}`, `dlsm meta`, `inspect metadata`, `inspect routing`, održavanje `?partitionId=` | META-001…004, RTE-001, RTE-006 | dogovor tima |
+| **B** | Usmeravanje, transport, platforma | `internal/{router,transport}`, `internal/protocol` (omotač, kodovi, tipovi poruka), CP2 dopune `internal/{httpapi,failpoint,stats}`, `cmd/dlsm`, `cmd/dlsm-tests`, `test/harness`, `test/scenarios/cp2` (izvršavač), Docker, `dbctl`, `config/cluster.json` | RTE-002…005, OBS-001, MDL-002 | dogovor tima |
+| **C** | Trajno stanje protokola | `internal/replog`, `internal/protocol` (identitet, digest), CP2 dopune `internal/{wal,record,memtable}`, `internal/engine/apply.go`, `internal/replication/{backup,recover}.go`, `inspect replication` | REP-005, REP-006, REP-009, REP-010, OBS-002 | dogovor tima |
+| **D** | Primarna replika i konkurentnost | `internal/replication/{primary,state,barrier,convergence}.go`, `test/model/cluster`, `PROTOCOL.md` | REP-001…004, REP-007, REP-008, MDL-001 | dogovor tima |
+| **E** | Čitanja i distribuirani scan | `internal/dscan`, handleri tačkastog čitanja i podskeniranja, CP2 dopune `internal/sstable` i nošenje identiteta kroz `engine/{flush,compact}.go` | SCN-001…006 | dogovor tima |
+
+Radi u paketima člana ili oblasti za koju radiš. Izmena tuđeg paketa ili zajedničkog interfejsa ide kao mali zaseban commit uz napomenu vlasniku. Ne refaktoriši tuđi kod usput.
 
 ## 5. Struktura i komande
 
@@ -96,6 +130,28 @@ README.md  DESIGN.md  FORMAT.md  AI_USAGE.md  Dockerfile  docker-compose.yml  db
 ./dbctl test checkpoint-1 --case CP1-WAL-005 --seed 12345
 ./dbctl inspect manifest | inspect wal | inspect sstable <fajl-ili-tableId>   # argument ima samo sstable
 ./dbctl check   # gofmt -l, go vet, go test -race -count=1 ./... u slici golang:1.26.5-trixie iz Dockerfile-a (CGO_ENABLED=1, GOTOOLCHAIN=local); host nije merodavan (CLAUDE.md §10-A19)
+```
+
+CP2 paketi (skelet, `doc.go`):
+
+```text
+internal/protocol/   omotač, kodovi, tipovi poruka, OperationID, digest   internal/router/     ulazni čvor (CP2 §15)
+internal/partition/  heš ključa, početni raspored, replicaSetDigest       internal/transport/  adapter + mrežna pravila
+internal/metadata/   tipovi mape, bootstrap, validacija (bez Raft-a)      internal/replog/     replikacioni dnevnik P/C/A
+internal/metaserver/ Raft FSM + HTTP 8081 na meta-*                       internal/replication/ primarna, pomoćna, barijera, konvergencija
+internal/metaclient/ keš mape na skladišnom čvoru                         internal/dscan/      podskeniranje + scatter–gather
+internal/node/       raspored p-NN, pokretanje čvora (CP2 §13)            test/model/cluster/  nezavisni model 16 mapa
+test/scenarios/cp2/  30 CP2 scenarija                                     PROTOCOL.md (CP2 §34.3)
+```
+
+CP2 komande (CP2 §35; dodaje oblast B):
+
+```bash
+./dbctl up cluster                                # meta-1..3 + storage-1..5, bootstrap, spremnost ≤ 45 s
+./dbctl test checkpoint-2 --list                  # tačno 30 ID-jeva
+./dbctl test checkpoint-2 --case CP2-REP-004 --seed 12345
+./dbctl inspect metadata | inspect routing <key> | inspect replication --node storage-4 --partition 13
+./dbctl inspect wal --node storage-4 --partition 13   # CP1 inspektori uz izbor čvora i particije
 ```
 
 ## 6. Fiksne vrednosti (ne menjati)
@@ -123,7 +179,23 @@ README.md  DESIGN.md  FORMAT.md  AI_USAGE.md  Dockerfile  docker-compose.yml  db
 **Failpoint-i (21, svi podržavaju `PAUSE` i `CRASH`; ◆ = obavezan i `IO_ERROR`):**
 `wal.before-append`◆ · `wal.after-record-prefix`◆ · `wal.after-append.before-sync`◆ · `wal.after-sync.before-memtable` · `memtable.after-apply.before-response` · `rotation.after-new-wal-sync.before-switch` · `rotation.after-switch.before-flush` · `scan.after-snapshot.before-merge` · `sstable.after-write.before-sync`◆ · `sstable.after-sync.before-rename`◆ · `sstable.after-rename.before-directory-sync`◆ · `manifest.after-temp-sync.before-rename`◆ · `manifest.after-rename.before-directory-sync`◆ · `flush.after-sstable-finalize.before-manifest` · `flush.after-manifest-publish.before-wal-delete` · `compaction.after-selection.before-output` · `compaction.after-output-finalize.before-manifest` · `compaction.after-manifest-publish.before-input-delete` · `recovery.after-manifest-load` · `recovery.after-wal-tail-truncate` · `recovery.after-wal-replay.before-ready`
 
-Efekat `IO_ERROR`: tri `wal.*` → bez uspeha, put upisa u `FAILED`. Tri `sstable.*` i `manifest.after-temp-sync.before-rename` → pokušaj održavanja propada (`500 STORAGE_IO`), stara merodavnost ostaje, mehanizam ostaje `READY` (polazna vrednost, CLAUDE.md §11). `manifest.after-rename.before-directory-sync` → ništa se ne briše, `FAILED`, potreban restart.
+Efekat `IO_ERROR` (CP1): tri `wal.*` → bez uspeha, put upisa u `FAILED`. Tri `sstable.*` i `manifest.after-temp-sync.before-rename` → pokušaj održavanja propada (`500 STORAGE_IO`), stara merodavnost ostaje, mehanizam ostaje `READY` (polazna vrednost, CLAUDE.md §11). `manifest.after-rename.before-directory-sync` → ništa se ne briše, `FAILED`, potreban restart.
+
+**CP2 fiksne vrednosti (ne menjati; CP2 §8–§30, PI §15–§22):**
+
+- **Topologija:** `meta-1..3` (Raft, port 8083 privatan), `storage-1..5`; 16 particija `0..15`, RF 3, WQ 2, početna epoha 1, kvorum metapodataka 2; `clusterId = "dlsm-course"`, revizija mape 1 posle bootstrap-a. Portovi: 8080 javni (skladišni čvorovi), 8081 peer i HTTP metapodataka, 8082 admin/test, 8083 Raft. `standalone` se ne pokreće uz klaster. Svaki servis sa stanjem ima svoj volumen `/var/lib/dlsm`.
+- **Heš (PI §16.2):** `partitionId = uint32 big-endian(SHA-256(ASCII ključ)[0:4]) mod 16`; vektor `alpha` → `8ed3f6ad` → `2396255917` → 13. **Raspored (PI §16.3):** primarna `storage[(p+0) mod 5]`, pomoćne `storage[(p+1) mod 5]`, `storage[(p+2) mod 5]` (particija 13: `storage-4`, `storage-5`, `storage-1`); služi samo za proveru bootstrap-a.
+- **Raspored čvora (CP2 §11):** `/var/lib/dlsm/{LOCK, node.json, partitions/p-NN/{partition.json, engine/{LOCK,node.json,lsm/…}, replication/{replication.log,LOCK}}}`; `p-00..p-15`; `engine/` je tačno CP1 raspored. `replicaSetDigest` = SHA-256 kodiranja iz CP2 §11.
+- **Digest mutacije (CP2 §14.2):** SHA-256 nad `0x01 | partitionId u32 | epoch u64 | partitionSequence u64 | kind u8 (1 PUT, 2 DELETE) | keyLen u32 | key | valueLen u32 | value`, sve big-endian; JSON: 64 hex znaka malim slovima, binarno 32 B. Digest podskeniranja: CP2 §24.2.
+- **Endpoint-i (CP2 §26.1)**, port 8081: `POST /internal/v1/metadata/bootstrap`, `GET /internal/v1/metadata/map?consistency=linearizable`, `POST /internal/v1/partitions/{p}/mutations`, `GET /internal/v1/partitions/{p}/kv/{key}`, `POST /internal/v1/partitions/{p}/scan`, `POST /internal/v1/partitions/{p}/replication/{prepare,commit}`, `GET /internal/v1/partitions/{p}/replication/progress`. Port 8082: `GET /admin/v1/replication/status[/{p}]`, `POST /admin/v1/replication/stats/reset`, `POST /admin/v1/storage/{flush,compact}?partitionId={p}`, `PUT|GET|DELETE /admin/v1/network-rules/{token}` (PI §22). Putanje se ne preimenuju.
+- **Kodovi (CP2 §26.2):** `307 NOT_METADATA_LEADER`; `400 INVALID_REQUEST | INVALID_PARTITION | INVALID_OPERATION_ID | INVALID_DIGEST | INVALID_PROTOCOL_MESSAGE`; `409 NOT_PRIMARY | NOT_REPLICA | STALE_EPOCH | FUTURE_EPOCH | METADATA_REVISION_MISMATCH | SEQUENCE_GAP | UNKNOWN_OLD_OPERATION | MISSING_PREPARE | OPERATION_CONFLICT | ROUTING_LOOP | CLUSTER_CONFIG_MISMATCH`; `500 REPLICATION_STORAGE_IO | REPLICATION_CORRUPT | PARTITION_DATA_MISMATCH | UNASSIGNED_PARTITION_DATA | DUPLICATE_PARTITION_KEY | INTERNAL_ERROR`; `503 NODE_NOT_READY | METADATA_UNAVAILABLE | PARTITION_NOT_READY | PARTITION_NOT_APPLIED | PARTITION_RECOVERY_REQUIRED | NO_QUORUM | REPLICA_RECOVERING | PARTITION_UNAVAILABLE`; `504 DEADLINE_EXCEEDED`. Javni port preslikava interne kodove po CP2 §26.2.
+- **Stanja particije (CP2 §30.1):** `RECOVERING | PRIMARY_READY | BACKUP_READY | MUTATING | CONVERGING | RECOVERY_REQUIRED | FAILED`. Uloge `PRIMARY | BACKUP`.
+- **Mrežna pravila:** akcije `DROP_REQUEST, DROP_RESPONSE, DELAY_REQUEST, DELAY_RESPONSE, DUPLICATE_REQUEST, REJECT`; tipovi poruka `METADATA_LOOKUP, ROUTED_MUTATION, ROUTED_GET, PARTITION_SCAN, REPLICATION_PREPARE, REPLICATION_COMMIT, REPLICATION_PROGRESS`.
+- **Brojači (CP2 §27):** `metadataMapRefreshes`, `routesLocal`, `routesForwarded`, `routingRefreshRetries`, `replicationPrepareSent/Received`, `replicationCommitSent/Received`, `replicationDuplicateMessages`, `replicationQuorumCompletions`, `replicationOperationsApplied`, `replicationConvergenceRetries`, `distributedScansStarted`, `partitionSubscansSent/Received`, `distributedScansSucceeded/Failed`; granice u CP2 §27.2.
+- **Budžeti:** klaster spreman 45 s, ceo CP2 skup 8 minuta (PI §26.1).
+
+**CP2 failpoint-i (17; svi `PAUSE` i `CRASH`; ◆ = i `IO_ERROR`, ▲ = i `RETURN_ERROR`; CP2 §29):**
+`metadata.after-bootstrap-commit.before-response` · `routing.after-map-snapshot.before-forward`▲ · `replication.journal.before-record-append`◆ · `replication.journal.after-record-append.before-sync`◆ · `replication.journal.after-sync.before-state-publish` · `replication.primary.after-prepare-force.before-send` · `replication.primary.after-prepare-quorum.before-commit` · `replication.primary.after-commit-force.before-local-apply` · `replication.primary.after-local-apply.before-applied-marker` · `replication.primary.after-applied-marker.before-commit-send` · `replication.primary.after-response-quorum.before-client-response` · `replication.replica.after-prepare-force.before-response` · `replication.replica.after-commit-force.before-local-apply` · `replication.replica.after-local-apply.before-applied-marker` · `replication.replica.after-applied-marker.before-response` · `replication.convergence.before-retry` · `scan.distributed.after-subresponses.before-merge`▲. CP1 `scan.after-snapshot.before-merge` ostaje u mehanizmu svake particije. `replication.journal.*` filtriraju po čvoru, particiji, vrsti zapisa, ID-ju operacije, ID-ju zahteva i broju aktiviranja.
 
 ## 7. Obavezni redosledi
 
@@ -140,11 +212,25 @@ Svaki korak je granica na kojoj test može da sruši proces. Ne spajaj, ne presk
 - **SCAN (§12):** jedan stabilan pogled → iterator po izvoru pozicioniran preko indeksa → min-heap po ključu → izvadi sve verzije najmanjeg ključa → najveći `sequence` → emituj samo `PUT` → pomeri sve iteratore koji su učestvovali → stani na `limit` živih ili na `end`.
 - **Brave (§13, osnova tima):** `engineLock` (`sync.RWMutex`): `PUT`/`DELETE` drže write lock kroz ceo put uključujući `Sync`; `GET`/`SCAN` drže read lock od preuzimanja pogleda do kraja čitanja, `SCAN` i kroz `PAUSE` na `scan.after-snapshot.before-merge` i ceo merge (mutacije za to vreme čekaju, §13.1). To je mehanizam životnog veka čitalaca (§12.1, §37): `RLock` → uzmi pogled → `RUnlock` → čitaj nije snapshot (aktivna MemTable se menja na mestu), a ulaze compaction briše tek posle zamene pogleda pod write lock-om, kad stari pogled ne drži nijedan čitalac. `maintenanceLock` (`sync.Mutex`) drži se tokom celog flush ili compaction posla. Redosled uvek `maintenanceLock` → `engineLock`. Skupa izgradnja SSTable ide van `engineLock`; objava pod write lock-om.
 
+**CP2 redosledi** (svaki korak je granica na kojoj test pauzira; tačan tekst u navedenom odeljku):
+
+- **Usmeravanje (CP2 §15.1):** 1 validacija bez dodira stanja → 2 `partition.Of` → 3 jedan nepromenljiv pogled mape → 4 lokalni primarni handler, ili 5 tačno jedno prosleđivanje (`routeHop=1`, isti `requestId`, nov `messageId`, particija, epoha, revizija, izvor, cilj, preostali rok) → 6 primalac nezavisno proverava heš, ulogu, epohu, reviziju, cilj, skok → 7 na `NOT_PRIMARY`/`STALE_EPOCH`/`METADATA_REVISION_MISMATCH` jedno osvežavanje u originalnom roku → 8 javni omotač sa stvarnom particijom i epohom. Primalac nikad ne prosleđuje; `routeHop > 1` → `ROUTING_LOOP`.
+- **Primarna replika (CP2 §19.1):** 1 mesto particije + uloga/epoha iz jednog pogleda → 2 `commitIndex == appliedIndex`, nema nerazrešene → 3 sledeći `partitionSequence` → 4 digest → 5 force lokalnog `PREPARE` → 6 `PREPARE` obema pomoćnim konkurentno → 7 kvorum pripreme (primarna + jedna različita dodeljena pomoćna) → 8 force lokalnog `COMMIT` (tačka linearizacije) → 9 `applyCommitted` → 10 force `APPLIED` → 11 `COMMIT` obema pomoćnim → 12 kvorum primene (primarna + jedna različita dodeljena pomoćna po `appliedIndex`) → 13 objava napretka, oslobađanje mesta, odgovor ako rok dozvoljava → 14 pozadinska konvergencija treće.
+- **PREPARE na pomoćnoj (CP2 §17.1):** 1 provera omotača, članstva, primarne za epohu → 2 ponovo izračunaj particiju i digest → 3 pod mutex-om particije uporedi sa oporavljenim stanjem → 4 force jednog `PREPARE` za sledeći očekivani redni broj → 5 objava u memoriji → 6 `PREPARED` tek posle force-a. Mehanizam se ne poziva.
+- **COMMIT na pomoćnoj (CP2 §18.1):** 1 provere kao za PREPARE → 2 tačna trajna priprema, inače `409 MISSING_PREPARE` → 3 force `COMMIT` ako već nije → 4 committed u memoriji → 5 `applyCommitted` sa trajnim sadržajem → 6 force `APPLIED` sa prvim lokalnim rednim brojem → 7 pomeri indekse, `COMMITTED`.
+- **Čitanje sa primarne (CP2 §23.2):** provera cilja, uloge, heša, epohe, revizije → barijera `appliedIndex == commitIndex` (čekaj u roku ili `PARTITION_NOT_APPLIED`), uzmi taj par → CP1 `GET` nad pogledom vezanim za barijeru → vrednost uz indekse i lokalni redni broj opažanja.
+- **Scatter–gather (CP2 §25.1):** validacija → jedna potpuna mapa → tačno 16 podskeniranja sa celim limitom → konkurentno → čekaj sve u roku → proveri svako (omotač, particija, primarna, epoha, revizija, `complete`, digest, granice, broj, redosled, jedinstvenost, Base64, heš) → k-struko spajanje → duplikat ključa → `DUPLICATE_PARTITION_KEY` → prvih `limit` + `observedPartitions` sa 16 parova.
+- **Pokretanje skladišnog čvora (CP2 §13):** 1 identitet + `LOCK` korena → 2 linearizabilna mapa i provera → 3 skup dodeljenih particija → 4 `partition.json` samo za njih → 5 oporavak replikacionih dnevnika → 6 CP1 oporavak svakog mehanizma → 7 unakrsna provera i bezbedne nedostajuće primene → 8 uzastopni indeksi → 9 `nextPartitionSequence = commitIndex + 1` za primarne → 10 jedan nepromenljiv radni pogled i spremnost.
+- **Brave (CP2 §20.2):** pogled metapodataka (bez brave) → mutex particije → pisac replikacionog dnevnika → CP1 `engineLock` → objava statusa. Nikad globalna brava čvora dok se čeka replika; usmeravanje ne drži bravu tokom mrežnog I/O.
+- **`IO_ERROR` u dnevniku (CP2 §29.2):** `replication.journal.before-record-append` → bez okvira, bez uspeha prelaza, put upisa particije neuspešan; `…after-record-append.before-sync` → stanje se ne objavljuje, bez daljeg dopisivanja do restarta.
+
 ## 8. Procedure (skilovi)
 
 Kad zadatak odgovara jednoj od ovih procedura, prati je korak po korak.
 
 **8.1 Scenario `CP1-…`.** (1) Pročitaj ceo scenario u §29 i „Zajednička pravila za svaki scenario“. (2) Na vrh testa upiši 7 delova: početno stanje, operacije, failpoint ili oštećenje, ishod klijenta po mutaciji, logički model posle restarta, fajlovi i lifecycle, invarijanta + šta test ne dokazuje. (3) Napiši test preko `test/harness`, sa parametrima koje osoblje sme da menja (§30 i red „Varijacije nastavnog osoblja“ tog scenarija, npr. redosled hook-ova u WAL-008). (4) Pokreni `./dbctl test checkpoint-1 --case <ID> --seed 12345`; mora da padne dok koda nema. (5) Najmanja izmena produkcionog koda. (6) Ponovi sa tri seed-a, pa celu kategoriju, pa `go test -race` paketa. (7) Dopiši `AI_USAGE.md`.
+
+**8.1a Scenario `CP2-…`.** Isto kao 8.1, uz razlike: na vrh testa osam delova iz CP2 §31.1 (svrha/invarijante, postavka, postupak/otkaz, oracle, dozvoljeni ishodi, zabranjeni ishodi, varijacije osoblja, pitanja za odbranu); zajednička pravila CP2 §31.2 (svež izolovan klaster, reset brojača pre merenog intervala, bez automatskog ponavljanja); oracle je nezavisni model `test/model/cluster` (CP2 §31.3); posle izmene koda koji deli CP1 pokreni i `./dbctl test checkpoint-1 --seed 12345`.
 
 **8.2 Operacija koja trajno objavljuje fajl.** Privremeni fajl u `lsm/tmp/` → svi bajtovi → `Sync` → provera odredišta (CLAUDE.md §10-A4) → rename → `Sync` direktorijuma → tek onda ono što od fajla zavisi. Hook na svakoj granici iz CLAUDE.md §6. Test pada za svaku granicu.
 
@@ -361,6 +447,29 @@ Kad zadatak odgovara jednoj od ovih procedura, prati je korak po korak.
 4. Jedan scenario po koraku, male izmene.
 5. Gde specifikacija kaže TEAM CHOICE ili RECOMMENDED BASELINE, uzmi polaznu vrednost iz CLAUDE.md §11 ili iz pravila ovog fajla označenog kao polazna vrednost, a gde je nema, preporučenu osnovu; ako ni nje nema, pitaj. Svaki izbor tima, i polazni, upiši u `DESIGN.md`, a raspored bajtova i pokrivenost kontrolnih suma u `FORMAT.md` (PI „Izrazi koji određuju obaveznost pravila“; §37). Odstupanje od preporuke samo uz odluku tima u CLAUDE.md §11 i `DESIGN.md` („Odstupanja od preporuka“, §31.1) i uz test koji pokazuje da je svaka obavezna garancija očuvana („Normativni jezik“, §13.2).
 
+### N. CP2: metapodaci, usmeravanje, replikacija, scan
+1. Mapa iz formule rasporeda kad metapodaci nisu dostupni ili „radi brzine“ (CP2 §10). Formula služi samo za proveru bootstrap-a.
+2. Pratilac vraća lokalni pogled kao `LINEARIZABLE` (CP2 §10.1). Linearizabilno čitanje ide kroz proveru liderstva biblioteke.
+3. Bootstrap po particijama ili delimična mapa; FSM koji ne proverava komandu jer ju je „Raft već potvrdio“ (CP2 §9.2).
+4. Heš: `int`/`int32` modulo daje negativnu particiju; heš stringa specifičan za jezik (PI §16.2). Uvek `uint32` iz prva 4 bajta SHA-256.
+5. Prosleđivanje dalje sa primaoca, osvežavanje mape u petlji ili reset roka pri osvežavanju (CP2 §15). Najviše jedan skok, jedno osvežavanje.
+6. Različit kod za lokalni i udaljeni primarni put (CP2 §15, „Posledica za implementaciju“).
+7. `PREPARE` dira mehanizam ili je vidljiv čitanju (D4). Pomoćna replika piše samo u dnevnik.
+8. Uspeh posle kvoruma pripreme, posle „committed“ odgovora ili sa dva odgovora istog čvora (D6, CP2 §18.1, §19.1 korak 12). Kvorum broji različite dodeljene replike po trajnom `APPLIED`.
+9. Primena u mehanizam pre force-a `COMMIT`; `APPLIED` pre force-a mehanizma (CP2 §18.2).
+10. Duplikat dobija nov okvir dnevnika ili nov `mutationSequence`; konflikt digest-a tretiran kao ponavljanje (D7, D8, CP2 §12.2, §17.2).
+11. Digest preko JSON-a, Base64 teksta, `requestId`, `messageId`, vremena ili ID-ja čvora (CP2 §14.2, §24.2).
+12. Poništavanje ili otkazivanje operacije posle force-a `COMMIT` zbog isteka roka ili prekida veze (CP2 §21). Posle COMMIT-a rok određuje samo da li pozivalac dobija odgovor.
+13. Razrešavanje usamljenog `PREPARE` posle restarta nagađanjem (COMMIT ili odbacivanje); tiho pravljenje nedostajućeg `p-NN` posle inicijalizacije; brisanje nedodeljene particije (CP2 §11, §13.1).
+14. Globalna brava čvora ili brava metapodataka držana tokom čekanja replike ili mrežnog I/O (CP2 §20). Pauzirana particija ne sme da zaustavi drugu (REP-008).
+15. Konvergencija dodeljuje nov redni broj ili preskače `n` na zaostaloj replici (CP2 §22).
+16. Čitanje sa pomoćne replike ili bez barijere `appliedIndex == commitIndex` (CP2 §23).
+17. Scan: limit podeljen među particijama, uspeh sa manje od 16 podrezultata, delimične stavke u grešci, izbor jednog od dva ista ključa, sortiranje celih sadržaja umesto k-strukog spajanja (CP2 §25).
+18. Promena CP1 WAL ili SSTable okvira koja obara CP1 testove u standalone profilu (CP2 §2, CLAUDE.md §8.3).
+19. Mrežno pravilo koje postavlja očekivano stanje umesto da utiče na stvarnu poruku (PI §22); `sleep` umesto čekanja na dokaz pravila ili hook-a (CP2 §31.2).
+20. Model u testu koji uvozi produkciono usmeravanje, digest, replikaciju ili spajanje (CP2 §31.3); grana u kodu po ID-ju scenarija, ključu ili seed-u (CP2 §31.2).
+21. Interni ID-jevi čvorova ili korisnički bajtovi u javnom odgovoru ili omotaču greške (CP2 §15.3, §26.2); vrednosti u logu (CP2 §28.1).
+
 ## 11. Odluke tima i otvorena pitanja
 
 | Odluka | Polazna vrednost | Vlasnik |
@@ -375,7 +484,7 @@ Kad zadatak odgovara jednoj od ovih procedura, prati je korak po korak.
 | Organizacija testova | Proces dete u `student-tests` + dimni test na pravom kontejneru | Fića |
 | `LOCK` je zauzet | Drugi proces ne dira fajlove, ne postaje spreman, piše log `engine.lock.held` i izlazi sa 1 | Boki |
 | Kategorije fatalnih grešaka van §29 (CLAUDE.md §10-G13) | `WAL_SEQUENCE_ORDER`, `HEADER`, `NODE_IDENTITY`, `LAYOUT_INCOMPLETE`, `RANGE_EXHAUSTED`; konstante u `internal/engine/errors.go`, mapiranje uzroka u `DESIGN.md` („Oporavak i politika oštećenja“) | Boki, Paja, Dimi, Mita |
-| Jezik | Kod i komentari na engleskom; dokumenti i commit poruke na srpskom | svi |
+| Jezik | Kod i komentari na engleskom; dokumenti i commit poruke na srpskom. Izuzetak (predlog Paje 2026-12-07, potvrditi sa timom): komentari u novim CP2 paketima na srpskom, kao u skeletu (`doc.go`) | svi |
 | Imena grana | `<ime>/<vrsta>/<kratak-opis>` (CLAUDE.md §9) | svi |
 | Veličina Bloom filtera (§17.5) | Builder prima očekivani `n` unapred: flush broj zapisa nepromenljive MemTable, compaction zbir `entryCount` izabranih ulaza. Reader i validacija koriste sačuvani `m`; `m` veći od `max(64, 10·entryCount)` nije oštećenje | Dimi, Mita |
 | `IO_ERROR` održavanja pre rename-a manifesta (tri `sstable.*`, `manifest.after-temp-sync.before-rename`) | Poziv vraća `500 STORAGE_IO`, mehanizam ostaje `READY`, stari manifest i WAL ostaju merodavni; direktan ponovni pokušaj bez restarta, sa novim `tableId` (zaostali `tmp/MANIFEST-<generation>.tmp` iste generacije prvo se uklanja, jer ga `fsio.CreateExclusive` odbija); napušten izlaz se nikad ne referencira i čisti se najkasnije pri sledećem pokretanju | Mita, Dimi, Boki |
@@ -386,6 +495,13 @@ Kad zadatak odgovara jednoj od ovih procedura, prati je korak po korak.
 | Neuspeh novog WAL segmenta pri rotaciji (§10.1) | `FAILED`; stari par ostaje uparen i merodavan za oporavak, u njega se ne dopisuje; pozivalac (mutacija ili ručni flush, §19.2 korak 1) dobija `500 STORAGE_IO`, mutacija bez `sequence`; budi se svako ko čeka | Paja, Boki |
 | Brave i životni vek čitalaca (§37) | Osnova §13.1: `GET`/`SCAN` drže read lock `engineLock` od preuzimanja pogleda do kraja čitanja, bez kopije i brojanja referenci (CLAUDE.md §7) | Boki, Dimi |
 | Go umesto Java osnove (PI §13, PI §14.2) | Go 1.26.5 i Go ekvivalenti alata iz §8.1 i §13.1 uz iste garancije; spisak u `DESIGN.md` („Odstupanja od preporuka“) | svi |
+| Skladište Raft dnevnika (CP2 §40.2) | HashiCorp Raft v1.7.3 + `raft-boltdb/v2` samo na `meta-*` i samo za metapodatke (PI §8.2, §14.1); tačne verzije u `go.mod` sa prvim kodom | oblast A |
+| Pratilac metapodataka (CP2 §10.1) | Otvoreno: prosleđivanje lideru ili `307 NOT_METADATA_LEADER`; izbor u `DESIGN.md` | oblast A |
+| Standalone kompatibilnost CP1 formata (CP2 §2, §12.1) | Predlog: standalone piše CP1 WAL i SSTable zapise bajt-za-bajt kao do sada; nova verzija zapisa sa identitetom replikacije samo kad identitet postoji; reader prihvata obe (`FORMAT.md`) | oblast C (WAL), oblast E (SSTable) |
+| Pamćenje identiteta operacije u mehanizmu kroz flush i compaction (CP2 §12.2, §12.3, §40.2) | Otvoreno; odluka u `DESIGN.md` pre `applyCommitted` | oblast C |
+| Grupisanje podskeniranja po primarnoj (CP2 §25.1 korak 4, §40.2) | Polazna vrednost: jedan RPC po particiji (16 logičkih i 16 transportnih) | oblast E |
+| Konstante ponavljanja i razmaka konvergencije (CP2 §22, §40.2) | Otvoreno; upisati u `DESIGN.md` | oblast D |
+| Lokalno čitanje posle otkaza puta upisa particije; spremnost čvora kad jedna particija otkaže (CP2 §40.2) | Polazna vrednost: particija `FAILED` ne služi ni čitanja; čvor prijavljuje nespremnost i ne sakriva particiju (CP2 §30.1) | oblast A, oblast D |
 
 Svaka odluka o ponašanju ili formatu iz tabele, i polazna, upisuje se u `DESIGN.md` (formatska u `FORMAT.md`); promena ide u taj fajl i u tabelu u istom commit-u.
 
@@ -394,3 +510,8 @@ Pitanja za asistenta (dok nema odgovora, važi pretpostavka u zagradi):
 2. Da li je za ocenjivani put pada dovoljan proces dete u `student-tests` (PI §25.2 ga dozvoljava) ili mora restart pravog kontejnera (§8.1, red „Testovi“: „ponovna pokretanja kontejnera i dalje su obavezna za put pada koji se ocenjuje“)? (Pretpostavka: oba puta rade; pitati pre nego što harness, `docs/tim/fica.md` zadaci 7–9, zavisi od odgovora.)
 3. Da li se `recovery.after-wal-tail-truncate` dostiže i kad korak 9 oporavka nema šta da odseče (§21.1, §26.2)? (Pretpostavka: dostiže se uvek kad korak 9 završi, i kad je odsecanje prazno; od nje zavise varijacije WAL-008 i ponovljen pad na tom hook-u u MDL-002, §29.6; Boki, Fića.)
 4. Koju vrednost `nextSequence` prijavljuje `GET /admin/v1/storage/status` dok redni brojevi još nisu poznati: u `RECOVERING` pre čitanja manifesta i WAL-a, i u `FAILED` kad oporavak padne pre toga (npr. SST-006, WAL-003)? §24 dozvoljava samo sledeći pozitivan broj ili `null` posle iscrpljivanja, a nijedno ne opisuje nepoznatu vrednost. (Pretpostavka: `0`, jer `null` tvrdi iscrpljenje, a pozitivan broj bi bio izmišljen; `httpapi.PendingEngine`, `DESIGN.md` „Status pre mehanizma“; Boki, Fića.)
+
+CP2 (dok nema odgovora, važi pretpostavka u zagradi):
+
+5. Koji su tačni „kanonski bajtovi konfiguracije dostavljene za predmet“ za `configurationDigest` (CP2 §9.1, §9.3 korak 1)? (Pretpostavka: tim definiše kanonsko kodiranje bootstrap komande nezavisno od jezika i upisuje ga u `FORMAT.md`; oblast A.)
+6. Kako `student-tests` pravi svež izolovan Compose projekat po scenariju (CP2 §31.2) kad ne sme da montira Docker socket (CLAUDE.md §10-K10)? (Pretpostavka: `dbctl` na domaćinu pravi projekat po scenariju i pokreće `student-tests` u njegovoj mreži; oblast B.)
