@@ -138,3 +138,70 @@ func (w *Writer) Close() error {
 	}
 	return w.f.Close()
 }
+
+var (
+	// ErrNotTornTail: odseca se samo TORN_TAIL dnevnik.
+	ErrNotTornTail = errors.New("replog: log is not a torn tail")
+	// ErrScanMismatch: rezultat skeniranja ne opisuje fajl kakav je sada,
+	// pa mu se ValidEnd ne sme verovati.
+	ErrScanMismatch = errors.New("replog: scan result does not match log file")
+)
+
+// TruncateTail odseca dnevnik na path na res.ValidEnd i radi Sync. res mora
+// biti TORN_TAIL rezultat skeniranja ovog fajla iste veličine, pa se
+// oštećen dnevnik ili zastareo rezultat nikad ne odseca greškom. Posle nil
+// novo skeniranje je VALID i ponovljen oporavak ništa ne odseca.
+func TruncateTail(ctx context.Context, path string, res ScanResult) error {
+	if res.Status != StatusTornTail {
+		return ErrNotTornTail
+	}
+	if res.ValidEnd < MinHeaderSize || res.ValidEnd >= res.FileSize {
+		return ErrScanMismatch
+	}
+	f, err := os.OpenFile(path, os.O_RDWR, 0)
+	if err != nil {
+		return err
+	}
+	if err := truncateOpen(ctx, f, res); err != nil {
+		f.Close()
+		return err
+	}
+	return f.Close()
+}
+
+func truncateOpen(ctx context.Context, f *os.File, res ScanResult) error {
+	st, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	if st.Size() != res.FileSize {
+		return ErrScanMismatch
+	}
+	if err := fsio.Truncate(ctx, f, res.ValidEnd, ""); err != nil {
+		return err
+	}
+	return fsio.Sync(ctx, f, "")
+}
+
+// OpenWriter nastavlja postojeći dnevnik posle oporavka. Za razliku od CP1
+// WAL-a, dnevnik je jedan fajl u koji se samo dopisuje (CP2 §16), pa se
+// nastavlja isti fajl. res mora biti VALID skeniranje (posle eventualnog
+// TruncateTail ponovljeno) ovog fajla iste veličine.
+func OpenWriter(path string, res ScanResult) (*Writer, error) {
+	if res.Status != StatusValid {
+		return nil, fmt.Errorf("replog: cannot append to a %s log", res.Status)
+	}
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND, 0)
+	if err != nil {
+		return nil, err
+	}
+	st, err := f.Stat()
+	if err == nil && st.Size() != res.FileSize {
+		err = ErrScanMismatch
+	}
+	if err != nil {
+		f.Close()
+		return nil, err
+	}
+	return &Writer{f: f, partitionID: res.Header.PartitionID, sizeBytes: res.FileSize}, nil
+}
