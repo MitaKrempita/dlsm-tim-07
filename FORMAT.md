@@ -380,7 +380,79 @@ SHA-256 = 10b8cb3d1a6475088e33e8763c158ceab93f1d9f2961da354c7b936b8c830c7d
 
 ## Replikacioni dnevnik: zaglavlje
 
+Fajl `partitions/p-NN/replication/replication.log`, jedan po replici particije, u koji se samo dopisuje (CP2 §16). Kod: `internal/replog` (`format.go`). Svi celi brojevi big-endian.
+
+| Offset | Veličina | Polje | Vrednost |
+|---|---|---|---|
+| 0 | 8 | magic | `LSMREPL1` |
+| 8 | 2 | `formatVersion` | 1 |
+| 10 | 2 | rezervisano | 0 |
+| 12 | 4 | `partitionId` | 0..15 |
+| 16 | 8 | `creationEpoch` | > 0 |
+| 24 | 32 | `configurationDigest` | SHA-256 konfiguracije klastera |
+| 56 | 1 | `nodeIdLength` | 1..64 |
+| 57 | n | `nodeId` | ASCII `[A-Za-z0-9._:-]` |
+| 57+n | 4 | CRC32C | nad bajtovima 0..56+n |
+
+Dužina 62..125 B. Redosled provera: dužina `nodeIdLength` → CRC → magic, verzija, rezervisano, particija, epoha, `nodeId`. Poređenje sa očekivanim identitetom (particija iz imena direktorijuma, `nodeId` čvora, digest konfiguracije) radi onaj ko otvara dnevnik. Fajl nastaje protokolom tmp → sync → rename → sync direktorijuma, pa je kraće zaglavlje uvek oštećenje, nikad nepotpun kraj.
+
+Primer: particija 13, epoha 1, `storage-4`, digest konfiguracije `00 01 … 1f` (70 B):
+
+```text
+4c534d5245504c31 0001 0000 0000000d 0000000000000001
+000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f
+09 73746f726167652d34 f8436dd6
+```
+
 ## Replikacioni dnevnik: P/C/A okviri, kontrolni zbir i force granice
+
+Kod: `internal/replog` (`record.go`). Isti obrazac kao CP1 WAL okvir: 8-bajtna zaštićena dužina, pa deo pod CRC32C.
+
+| Offset | Veličina | Polje | Vrednost |
+|---|---|---|---|
+| 0 | 4 | `totalFrameLength` | 68..262412 |
+| 4 | 4 | komplement | `totalFrameLength XOR 0xFFFFFFFF` |
+| 8 | 2 | `recordVersion` | 1 |
+| 10 | 1 | tip | 1 PREPARE, 2 COMMIT, 3 APPLIED |
+| 11 | 1 | rezervisano | 0 |
+| 12 | 4 | `partitionId` | 0..15 |
+| 16 | 8 | `epoch` | > 0 |
+| 24 | 8 | `partitionSequence` | > 0 |
+| 32 | 32 | `operationDigest` | „Kanonski digest mutacije“ |
+| 64 | … | telo po tipu | vidi ispod |
+| kraj−4 | 4 | CRC32C | nad bajtovima 8..kraj−5 |
+
+Telo po tipu:
+
+| Tip | Telo | Dužina okvira |
+|---|---|---|
+| PREPARE | `kind` u8 (1 PUT, 2 DELETE) · `k` u16 (1..128) · `v` u32 (0..262144, DELETE tačno 0) · `r` u8 (1..64) · ključ · vrednost · `requestId` | 76 + k + v + r (78..262412) |
+| COMMIT | prazno | 68 |
+| APPLIED | `localEngineSequence` u64 (1..2^63−1, prvi lokalni redni broj mehanizma) | 76 |
+
+**Redosled provera pri čitanju** (isti princip kao CP1 WAL, `CLAUDE.md` §10-B10): zaštićena dužina (komplement, granice 68..262412; `REPLOG_LENGTH_GUARD`) → tip, verzija, rezervisano → unutrašnje dužine po tipu → opsezi polja: particija, epoha, redni broj, `kind`, DELETE bez vrednosti, ključ, `requestId`, `localEngineSequence` (`REPLOG_FRAME`) → CRC (`REPLOG_CHECKSUM`) → za PREPARE digest mora da odgovara sadržaju (`REPLOG_FRAME`). Zaglavlje: `REPLOG_HEADER`, a loš CRC zaglavlja `REPLOG_CHECKSUM`. Imena kategorija su predlog i čekaju saglasnost (`CLAUDE.md` §11).
+
+Pravila nepotpunog kraja, odsecanja, force-a pre objave stanja i prelaza P → C → A su u skeneru i piscu (zadaci 3 i 4 oblasti C); ovde se upisuju kad oni nastanu.
+
+Primeri za `p13-e1-s42`, `PUT(alpha, "A")`, digest `10b8cb3d…0c7d`, `requestId` = `req-1`:
+
+```text
+PREPARE (87 B):
+00000057 ffffffa8 0001 01 00 0000000d 0000000000000001 000000000000002a
+10b8cb3d1a6475088e33e8763c158ceab93f1d9f2961da354c7b936b8c830c7d
+01 0005 00000001 05 616c706861 41 7265712d31 51ea3f1c
+
+COMMIT (68 B):
+00000044 ffffffbb 0001 02 00 0000000d 0000000000000001 000000000000002a
+10b8cb3d1a6475088e33e8763c158ceab93f1d9f2961da354c7b936b8c830c7d 4ee593bf
+
+APPLIED, localEngineSequence = 117 (76 B):
+0000004c ffffffb3 0001 03 00 0000000d 0000000000000001 000000000000002a
+10b8cb3d1a6475088e33e8763c158ceab93f1d9f2961da354c7b936b8c830c7d
+0000000000000075 b8f825a9
+```
+
+Bajtovi su izračunati nezavisno (Python, ručni CRC32C proveren na `"123456789"` → `e3069283`) i proverava ih `internal/replog/format_test.go`.
 
 ## Veza APPLIED → mehanizam i klasifikacija inspektora
 
