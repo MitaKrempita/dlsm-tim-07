@@ -1,0 +1,140 @@
+// Vlasnik: Paja.
+//
+// writer.go pravi nov dnevnik i dopisuje P/C/A zapise. Pravilo CP2 §16.1:
+// ceo okvir u memoriji → svi bajtovi → force → tek onda pozivalac objavljuje
+// stanje koje zapis predstavlja. Posle bilo koje I/O greške kraj fajla je
+// neizvestan, pa pisac odbija svako dalje dopisivanje do restarta; živi
+// proces nikad ne odseca fajl (isto kao CP1 WAL, CLAUDE.md §10-B7).
+
+package replog
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+
+	"dlsm/internal/failpoint"
+	"dlsm/internal/fsio"
+)
+
+// Imena fajlova u replication/ (CP2 §11). Privremeni fajl je u istom
+// direktorijumu, da rename bude atomski i bez zasebnog tmp/.
+const (
+	FileName     = "replication.log"
+	TempFileName = "replication.log.tmp"
+)
+
+// Failpoint-i dnevnika (CP2 §29.1). Prva dva imaju IO_ERROR (CP2 §29.2).
+const (
+	FPBeforeRecordAppend     = "replication.journal.before-record-append"
+	FPAfterAppendBeforeSync  = "replication.journal.after-record-append.before-sync"
+	FPAfterSyncBeforePublish = "replication.journal.after-sync.before-state-publish"
+)
+
+// hit je failpoint.Hit; testovi ga zamenjuju jer hook posle sync-a ne čuva
+// nijednu fsio operaciju.
+var hit = failpoint.Hit
+
+// ErrWriterBroken: ranije dopisivanje ovog pisca nije uspelo, kraj fajla je
+// neizvestan i ništa se više ne dopisuje (CP2 §29.2).
+var ErrWriterBroken = errors.New("replog: writer failed earlier")
+
+// Writer dopisuje okvire u jedan dnevnik. Nije bezbedan za istovremenu
+// upotrebu: zove ga samo vlasnik mutex-a replikacije particije (CP2 §20.2).
+type Writer struct {
+	f           *os.File
+	partitionID uint32
+	sizeBytes   int64 // bajtovi koje je fajl primio, zaglavlje uključeno
+	broken      error // prva greška; ne-nil znači da se svako Append odbija
+}
+
+// Create pravi nov dnevnik u dir (replication/ jedne particije) protokolom
+// tmp → svi bajtovi zaglavlja → Sync → rename bez zamene → Sync dir. Postojeći
+// replication.log je greška, nikad se ne prepisuje. Nastavak postojećeg
+// dnevnika ide kroz skener (zadatak 4), ne ovde.
+//
+// Pri grešci može ostati privremeni fajl; ukloniće ga sledeći oporavak.
+func Create(ctx context.Context, dir string, h Header) (*Writer, error) {
+	hdr, err := EncodeHeader(h)
+	if err != nil {
+		return nil, err
+	}
+	tmpPath := filepath.Join(dir, TempFileName)
+	finalPath := filepath.Join(dir, FileName)
+	f, err := fsio.CreateExclusive(tmpPath)
+	if err != nil {
+		return nil, err
+	}
+	if err := publish(ctx, f, hdr, tmpPath, dir, finalPath); err != nil {
+		f.Close() // dnevnik je napušten; greška Close-a ne menja ishod
+		return nil, err
+	}
+	return &Writer{f: f, partitionID: h.PartitionID, sizeBytes: int64(len(hdr))}, nil
+}
+
+func publish(ctx context.Context, f *os.File, hdr []byte, tmpPath, dir, finalPath string) error {
+	if _, err := fsio.WriteFull(ctx, f, hdr, ""); err != nil {
+		return err
+	}
+	if err := fsio.Sync(ctx, f, ""); err != nil {
+		return err
+	}
+	if err := fsio.RenameNoReplace(ctx, tmpPath, finalPath, ""); err != nil {
+		return err
+	}
+	return fsio.SyncDir(ctx, dir, "")
+}
+
+// Append čini jedan zapis trajnim. nil znači: svi bajtovi su upisani i
+// Sync je uspeo, pa pozivalac sme da objavi stanje (CP2 §16.1).
+//
+// Zapis koji format ne može da primi je greška pozivaoca: odbija se pre
+// ijednog bajta i pisac ostaje upotrebljiv. Svaka I/O greška, uključujući
+// IO_ERROR na prva dva hook-a, kvari pisca i vraća tu grešku; pozivalac
+// tada ne objavljuje prelaz i particija ide u neuspeh (CP2 §29.2).
+func (w *Writer) Append(ctx context.Context, r Record) error {
+	if w.broken != nil {
+		return fmt.Errorf("%w: %w", ErrWriterBroken, w.broken)
+	}
+	if r.OperationID.PartitionID != w.partitionID {
+		return fmt.Errorf("replog: record for partition %d in log of partition %d",
+			r.OperationID.PartitionID, w.partitionID)
+	}
+	frame, err := EncodeRecord(r)
+	if err != nil {
+		return err
+	}
+	n, err := fsio.WriteFull(ctx, w.f, frame, FPBeforeRecordAppend)
+	w.sizeBytes += int64(n)
+	if err != nil {
+		return w.fail(err)
+	}
+	if err := fsio.Sync(ctx, w.f, FPAfterAppendBeforeSync); err != nil {
+		return w.fail(err)
+	}
+	// Zapis je trajan; ovde test proverava da se stanje izvodi sa diska.
+	if err := hit(ctx, FPAfterSyncBeforePublish); err != nil {
+		return w.fail(err)
+	}
+	return nil
+}
+
+func (w *Writer) fail(err error) error {
+	w.broken = err
+	return err
+}
+
+// SizeBytes vraća bajtove koje je fajl primio, zaglavlje uključeno; posle
+// greške uključuje i delimičan okvir koji će oporavak odseći.
+func (w *Writer) SizeBytes() int64 { return w.sizeBytes }
+
+// Close zatvara fajl i odbija dalja dopisivanja. Svaki zapis je već prošao
+// Sync, pa Close nije korak trajnosti, ali greška se vraća za log.
+func (w *Writer) Close() error {
+	if w.broken == nil {
+		w.broken = errors.New("replog: writer closed")
+	}
+	return w.f.Close()
+}

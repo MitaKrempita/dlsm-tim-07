@@ -432,7 +432,7 @@ Telo po tipu:
 
 **Redosled provera pri čitanju** (isti princip kao CP1 WAL, `CLAUDE.md` §10-B10): zaštićena dužina (komplement, granice 68..262412; `REPLOG_LENGTH_GUARD`) → tip, verzija, rezervisano → unutrašnje dužine po tipu → opsezi polja: particija, epoha, redni broj, `kind`, DELETE bez vrednosti, ključ, `requestId`, `localEngineSequence` (`REPLOG_FRAME`) → CRC (`REPLOG_CHECKSUM`) → za PREPARE digest mora da odgovara sadržaju (`REPLOG_FRAME`). Zaglavlje: `REPLOG_HEADER`, a loš CRC zaglavlja `REPLOG_CHECKSUM`. Imena kategorija su predlog i čekaju saglasnost (`CLAUDE.md` §11).
 
-Pravila nepotpunog kraja, odsecanja, force-a pre objave stanja i prelaza P → C → A su u skeneru i piscu (zadaci 3 i 4 oblasti C); ovde se upisuju kad oni nastanu.
+**Pisanje** (`internal/replog/writer.go`): nov dnevnik nastaje kao `replication/replication.log.tmp` (isti direktorijum, da rename bude atomski) → zaglavlje → `Sync` → rename bez zamene u `replication.log` → `Sync` direktorijuma `replication/`; postojeći `replication.log` ili zaostali `.tmp` je greška, nikad se ne prepisuje. Svaki zapis: ceo okvir u memoriji → jedan `WriteFull` (hook `replication.journal.before-record-append`) → `Sync` (hook `replication.journal.after-record-append.before-sync`) → hook `replication.journal.after-sync.before-state-publish` → tek tada pozivalac objavljuje stanje (CP2 §16.1). Posle bilo koje greške pisac odbija svako dalje dopisivanje; živi proces ne odseca fajl. Pravila nepotpunog kraja, odsecanja i prelaza P → C → A su u skeneru (zadatak 4 oblasti C); ovde se upisuju kad on nastane.
 
 Primeri za `p13-e1-s42`, `PUT(alpha, "A")`, digest `10b8cb3d…0c7d`, `requestId` = `req-1`:
 
