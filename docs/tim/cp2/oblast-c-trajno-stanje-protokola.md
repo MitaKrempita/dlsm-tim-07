@@ -1,6 +1,6 @@
 # Oblast C — trajno stanje protokola
 
-**Vlasnik:** dogovor tima (još nije dodeljen).
+**Vlasnik:** Paja.
 **Poseduje:** `internal/replog`, `internal/protocol` (identitet operacije, kanonski digest), CP2 dopune `internal/wal` (identitet u zapisu), `internal/record` i `internal/memtable` (nošenje identiteta), `internal/engine/apply.go` (`ApplyCommitted`), `internal/replication/{backup,recover}.go`, `inspect replication`, CP2 dopuna `inspect wal`.
 **Testovi:** `CP2-REP-005`, `CP2-REP-006`, `CP2-REP-009`, `CP2-REP-010`, `CP2-OBS-002`.
 **Procena:** 54–66 sati uz agenta (procena, ne merenje).

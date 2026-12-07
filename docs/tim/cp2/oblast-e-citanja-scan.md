@@ -1,6 +1,6 @@
 # Oblast E — čitanja sa primarne replike i distribuirani scan
 
-**Vlasnik:** dogovor tima (još nije dodeljen).
+**Vlasnik:** Dimi.
 **Poseduje:** `internal/dscan`, handler `GET /internal/v1/partitions/{p}/kv/{key}` i `POST /internal/v1/partitions/{p}/scan` (logika; rute daje B), CP2 dopune `internal/sstable` (identitet u zapisu) i `inspect sstable`, nošenje identiteta kroz `internal/engine/{flush,compact}.go` (mala izmena uz napomenu CP1 vlasniku).
 **Testovi:** `CP2-SCN-001` do `CP2-SCN-006`.
 **Procena:** 41–50 sati uz agenta (procena, ne merenje). Najlakša oblast: može da preuzme `CP2-OBS-001` ili deo harness-a od B.

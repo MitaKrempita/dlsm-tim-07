@@ -6,5 +6,5 @@
 // rezultata u javni omotač (PI §18). Takođe proverava primljene omotače
 // (heš, uloga, epoha, revizija, cilj, routeHop) pre bilo kakvog rada (D10).
 //
-// Vlasnik: CP2 oblast B; dodela članova čeka dogovor tima.
+// Vlasnik: Fića (CP2 oblast B).
 package router

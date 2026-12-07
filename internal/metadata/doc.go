@@ -6,5 +6,5 @@
 // Ne uvozi Raft biblioteku, pa skladišni čvorovi koriste ove tipove bez
 // linkovanja upravljačkog sloja.
 //
-// Vlasnik: CP2 oblast A; dodela članova čeka dogovor tima.
+// Vlasnik: Mita (CP2 oblast A).
 package metadata

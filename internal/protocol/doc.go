@@ -8,6 +8,6 @@
 // mehanizam, replikacioni dnevnik, ruter i izvršavač testova. Referentni
 // model (test/model/...) ga ne sme uvoziti (CP2 §31.3).
 //
-// Vlasnik: CP2 oblast C (identitet, digest) i oblast B (omotač, tipovi
-// poruka, kodovi grešaka); dodela članova čeka dogovor tima.
+// Vlasnik: Paja (CP2 oblast C: identitet, digest) i Fića (oblast B: omotač,
+// tipovi poruka, kodovi grešaka).
 package protocol

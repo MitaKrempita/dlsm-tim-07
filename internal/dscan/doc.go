@@ -6,5 +6,5 @@
 // po ključu, otkrivanje DUPLICATE_PARTITION_KEY, globalni limit i neuspeh
 // cele operacije po pravilu „sve ili ništa“.
 //
-// Vlasnik: CP2 oblast E; dodela članova čeka dogovor tima.
+// Vlasnik: Dimi (CP2 oblast E).
 package dscan

@@ -6,5 +6,5 @@
 //
 // Raft replicira samo metapodatke, nikad korisničke vrednosti (D12, PI §8.2).
 //
-// Vlasnik: CP2 oblast A; dodela članova čeka dogovor tima.
+// Vlasnik: Mita (CP2 oblast A).
 package metaserver

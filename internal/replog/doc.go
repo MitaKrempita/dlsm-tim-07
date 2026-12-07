@@ -9,5 +9,5 @@
 // Ovo nije CP1 WAL korisničkih podataka niti Raft dnevnik. Svi trajni upisi
 // idu kroz internal/fsio.
 //
-// Vlasnik: CP2 oblast C; dodela članova čeka dogovor tima.
+// Vlasnik: Paja (CP2 oblast C).
 package replog

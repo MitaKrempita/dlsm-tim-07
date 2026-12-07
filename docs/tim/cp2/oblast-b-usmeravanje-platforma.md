@@ -1,6 +1,6 @@
 # Oblast B — usmeravanje, transport i platforma
 
-**Vlasnik:** dogovor tima (još nije dodeljen).
+**Vlasnik:** Fića.
 **Poseduje:** `internal/router`, `internal/transport`, `internal/protocol` (omotač, tipovi poruka, kodovi grešaka), CP2 dopune `internal/httpapi` (peer server na 8081, klasterski status, mrežna pravila na 8082), `internal/failpoint` (CP2 katalog, filteri, `RETURN_ERROR`), `internal/stats` (CP2 brojači), `cmd/dlsm` (klasterski `serve`), `cmd/dlsm-tests` (paket `checkpoint-2`), `test/harness` (klaster), `test/scenarios/cp2` (izvršavač), `docker-compose.yml`, `Dockerfile`, `dbctl`, `config/cluster.json`, `README.md`.
 **Testovi:** `CP2-RTE-002` do `CP2-RTE-005`, `CP2-OBS-001`, `CP2-MDL-002`.
 **Procena:** 54–66 sati uz agenta (procena, ne merenje).

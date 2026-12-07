@@ -4,7 +4,7 @@ Važi za sve članove tima i sve AI agente u ovom repozitorijumu. Odgovaraj na s
 
 **Merodavnost:** `docs/spec/Checkpoint_2.md`, `docs/spec/Checkpoint_1.md` i `docs/spec/Project_Info.md` → ovaj fajl → sve ostalo. `Checkpoint_2.md` važi za klaster (metapodaci, usmeravanje, replikacija, distribuirani scan); `Checkpoint_1.md` i dalje važi za lokalni mehanizam i standalone profil, jer svih 33 CP1 testa mora da prolazi i u CP2 (CP2 §2, §36.3). Ako se ovaj fajl i specifikacija razlikuju, važi specifikacija; prijavi razliku članu tima. Nikad ne popunjavaj prazninu pretpostavkom „kako baze obično rade“. Unutar specifikacije `Project_Info.md` važi za zajedničko okruženje i garancije celog projekta, a `Checkpoint_1.md` za tačnu implementaciju i testove CP1: konkretnije CP1 pravilo važi za CP1, ali ne slabi garanciju iz `Project_Info.md` (PI „Izrazi koji određuju obaveznost pravila“, PI §28 „Završno pravilo“). Numerisano pravilo ili tabela pobeđuje uvod (P0.x), rečnik i slike (PI „Izrazi koji određuju obaveznost pravila“; CP1 „Normativni jezik“, „Slike i izvori za uređivanje“).
 
-**CP2 je trenutna kontrolna tačka.** CP1 je završen i ocenjen (izveštaj `reports/checkpoint-1-12345.json`, tag `cp1`). Zaglavlje `Checkpoint_2.md` i dalje kaže „nacrt“, ali je to dokument trenutne kontrolne tačke (PI §28 „Završno pravilo“) i tim ga primenjuje kao specifikaciju; razlika prema kasnijem izdanju prijavljuje se timu. Ono što CP2 odlaže za CP3 (CP2 §6, §39, §40.3) se ne ugrađuje unapred. Podela CP2 rada po oblastima: `docs/tim/cp2/README.md`.
+**CP2 je trenutna kontrolna tačka.** CP1 je završen i ocenjen (izveštaj `reports/checkpoint-1-12345.json`, tag `cp1`). Zaglavlje `Checkpoint_2.md` i dalje kaže „nacrt“, ali je to dokument trenutne kontrolne tačke (PI §28 „Završno pravilo“) i tim ga primenjuje kao specifikaciju; razlika prema kasnijem izdanju prijavljuje se timu. Ono što CP2 odlaže za CP3 (CP2 §6, §39, §40.3) se ne ugrađuje unapred. Podela CP2 rada po oblastima i članovima: `docs/tim/cp2/README.md`.
 
 **Oznake:** goli `§N` je odeljak `Checkpoint_1.md` (u tabeli CLAUDE.md §3 fajl određuje kolona, a u spisku koji počinje sa „Iz `docs/spec/<fajl>`:“ taj fajl), `PI §N` odeljak `Project_Info.md`, `CP2 §N` odeljak nacrta `Checkpoint_2.md`; odeljak ovog fajla piše se `CLAUDE.md §N`, a stavka iz CLAUDE.md §10 `CLAUDE.md §10-K3` (u ovom fajlu i kratko `K3`, osim grupe I: goli `I1`–`I9` su invarijante). U specifikaciji „File 01“ i „dokument 01“ su `Project_Info.md`, „dokument 03“ je `Checkpoint_1.md`, „dokument 04“ nacrt `Checkpoint_2.md`.
 
@@ -98,15 +98,15 @@ Invarijante CP2 (§7; prefiks D, ne mešati sa I1–I9 i G1–G17): D1 jedna det
 
 Tabela iznad je vlasništvo CP1 koda; važi za ispravke tog koda. Detalji po članu: `docs/tim/<ime>.md`.
 
-**CP2 oblasti** (detalji: `docs/tim/cp2/`; članovi još nisu dodeljeni, dogovor tima; kad se dogovore, ime se upisuje ovde i u zaglavlje dokumenta oblasti):
+**CP2 oblasti** (detalji: `docs/tim/cp2/`; svako uzima oblast najbližu svom CP1 delu):
 
 | Oblast | Tema | Paketi i fajlovi | Testovi | Vlasnik |
 |---|---|---|---|---|
-| **A** | Upravljački sloj i raspored čvora | `internal/{partition,metadata,metaserver,metaclient,node}`, `dlsm meta`, `inspect metadata`, `inspect routing`, održavanje `?partitionId=` | META-001…004, RTE-001, RTE-006 | dogovor tima |
-| **B** | Usmeravanje, transport, platforma | `internal/{router,transport}`, `internal/protocol` (omotač, kodovi, tipovi poruka), CP2 dopune `internal/{httpapi,failpoint,stats}`, `cmd/dlsm`, `cmd/dlsm-tests`, `test/harness`, `test/scenarios/cp2` (izvršavač), Docker, `dbctl`, `config/cluster.json` | RTE-002…005, OBS-001, MDL-002 | dogovor tima |
-| **C** | Trajno stanje protokola | `internal/replog`, `internal/protocol` (identitet, digest), CP2 dopune `internal/{wal,record,memtable}`, `internal/engine/apply.go`, `internal/replication/{backup,recover}.go`, `inspect replication` | REP-005, REP-006, REP-009, REP-010, OBS-002 | dogovor tima |
-| **D** | Primarna replika i konkurentnost | `internal/replication/{primary,state,barrier,convergence}.go`, `test/model/cluster`, `PROTOCOL.md` | REP-001…004, REP-007, REP-008, MDL-001 | dogovor tima |
-| **E** | Čitanja i distribuirani scan | `internal/dscan`, handleri tačkastog čitanja i podskeniranja, CP2 dopune `internal/sstable` i nošenje identiteta kroz `engine/{flush,compact}.go` | SCN-001…006 | dogovor tima |
+| **A** | Upravljački sloj i raspored čvora | `internal/{partition,metadata,metaserver,metaclient,node}`, `dlsm meta`, `inspect metadata`, `inspect routing`, održavanje `?partitionId=` | META-001…004, RTE-001, RTE-006 | Mita |
+| **B** | Usmeravanje, transport, platforma | `internal/{router,transport}`, `internal/protocol` (omotač, kodovi, tipovi poruka), CP2 dopune `internal/{httpapi,failpoint,stats}`, `cmd/dlsm`, `cmd/dlsm-tests`, `test/harness`, `test/scenarios/cp2` (izvršavač), Docker, `dbctl`, `config/cluster.json` | RTE-002…005, OBS-001, MDL-002 | Fića |
+| **C** | Trajno stanje protokola | `internal/replog`, `internal/protocol` (identitet, digest), CP2 dopune `internal/{wal,record,memtable}`, `internal/engine/apply.go`, `internal/replication/{backup,recover}.go`, `inspect replication` | REP-005, REP-006, REP-009, REP-010, OBS-002 | Paja |
+| **D** | Primarna replika i konkurentnost | `internal/replication/{primary,state,barrier,convergence}.go`, `test/model/cluster`, `PROTOCOL.md` | REP-001…004, REP-007, REP-008, MDL-001 | Boki |
+| **E** | Čitanja i distribuirani scan | `internal/dscan`, handleri tačkastog čitanja i podskeniranja, CP2 dopune `internal/sstable` i nošenje identiteta kroz `engine/{flush,compact}.go` | SCN-001…006 | Dimi |
 
 Radi u paketima člana ili oblasti za koju radiš. Izmena tuđeg paketa ili zajedničkog interfejsa ide kao mali zaseban commit uz napomenu vlasniku. Ne refaktoriši tuđi kod usput.
 
@@ -495,13 +495,13 @@ Kad zadatak odgovara jednoj od ovih procedura, prati je korak po korak.
 | Neuspeh novog WAL segmenta pri rotaciji (§10.1) | `FAILED`; stari par ostaje uparen i merodavan za oporavak, u njega se ne dopisuje; pozivalac (mutacija ili ručni flush, §19.2 korak 1) dobija `500 STORAGE_IO`, mutacija bez `sequence`; budi se svako ko čeka | Paja, Boki |
 | Brave i životni vek čitalaca (§37) | Osnova §13.1: `GET`/`SCAN` drže read lock `engineLock` od preuzimanja pogleda do kraja čitanja, bez kopije i brojanja referenci (CLAUDE.md §7) | Boki, Dimi |
 | Go umesto Java osnove (PI §13, PI §14.2) | Go 1.26.5 i Go ekvivalenti alata iz §8.1 i §13.1 uz iste garancije; spisak u `DESIGN.md` („Odstupanja od preporuka“) | svi |
-| Skladište Raft dnevnika (CP2 §40.2) | HashiCorp Raft v1.7.3 + `raft-boltdb/v2` samo na `meta-*` i samo za metapodatke (PI §8.2, §14.1); tačne verzije u `go.mod` sa prvim kodom | oblast A |
-| Pratilac metapodataka (CP2 §10.1) | Otvoreno: prosleđivanje lideru ili `307 NOT_METADATA_LEADER`; izbor u `DESIGN.md` | oblast A |
-| Standalone kompatibilnost CP1 formata (CP2 §2, §12.1) | Predlog: standalone piše CP1 WAL i SSTable zapise bajt-za-bajt kao do sada; nova verzija zapisa sa identitetom replikacije samo kad identitet postoji; reader prihvata obe (`FORMAT.md`) | oblast C (WAL), oblast E (SSTable) |
-| Pamćenje identiteta operacije u mehanizmu kroz flush i compaction (CP2 §12.2, §12.3, §40.2) | Otvoreno; odluka u `DESIGN.md` pre `applyCommitted` | oblast C |
-| Grupisanje podskeniranja po primarnoj (CP2 §25.1 korak 4, §40.2) | Polazna vrednost: jedan RPC po particiji (16 logičkih i 16 transportnih) | oblast E |
-| Konstante ponavljanja i razmaka konvergencije (CP2 §22, §40.2) | Otvoreno; upisati u `DESIGN.md` | oblast D |
-| Lokalno čitanje posle otkaza puta upisa particije; spremnost čvora kad jedna particija otkaže (CP2 §40.2) | Polazna vrednost: particija `FAILED` ne služi ni čitanja; čvor prijavljuje nespremnost i ne sakriva particiju (CP2 §30.1) | oblast A, oblast D |
+| Skladište Raft dnevnika (CP2 §40.2) | HashiCorp Raft v1.7.3 + `raft-boltdb/v2` samo na `meta-*` i samo za metapodatke (PI §8.2, §14.1); tačne verzije u `go.mod` sa prvim kodom | Mita (oblast A) |
+| Pratilac metapodataka (CP2 §10.1) | Otvoreno: prosleđivanje lideru ili `307 NOT_METADATA_LEADER`; izbor u `DESIGN.md` | Mita (oblast A) |
+| Standalone kompatibilnost CP1 formata (CP2 §2, §12.1) | Predlog: standalone piše CP1 WAL i SSTable zapise bajt-za-bajt kao do sada; nova verzija zapisa sa identitetom replikacije samo kad identitet postoji; reader prihvata obe (`FORMAT.md`) | Paja (WAL), Dimi (SSTable) |
+| Pamćenje identiteta operacije u mehanizmu kroz flush i compaction (CP2 §12.2, §12.3, §40.2) | Otvoreno; odluka u `DESIGN.md` pre `applyCommitted` | Paja (oblast C) |
+| Grupisanje podskeniranja po primarnoj (CP2 §25.1 korak 4, §40.2) | Polazna vrednost: jedan RPC po particiji (16 logičkih i 16 transportnih) | Dimi (oblast E) |
+| Konstante ponavljanja i razmaka konvergencije (CP2 §22, §40.2) | Otvoreno; upisati u `DESIGN.md` | Boki (oblast D) |
+| Lokalno čitanje posle otkaza puta upisa particije; spremnost čvora kad jedna particija otkaže (CP2 §40.2) | Polazna vrednost: particija `FAILED` ne služi ni čitanja; čvor prijavljuje nespremnost i ne sakriva particiju (CP2 §30.1) | Mita, Boki (oblasti A, D) |
 
 Svaka odluka o ponašanju ili formatu iz tabele, i polazna, upisuje se u `DESIGN.md` (formatska u `FORMAT.md`); promena ide u taj fajl i u tabelu u istom commit-u.
 
@@ -513,5 +513,5 @@ Pitanja za asistenta (dok nema odgovora, važi pretpostavka u zagradi):
 
 CP2 (dok nema odgovora, važi pretpostavka u zagradi):
 
-5. Koji su tačni „kanonski bajtovi konfiguracije dostavljene za predmet“ za `configurationDigest` (CP2 §9.1, §9.3 korak 1)? (Pretpostavka: tim definiše kanonsko kodiranje bootstrap komande nezavisno od jezika i upisuje ga u `FORMAT.md`; oblast A.)
-6. Kako `student-tests` pravi svež izolovan Compose projekat po scenariju (CP2 §31.2) kad ne sme da montira Docker socket (CLAUDE.md §10-K10)? (Pretpostavka: `dbctl` na domaćinu pravi projekat po scenariju i pokreće `student-tests` u njegovoj mreži; oblast B.)
+5. Koji su tačni „kanonski bajtovi konfiguracije dostavljene za predmet“ za `configurationDigest` (CP2 §9.1, §9.3 korak 1)? (Pretpostavka: tim definiše kanonsko kodiranje bootstrap komande nezavisno od jezika i upisuje ga u `FORMAT.md`; Mita.)
+6. Kako `student-tests` pravi svež izolovan Compose projekat po scenariju (CP2 §31.2) kad ne sme da montira Docker socket (CLAUDE.md §10-K10)? (Pretpostavka: `dbctl` na domaćinu pravi projekat po scenariju i pokreće `student-tests` u njegovoj mreži; Fića.)

@@ -1,6 +1,6 @@
 # Oblast A — upravljački sloj (Raft metapodaci) i raspored čvora
 
-**Vlasnik:** dogovor tima (još nije dodeljen).
+**Vlasnik:** Mita.
 **Poseduje:** `internal/partition`, `internal/metadata`, `internal/metaserver`, `internal/metaclient`, `internal/node`, podkomande `dlsm meta`, `inspect metadata`, `inspect routing`, održavanje po particiji (`POST /admin/v1/storage/{flush,compact}?partitionId=`).
 **Testovi:** `CP2-META-001` do `CP2-META-004`, `CP2-RTE-001`, `CP2-RTE-006`.
 **Procena:** 49–58 sati uz agenta (zbir tabele ispod; procena, ne merenje).

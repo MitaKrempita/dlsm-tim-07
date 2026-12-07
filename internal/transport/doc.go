@@ -8,5 +8,5 @@
 // Pravila deluju na stvarne poruke; nikad ne postavljaju očekivano stanje
 // baze.
 //
-// Vlasnik: CP2 oblast B; dodela članova čeka dogovor tima.
+// Vlasnik: Fića (CP2 oblast B).
 package transport

@@ -1,6 +1,6 @@
 # CP2 — podela rada po oblastima
 
-**Status raspodele:** oblasti su definisane, članovi još nisu dodeljeni (dogovor tima). Kad se tim dogovori, ime vlasnika upisuje se u zaglavlje dokumenta oblasti i u tabelu u `CLAUDE.md` §4, u istom commit-u.
+**Raspodela:** svako uzima oblast najbližu svom CP1 delu: A Mita, B Fića, C Paja, D Boki, E Dimi. Promena vlasnika ide u zaglavlje dokumenta oblasti i u tabelu u `CLAUDE.md` §4, u istom commit-u.
 
 CP1 je završen i ocenjen (predaja: `reports/checkpoint-1-12345.json`, tag `cp1`). CP1 dokumenti u `docs/tim/<ime>.md` ostaju kao materijal za odbranu i za ispravke CP1 koda; vlasništvo CP1 paketa iz `CLAUDE.md` §4 i dalje važi za ispravke tog koda.
 
@@ -8,13 +8,13 @@ CP1 je završen i ocenjen (predaja: `reports/checkpoint-1-12345.json`, tag `cp1`
 
 ## Oblasti
 
-| Oblast | Tema | Dokument | Testovi | Procena |
-|---|---|---|---|---:|
-| **A** | Upravljački sloj (Raft metapodaci) i raspored čvora | [oblast-a-upravljacki-sloj.md](oblast-a-upravljacki-sloj.md) | META-001…004, RTE-001, RTE-006 | 49–58 h |
-| **B** | Usmeravanje, transport i platforma | [oblast-b-usmeravanje-platforma.md](oblast-b-usmeravanje-platforma.md) | RTE-002…005, OBS-001, MDL-002 | 54–66 h |
-| **C** | Trajno stanje protokola: replikacioni dnevnik, identitet u CP1 WAL-u, `applyCommitted`, handleri pomoćne replike | [oblast-c-trajno-stanje-protokola.md](oblast-c-trajno-stanje-protokola.md) | REP-005, REP-006, REP-009, REP-010, OBS-002 | 54–64 h |
-| **D** | Protokol primarne replike i konkurentnost | [oblast-d-primarna-replika.md](oblast-d-primarna-replika.md) | REP-001…004, REP-007, REP-008, MDL-001 | 50–58 h |
-| **E** | Čitanja sa primarne replike i distribuirani scan | [oblast-e-citanja-scan.md](oblast-e-citanja-scan.md) | SCN-001…006 | 41–50 h |
+| Oblast | Vlasnik | Tema | Dokument | Testovi | Procena |
+|---|---|---|---|---|---:|
+| **A** | Mita | Upravljački sloj (Raft metapodaci) i raspored čvora | [oblast-a-upravljacki-sloj.md](oblast-a-upravljacki-sloj.md) | META-001…004, RTE-001, RTE-006 | 49–58 h |
+| **B** | Fića | Usmeravanje, transport i platforma | [oblast-b-usmeravanje-platforma.md](oblast-b-usmeravanje-platforma.md) | RTE-002…005, OBS-001, MDL-002 | 54–66 h |
+| **C** | Paja | Trajno stanje protokola: replikacioni dnevnik, identitet u CP1 WAL-u, `applyCommitted`, handleri pomoćne replike | [oblast-c-trajno-stanje-protokola.md](oblast-c-trajno-stanje-protokola.md) | REP-005, REP-006, REP-009, REP-010, OBS-002 | 54–64 h |
+| **D** | Boki | Protokol primarne replike i konkurentnost | [oblast-d-primarna-replika.md](oblast-d-primarna-replika.md) | REP-001…004, REP-007, REP-008, MDL-001 | 50–58 h |
+| **E** | Dimi | Čitanja sa primarne replike i distribuirani scan | [oblast-e-citanja-scan.md](oblast-e-citanja-scan.md) | SCN-001…006 | 41–50 h |
 
 Ukupno 30 testova (CP2 §32). Procene su procene, ne merenje. Oblast E je najlakša: ako tim želi ravnomerniju podelu, E može da preuzme `CP2-OBS-001` ili deo harness-a od B.
 

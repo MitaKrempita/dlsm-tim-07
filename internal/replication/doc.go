@@ -7,6 +7,6 @@
 // (CP2 §13 koraci 5-9) i radna stanja particije (CP2 §30.1).
 //
 // Fajlovi imaju vlasnike po oblasti, kao internal/engine u CP1:
-// primary, state, barrier, convergence -> oblast D;
-// backup, recover -> oblast C. Dodela članova čeka dogovor tima.
+// primary, state, barrier, convergence -> Boki (oblast D);
+// backup, recover -> Paja (oblast C).
 package replication

@@ -1,6 +1,6 @@
 # Oblast D — protokol primarne replike i konkurentnost
 
-**Vlasnik:** dogovor tima (još nije dodeljen).
+**Vlasnik:** Boki.
 **Poseduje:** `internal/replication/{primary,state,barrier,convergence}.go`, `test/model/cluster`, podaci za `GET /admin/v1/replication/status[/{p}]`, glavni autor `PROTOCOL.md`.
 **Testovi:** `CP2-REP-001`, `CP2-REP-002`, `CP2-REP-003`, `CP2-REP-004`, `CP2-REP-007`, `CP2-REP-008`, `CP2-MDL-001`.
 **Procena:** 50–58 sati uz agenta (procena, ne merenje).

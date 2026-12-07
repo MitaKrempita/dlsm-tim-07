@@ -6,5 +6,5 @@
 // Formula rasporeda nikad ne određuje nadležnost u radu: to radi potvrđena
 // mapa metapodataka (CP2 §10, D2).
 //
-// Vlasnik: CP2 oblast A; dodela članova čeka dogovor tima.
+// Vlasnik: Mita (CP2 oblast A).
 package partition

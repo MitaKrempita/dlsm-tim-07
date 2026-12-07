@@ -5,5 +5,5 @@
 // pokretanja iz CP2 §13, otkrivanje UNASSIGNED_PARTITION_DATA i spremnost
 // čvora koja nikad ne sakriva particiju u otkazu ili oporavku (CP2 §30.1).
 //
-// Vlasnik: CP2 oblast A; dodela članova čeka dogovor tima.
+// Vlasnik: Mita (CP2 oblast A).
 package node

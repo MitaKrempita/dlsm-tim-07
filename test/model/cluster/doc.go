@@ -8,5 +8,5 @@
 // spajanja ni spajanja skeniranja (internal/...); dozvoljena je samo
 // zajednička Base64 pomoćna funkcija, kao u CP1 (CLAUDE.md §0 pravilo 9).
 //
-// Vlasnik: CP2 oblast D; dodela članova čeka dogovor tima.
+// Vlasnik: Boki (CP2 oblast D).
 package cluster

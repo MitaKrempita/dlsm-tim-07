@@ -5,5 +5,5 @@
 // roka zahteva. Kad metapodaci nisu dostupni, nikad ne pravi zamensku mapu
 // iz formule rasporeda.
 //
-// Vlasnik: CP2 oblast A; dodela članova čeka dogovor tima.
+// Vlasnik: Mita (CP2 oblast A).
 package metaclient
