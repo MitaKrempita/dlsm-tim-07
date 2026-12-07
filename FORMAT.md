@@ -341,6 +341,39 @@ Objava (samo pri prvoj inicijalizaciji, §14.2 korak 2): `lsm/tmp/node.json.tmp`
 
 ## Kanonski digest mutacije
 
+Kod: `internal/protocol` (`CanonicalMutation`, `MutationDigest`, `ParseDigest`). Ulaz za SHA-256 iz CP2 §14.2; svi celi brojevi big-endian, bez razmaka i dopune:
+
+| Polje | Veličina | Vrednost |
+|---|---|---|
+| `formatVersion` | 1 B | `0x01` (verzija digest-a; ne menja se sa verzijom formata na disku) |
+| `partitionId` | 4 B | 0..15 |
+| `epoch` | 8 B | > 0 |
+| `partitionSequence` | 8 B | > 0 |
+| `kind` | 1 B | 1 = PUT, 2 = DELETE (isti brojevi kao `record.Kind` i WAL) |
+| `keyLength` | 4 B | 1..128 |
+| `keyBytes` | `keyLength` | ASCII `[A-Za-z0-9._~-]` |
+| `valueLength` | 4 B | PUT 0..262144; DELETE tačno 0 |
+| `valueBytes` | `valueLength` | dekodirani bajtovi vrednosti |
+
+Neispravan ulaz (epoha ili redni broj 0, particija ≥ 16, nepoznata vrsta, neispravan ključ, prevelika vrednost, DELETE sa vrednošću) nema digest: `CanonicalMutation` vraća grešku. `requestId`, `messageId`, čvorovi, revizija metapodataka, vreme i JSON oblik nisu deo ulaza.
+
+Prikaz: u JSON-u 64 hex znaka malim slovima (`ParseDigest` odbija velika slova i drugu dužinu), u binarnim zapisima 32 B.
+
+**Primer** `PUT(alpha, "A")` kao `p13-e1-s42` (36 B):
+
+```text
+01                 formatVersion
+0000000d           partitionId = 13
+0000000000000001   epoch = 1
+000000000000002a   partitionSequence = 42
+01                 kind = PUT
+00000005 616c706861  keyLength = 5, "alpha"
+00000001 41        valueLength = 1, "A"
+SHA-256 = 10b8cb3d1a6475088e33e8763c158ceab93f1d9f2961da354c7b936b8c830c7d
+```
+
+`DELETE(alpha)` kao `p13-e1-s43` → `69d0bcdd4ff0f262c708ff0976aabbeae43a7e0e8cc23359ec6eb9e4f54c0f5d`; prazan `PUT(alpha, "")` kao `p13-e1-s43` → `1eac9db62816cb75b21f975ea1f3bd5497538996d235cff70ab0de17eed02e21` (isti identitet, različita vrsta, različit digest). Vrednosti su izračunate nezavisno (Python `hashlib`) i proverava ih `internal/protocol/digest_test.go`.
+
 ## Identitet operacije u CP1 WAL zapisu
 
 ## Identitet operacije u SSTable zapisu

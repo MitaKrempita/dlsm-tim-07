@@ -4,7 +4,8 @@
 // (partitionId, epoch, partitionSequence) sa tekstualnim oblikom
 // p<p>-e<e>-s<s> (CP2 §14.1) i kanonski digest mutacije (CP2 §14.2).
 //
-// Paket je list: uvozi samo standardnu biblioteku, pa od njega mogu da zavise
+// Paket je skoro list: uvozi samo standardnu biblioteku i internal/record
+// (vrsta zapisa, pravilo ključa, granice), pa od njega mogu da zavise
 // mehanizam, replikacioni dnevnik, ruter i izvršavač testova. Referentni
 // model (test/model/...) ga ne sme uvoziti (CP2 §31.3).
 //
