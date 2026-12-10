@@ -9,7 +9,7 @@ Svaki format iz ovog fajla nosi eksplicitnu verziju (§15). Writer piše samo po
 | Fajl | Polje | Podržano |
 |---|---|---|
 | WAL segment | u16 na offsetu 8 zaglavlja | 1 |
-| WAL zapis | u16 na offsetu 8 okvira | 1 |
+| WAL zapis | u16 na offsetu 8 okvira | 1 (standalone), 2 (mehanizam replike, CP2; „Identitet operacije u CP1 WAL zapisu“) |
 | `MANIFEST.json` | `formatVersion` | 1 |
 | `node.json` | `formatVersion` | 1 |
 | SSTable | u16 na offsetu 8 zaglavlja i u16 na offsetu 0 footer-a | 1 |
@@ -97,7 +97,7 @@ Redosled između segmenata proverava oporavak. Segmenti se čitaju rastuće po `
 
 Kategorija mora biti stabilna i mašinski čitljiva (§27, WAL-003): CORRUPT je nosi uz offset, `inspect wal` je ispisuje, a oporavak je prenosi u `lastFatalError` i log. U kodu (`internal/wal`): konstante `CategoryWALFrame`, `CategoryWALLengthGuard`, `CategoryChecksum`, `CategoryWALSequenceOrder` (iste vrednosti kao u `internal/engine/errors.go`); svaka provera sama imenuje svoju kategoriju, pa izmena teksta razloga ne menja kategoriju. `ScanResult` nosi `Category` i `Reason` za CORRUPT, a `*CorruptionError` nosi `WalSegmentID`, `Offset`, `Reason` i metodu `Category()`, koju mehanizam nalazi preko `errors.As`. Oporavak za proveru redosleda između segmenata pravi grešku sa `wal.NewCorruption(walSegmentId, 24, wal.CategoryWALSequenceOrder, razlog)`. Tekst greške imenuje segment po ID-ju, nikad po putanji. `WAL_FRAME`, `WAL_LENGTH_GUARD` i `CHECKSUM` su imena iz WAL-003; `WAL_SEQUENCE_ORDER` (WAL-007) je ime tima, polazna vrednost do saglasnosti Bokija, Paje, Dimija i Mite (`CLAUDE.md` §10-G13).
 
-**Verzije** (vidi „Verzije formata“). Writer piše verziju fajla 1 i verziju zapisa 1; druga vrednost je CORRUPT (razlog `unsupported segment format version` ili `unsupported record version`), a okvir se ne preskače. Verzija fajla se proverava tek posle CRC-a zaglavlja. Granice 31..262302 i `totalFrameLength = 30 + k + v` važe za verziju zapisa 1, a čitač ih proverava pre verzije (korak 4, pa unutrašnje dužine u koraku 6). Nova polja, i buduća polja replikacije, ulaze samo kroz novu verziju zapisa ili fajla; verzija 1 se ne menja.
+**Verzije** (vidi „Verzije formata“). Writer piše verziju fajla 1 i verziju zapisa 1; druga vrednost je CORRUPT (razlog `unsupported segment format version` ili `unsupported record version`), a okvir se ne preskače. Verzija fajla se proverava tek posle CRC-a zaglavlja. Granice 31..262302 i `totalFrameLength = 30 + k + v` važe za verziju zapisa 1, a čitač ih proverava pre verzije (korak 4, pa unutrašnje dužine u koraku 6). Nova polja ulaze samo kroz novu verziju zapisa ili fajla; verzija 1 se ne menja. Identitet replikacije je verzija zapisa 2, samo u mehanizmu replike („Identitet operacije u CP1 WAL zapisu“).
 
 ## SSTable
 
@@ -375,6 +375,54 @@ SHA-256 = 10b8cb3d1a6475088e33e8763c158ceab93f1d9f2961da354c7b936b8c830c7d
 `DELETE(alpha)` kao `p13-e1-s43` → `69d0bcdd4ff0f262c708ff0976aabbeae43a7e0e8cc23359ec6eb9e4f54c0f5d`; prazan `PUT(alpha, "")` kao `p13-e1-s43` → `1eac9db62816cb75b21f975ea1f3bd5497538996d235cff70ab0de17eed02e21` (isti identitet, različita vrsta, različit digest). Vrednosti su izračunate nezavisno (Python `hashlib`) i proverava ih `internal/protocol/digest_test.go`.
 
 ## Identitet operacije u CP1 WAL zapisu
+
+Vlasnik: Paja (oblast C). Kod: `internal/wal` (`format.go`, `frame.go`, `scan.go`). Ispunjava CP2 §12.1 i §2: prva stvarna primena replicirane operacije nosi `partitionId`, `partitionEpoch`, `partitionSequence` i `operationDigest` u svom WAL zapisu.
+
+**Pravilo kompatibilnosti.** Verzija zapisa 2 je nova verzija, a verzija 1 se ne menja (odeljak „Verzije formata“). Svaki mehanizam čita i piše tačno jednu verziju, prema profilu (`engine.Config.Replica`):
+
+| Profil | Piše | Čita | Druga verzija u segmentu |
+|---|---|---|---|
+| standalone (CP1) | verzija 1, bajt-za-bajt kao u CP1 | samo verzija 1, granice dužine 31..262302 | CORRUPT |
+| mehanizam replike (`partitions/p-NN/engine/`) | verzija 2 | samo verzija 2, granice dužine 83..262354 | CORRUPT |
+
+Standalone zato čita i klasifikuje svaki segment tačno kao u CP1, sa istim kategorijama (CP2 §12.1: standalone zapisi smeju da izostave nova polja). Migracije između profila nema: mehanizam replike nastaje prazan u `partitions/p-NN/engine/` (CP2 §11), a standalone volumen se ne pokreće uz klaster (CP2 §3). Zaglavlje segmenta (`LSMWAL01`, verzija fajla 1) je isto u oba profila.
+
+**Okvir zapisa, verzija 2 (83..262354 B).** Identitet stoji odmah iza `mutationSequence`; ostalo je kao u verziji 1, pomereno za 52 bajta.
+
+| Offset | Veličina | Polje | Validacija |
+|---:|---:|---|---|
+| 0 | 4 | totalFrameLength (u32) = 82 + k + v | 83..262354 |
+| 4 | 4 | totalFrameLength XOR 0xFFFFFFFF | mora se slagati |
+| 8 | 2 | verzija zapisa (u16) = 2 | druga vrednost → CORRUPT |
+| 10 | 1 | vrsta: 1 = PUT, 2 = DELETE | druga vrednost → CORRUPT |
+| 11 | 1 | rezervisano = 0 | različito od 0 → CORRUPT |
+| 12 | 8 | mutationSequence (u64), lokalni redni broj mehanizma | 1..2^63−1, strogo rastući |
+| 20 | 4 | partitionId (u32) | 0..15 |
+| 24 | 8 | partitionEpoch (u64) | > 0 |
+| 32 | 8 | partitionSequence (u64) | > 0 |
+| 40 | 32 | operationDigest (SHA-256, „Kanonski digest mutacije“) | bilo koja vrednost; proverava ga protokol, ne WAL |
+| 72 | 2 | k (u16) | 1..128 |
+| 74 | 4 | v (u32) | 0..262144; DELETE tačno 0 |
+| 78 | k | ključ | `[A-Za-z0-9._~-]` |
+| 78+k | v | vrednost | prazan PUT ima v = 0 |
+| 78+k+v | 4 | CRC32C bajtova 8..77+k+v | neslaganje → CORRUPT |
+
+`mutationSequence` i `partitionSequence` su različiti prostori i nikad se ne porede (CP2 §12.1, `CLAUDE.md` §2). Redosled provera i kategorije su isti kao za verziju 1 („Redosled provera pri čitanju i klasifikacija“): u koraku 4 važe granice verzije koju mehanizam čita, a u koraku 6 posle opsega `sequence` dolaze `partitionId` (`partitionId out of range`), epoha (`partition epoch is zero`) i `partitionSequence` (`partition sequence is zero`), sve `WAL_FRAME`. Pravila nepotpunog kraja i odsecanja su ista. Okvir verzije 2 u standalone segmentu obično pada na unutrašnjim dužinama (`WAL_FRAME`), a okvir verzije 1 u segmentu replike na granici dužine (`WAL_LENGTH_GUARD`) ili na unutrašnjim dužinama; oba su CORRUPT i nikad se ne preskaču (I7).
+
+Identitet ne učestvuje u izboru pobednika: pobeđuje najveći `mutationSequence` (I3, CP2 §12.3). `inspect wal --partition=<p>` čita `partitions/p-NN/engine/` i uz svaki zapis ispisuje objekat `replication` (`operationId`, `partitionId`, `epoch`, `partitionSequence`, `operationDigest`); izlaz bez `--partition` je nepromenjen.
+
+Primer, `PUT alpha = "A"`, `mutationSequence` = 117, operacija `p13-e1-s42` (isti digest kao u primerima replikacionog dnevnika), 88 B:
+
+```text
+00000058 ffffffa7 | 0002 01  00   0000000000000075 | 0000000d 0000000000000001 000000000000002a
+dužina   kompl.   | ver  PUT rez. sequence = 117   | p = 13   epoha = 1        partitionSequence = 42
+10b8cb3d1a6475088e33e8763c158ceab93f1d9f2961da354c7b936b8c830c7d
+operationDigest
+0005 00000001 | 616c706861 | 41 | 86dace68
+k=5  v=1      | alpha      | A  | CRC32C(bajtovi 8..83)
+```
+
+Bajtovi su izračunati nezavisno (Python, ručni CRC32C proveren na `"123456789"`) i zakucani testom `TestReplicatedFrameExample`.
 
 ## Identitet operacije u SSTable zapisu
 

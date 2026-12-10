@@ -36,9 +36,16 @@ const (
 
 // Frame layout limits (spec §16.3.1, FORMAT.md "Okvir zapisa").
 const (
+	// RecordVersion is the CP1 record, the only one a standalone engine
+	// writes or reads.
 	RecordVersion = 1
-	MaxKeyLen     = 128
-	MaxValueLen   = 262144
+	// RecordVersionReplicated is the record with the replication identity
+	// (CP2 §12.1, FORMAT.md "Identitet operacije u CP1 WAL zapisu"), the
+	// only one a replica engine writes or reads.
+	RecordVersionReplicated = 2
+
+	MaxKeyLen   = 128
+	MaxValueLen = 262144
 
 	// lengthPrefixSize is the protected length header: totalFrameLength
 	// followed by its bitwise complement. A reader checks these 8 bytes
@@ -55,6 +62,21 @@ const (
 
 	MinFrameLen = frameFixedSize + 1                       // 31: key has at least one byte
 	MaxFrameLen = frameFixedSize + MaxKeyLen + MaxValueLen // 262302
+
+	// identitySize is the replication identity of a version 2 record:
+	// partitionId u32, epoch u64, partitionSequence u64, digest 32 B. It
+	// sits right after mutationSequence, so key and value move by 52.
+	identitySize       = 4 + 8 + 8 + 32
+	identityOffset     = 20
+	frameFixedSizeRepl = frameFixedSize + identitySize // 82
+
+	MinFrameLenReplicated = frameFixedSizeRepl + 1                       // 83
+	MaxFrameLenReplicated = frameFixedSizeRepl + MaxKeyLen + MaxValueLen // 262354
+
+	// partitionCount bounds partitionId in a version 2 record (PI §16.1,
+	// CP2 §40.1). It mirrors protocol.PartitionCount; wal does not import
+	// the protocol package.
+	partitionCount = 16
 )
 
 var castagnoli = crc32.MakeTable(crc32.Castagnoli)
@@ -77,7 +99,8 @@ const (
 	// 24 bytes.
 	CategoryWALFrame = "WAL_FRAME"
 	// CategoryWALLengthGuard: the protected length failed its complement
-	// or is outside 31..262302.
+	// or is outside the bounds of the expected record version (31..262302
+	// for version 1, 83..262354 for version 2).
 	CategoryWALLengthGuard = "WAL_LENGTH_GUARD"
 	// CategoryChecksum: the CRC32C of a segment header or a frame failed.
 	CategoryChecksum = "CHECKSUM"

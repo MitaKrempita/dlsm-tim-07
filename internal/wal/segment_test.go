@@ -122,7 +122,7 @@ func TestCreateSegment(t *testing.T) {
 		t.Fatalf("tmp/ not empty: %v", left)
 	}
 
-	frame, _ := EncodeFrame(Frame{KindPut, 1, []byte("k"), []byte("v")})
+	frame, _ := EncodeFrame(Frame{KindPut, 1, []byte("k"), []byte("v"), nil})
 	if _, err := f.Write(frame); err != nil {
 		t.Fatal(err)
 	}

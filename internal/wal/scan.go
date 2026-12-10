@@ -93,6 +93,21 @@ var errNotSegmentName = errors.New("wal: not a segment file name")
 // The returned error is reserved for I/O failures, a bad file name and
 // errors from fn; corruption is reported in ScanResult, not as an error.
 func ScanSegment(path string, fn func(Frame) error) (ScanResult, error) {
+	return ScanSegmentVersion(path, RecordVersion, fn)
+}
+
+var errUnsupportedRecordVersion = errors.New("wal: unsupported record version requested")
+
+// ScanSegmentVersion is ScanSegment for an engine whose records have the
+// given version: RecordVersion for a standalone engine,
+// RecordVersionReplicated for a replica engine (FORMAT.md "Identitet
+// operacije u CP1 WAL zapisu"). A frame of any other version is CORRUPT,
+// so a standalone volume is read exactly as in CP1.
+func ScanSegmentVersion(path string, recordVersion uint16, fn func(Frame) error) (ScanResult, error) {
+	l, ok := layoutFor(recordVersion)
+	if !ok {
+		return ScanResult{}, errUnsupportedRecordVersion
+	}
 	walSegmentID, ok := ParseSegmentFileName(filepath.Base(path))
 	if !ok {
 		return ScanResult{}, errNotSegmentName
@@ -107,10 +122,10 @@ func ScanSegment(path string, fn func(Frame) error) (ScanResult, error) {
 	if err != nil {
 		return ScanResult{}, err
 	}
-	return scan(f, st.Size(), walSegmentID, fn)
+	return scan(f, st.Size(), walSegmentID, l, fn)
 }
 
-func scan(r io.ReaderAt, size int64, walSegmentID int64, fn func(Frame) error) (ScanResult, error) {
+func scan(r io.ReaderAt, size int64, walSegmentID int64, l layout, fn func(Frame) error) (ScanResult, error) {
 	res := ScanResult{WalSegmentID: walSegmentID, FileSize: size}
 
 	// A final segment only exists after its full header was synced and
@@ -144,7 +159,7 @@ func scan(r io.ReaderAt, size int64, walSegmentID int64, fn func(Frame) error) (
 		if err := readFullAt(r, prefix[:], off); err != nil {
 			return res, err
 		}
-		total, d := checkLengthPrefix(prefix[:])
+		total, d := checkLengthPrefix(prefix[:], l)
 		if d != (defect{}) {
 			// Corrupt even when this is the last frame in the file.
 			return res.corrupt(d), nil
@@ -155,12 +170,12 @@ func scan(r io.ReaderAt, size int64, walSegmentID int64, fn func(Frame) error) (
 			res.Status = StatusTornTail
 			return res, nil
 		}
-		// total is at most MaxFrameLen here, so the allocation is bounded.
+		// total is at most l.maxLen here, so the allocation is bounded.
 		buf := make([]byte, total)
 		if err := readFullAt(r, buf, off); err != nil {
 			return res, err
 		}
-		frame, d := decodeFrame(buf)
+		frame, d := decodeFrame(buf, l)
 		if d != (defect{}) {
 			// A complete frame that fails any check, including the CRC
 			// right before EOF, is corruption, never a torn tail.

@@ -1,9 +1,13 @@
 // Owner: Paja.
 //
 // inspect_wal.go is "dlsm inspect wal" (spec §25). It classifies every
-// segment in lsm/wal/ with the same scanner recovery uses (wal.ScanSegment)
-// and prints one JSON object: segments by numeric ID, records by file
-// offset. It only reads: no LOCK, no truncation of a torn tail, no removal
+// segment in lsm/wal/ with the same scanner recovery uses
+// (wal.ScanSegmentVersion) and prints one JSON object: segments by numeric
+// ID, records by file offset. Without --partition it reads the standalone
+// engine (<data-dir>/lsm, record version 1); with --partition=N the engine
+// of that replica on a cluster volume (<data-dir>/partitions/p-NN/engine/lsm,
+// record version 2), and every record also shows its replication identity
+// (CP2 §12.1, CLAUDE.md §5). It only reads: no LOCK, no truncation of a torn tail, no removal
 // of temporary files (spec §25, CLAUDE.md §10-L8). Paths in the output are
 // relative to lsm/, never absolute (CLAUDE.md §10-A15).
 //
@@ -16,6 +20,7 @@ package main
 
 import (
 	"cmp"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -24,6 +29,7 @@ import (
 	"path/filepath"
 	"slices"
 
+	"dlsm/internal/protocol"
 	"dlsm/internal/wal"
 )
 
@@ -40,8 +46,15 @@ const (
 )
 
 // walFrameFixedSize is every frame byte except key and value:
-// totalFrameLength = 30 + k + v (FORMAT.md, "Okvir zapisa").
-const walFrameFixedSize = wal.MinFrameLen - 1
+// totalFrameLength = 30 + k + v for record version 1 (FORMAT.md, "Okvir
+// zapisa") and 82 + k + v for version 2 (FORMAT.md, "Identitet operacije u
+// CP1 WAL zapisu").
+func walFrameFixedSize(recordVersion uint16) int64 {
+	if recordVersion == wal.RecordVersionReplicated {
+		return wal.MinFrameLenReplicated - 1
+	}
+	return wal.MinFrameLen - 1
+}
 
 type walInspection struct {
 	Format            string              `json:"format"`
@@ -91,10 +104,26 @@ type walRecordInspect struct {
 	Tombstone        bool   `json:"tombstone"`
 	Key              string `json:"key"` // ASCII, validated by the decoder
 	ValueLength      int    `json:"valueLength"`
+	// Replication is the identity of a version 2 record; absent for
+	// version 1, so standalone output is unchanged.
+	Replication *walReplicationInspect `json:"replication,omitempty"`
+}
+
+type walReplicationInspect struct {
+	OperationID       string `json:"operationId"` // p<p>-e<e>-s<s>
+	PartitionID       uint32 `json:"partitionId"`
+	Epoch             uint64 `json:"epoch"`
+	PartitionSequence uint64 `json:"partitionSequence"`
+	OperationDigest   string `json:"operationDigest"` // 64 lowercase hex
 }
 
 func inspectWALSegments(req InspectRequest) int {
-	out, code, err := inspectWALDir(req.DataDir)
+	dataDir, recordVersion := req.DataDir, uint16(wal.RecordVersion)
+	if req.Partition >= 0 {
+		dataDir = filepath.Join(req.DataDir, "partitions", fmt.Sprintf("p-%02d", req.Partition), "engine")
+		recordVersion = wal.RecordVersionReplicated
+	}
+	out, code, err := inspectWALDir(dataDir, recordVersion)
 	if err != nil {
 		_ = json.NewEncoder(req.Stderr).Encode(struct {
 			Status  string `json:"status"`
@@ -117,11 +146,11 @@ func inspectWALSegments(req InspectRequest) int {
 
 // inspectWALDir builds the report. A non-nil error comes with the code
 // printed on stderr: NOT_FOUND for a missing lsm/wal/, STORAGE_IO otherwise.
-func inspectWALDir(dataDir string) (walInspection, string, error) {
+func inspectWALDir(dataDir string, recordVersion uint16) (walInspection, string, error) {
 	out := walInspection{
 		Format:            "LSMWAL01",
 		FormatVersion:     wal.FormatVersion,
-		RecordVersion:     wal.RecordVersion,
+		RecordVersion:     int(recordVersion),
 		Segments:          make([]walSegmentInspect, 0),
 		TemporaryFiles:    make([]string, 0),
 		UnrecognizedFiles: make([]string, 0),
@@ -164,7 +193,7 @@ func inspectWALDir(dataDir string) (walInspection, string, error) {
 	// cross-segment rule of FORMAT.md, which recovery also enforces.
 	var highest int64
 	for _, s := range segments {
-		seg, err := inspectWALSegment(filepath.Join(lsmDir, "wal", s.name), "wal/"+s.name)
+		seg, err := inspectWALSegment(filepath.Join(lsmDir, "wal", s.name), "wal/"+s.name, recordVersion)
 		if err != nil {
 			return out, "STORAGE_IO", err
 		}
@@ -186,12 +215,12 @@ func inspectWALDir(dataDir string) (walInspection, string, error) {
 	return out, "", nil
 }
 
-func inspectWALSegment(path, rel string) (walSegmentInspect, error) {
+func inspectWALSegment(path, rel string, recordVersion uint16) (walSegmentInspect, error) {
 	seg := walSegmentInspect{File: rel, Records: make([]walRecordInspect, 0)}
 	// Frames are contiguous and the scanner passes only valid ones in file
 	// order, so each offset is the previous one plus its frame length.
 	offset := int64(wal.HeaderSize)
-	res, err := wal.ScanSegment(path, func(f wal.Frame) error {
+	res, err := wal.ScanSegmentVersion(path, recordVersion, func(f wal.Frame) error {
 		r := walRecordInspect{
 			Offset:           offset,
 			MutationSequence: f.MutationSequence,
@@ -204,8 +233,17 @@ func inspectWALSegment(path, rel string) (walSegmentInspect, error) {
 		case wal.KindDelete:
 			r.Kind, r.Tombstone = "DELETE", true
 		}
+		if id := f.Replication; id != nil {
+			r.Replication = &walReplicationInspect{
+				OperationID:       protocol.OperationID{PartitionID: id.PartitionID, Epoch: id.Epoch, PartitionSequence: id.PartitionSequence}.String(),
+				PartitionID:       id.PartitionID,
+				Epoch:             id.Epoch,
+				PartitionSequence: id.PartitionSequence,
+				OperationDigest:   hex.EncodeToString(id.Digest[:]),
+			}
+		}
 		seg.Records = append(seg.Records, r)
-		offset += walFrameFixedSize + int64(len(f.Key)) + int64(len(f.Value))
+		offset += walFrameFixedSize(recordVersion) + int64(len(f.Key)) + int64(len(f.Value))
 		return nil
 	})
 	if err != nil {

@@ -6,6 +6,8 @@ import (
 	"encoding/hex"
 	"strings"
 	"testing"
+
+	"dlsm/internal/record"
 )
 
 func TestFrameRoundTrip(t *testing.T) {
@@ -16,11 +18,11 @@ func TestFrameRoundTrip(t *testing.T) {
 		f    Frame
 		size int
 	}{
-		{"smallest put", Frame{KindPut, 1, []byte("a"), []byte{}}, MinFrameLen},
-		{"empty put", Frame{KindPut, 7, []byte("key"), []byte{}}, 33},
-		{"delete", Frame{KindDelete, 8, []byte("key"), nil}, 33},
-		{"non-text value", Frame{KindPut, 9, []byte("b"), binaryValue}, 36},
-		{"largest frame", Frame{KindPut, 1<<63 - 1, maxKey, make([]byte, MaxValueLen)}, MaxFrameLen},
+		{"smallest put", Frame{KindPut, 1, []byte("a"), []byte{}, nil}, MinFrameLen},
+		{"empty put", Frame{KindPut, 7, []byte("key"), []byte{}, nil}, 33},
+		{"delete", Frame{KindDelete, 8, []byte("key"), nil, nil}, 33},
+		{"non-text value", Frame{KindPut, 9, []byte("b"), binaryValue, nil}, 36},
+		{"largest frame", Frame{KindPut, 1<<63 - 1, maxKey, make([]byte, MaxValueLen), nil}, MaxFrameLen},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -31,11 +33,11 @@ func TestFrameRoundTrip(t *testing.T) {
 			if len(b) != tc.size {
 				t.Fatalf("len = %d, want %d", len(b), tc.size)
 			}
-			total, d := checkLengthPrefix(b)
+			total, d := checkLengthPrefix(b, layoutV1)
 			if d != (defect{}) || int(total) != len(b) {
 				t.Fatalf("prefix: total=%d %+v", total, d)
 			}
-			got, d := decodeFrame(b)
+			got, d := decodeFrame(b, layoutV1)
 			if d != (defect{}) {
 				t.Fatalf("decode: %+v", d)
 			}
@@ -49,13 +51,16 @@ func TestFrameRoundTrip(t *testing.T) {
 
 func TestEncodeFrameRejectsInvalidInput(t *testing.T) {
 	bad := []Frame{
-		{KindPut, 0, []byte("a"), nil},                         // sequence 0
-		{KindPut, 1, nil, nil},                                 // empty key
-		{KindPut, 1, []byte(strings.Repeat("k", 129)), nil},    // key too long
-		{KindPut, 1, []byte("a/b"), nil},                       // bad key char
-		{KindPut, 1, []byte("a"), make([]byte, MaxValueLen+1)}, // value too long
-		{KindDelete, 1, []byte("a"), []byte{1}},                // DELETE with value
-		{Kind(3), 1, []byte("a"), nil},                         // unknown kind
+		{KindPut, 0, []byte("a"), nil, nil},                                                                  // sequence 0
+		{KindPut, 1, nil, nil, nil},                                                                          // empty key
+		{KindPut, 1, []byte(strings.Repeat("k", 129)), nil, nil},                                             // key too long
+		{KindPut, 1, []byte("a/b"), nil, nil},                                                                // bad key char
+		{KindPut, 1, []byte("a"), make([]byte, MaxValueLen+1), nil},                                          // value too long
+		{KindDelete, 1, []byte("a"), []byte{1}, nil},                                                         // DELETE with value
+		{Kind(3), 1, []byte("a"), nil, nil},                                                                  // unknown kind
+		{KindPut, 1, []byte("a"), nil, &record.Replication{PartitionID: 16, Epoch: 1, PartitionSequence: 1}}, // partition 16
+		{KindPut, 1, []byte("a"), nil, &record.Replication{PartitionID: 0, Epoch: 0, PartitionSequence: 1}},  // epoch 0
+		{KindPut, 1, []byte("a"), nil, &record.Replication{PartitionID: 0, Epoch: 1, PartitionSequence: 0}},  // partitionSequence 0
 	}
 	for i, f := range bad {
 		if _, err := EncodeFrame(f); err == nil {
@@ -70,7 +75,7 @@ func TestEncodeFrameRejectsInvalidInput(t *testing.T) {
 // complement → WAL_LENGTH_GUARD, (b) CRC → CHECKSUM, (a) a byte under the
 // CRC → WAL_FRAME if a field check fails first, otherwise CHECKSUM.
 func TestFrameFieldCorruption(t *testing.T) {
-	good, _ := EncodeFrame(Frame{KindPut, 5, []byte("ab"), []byte("xyz")}) // 35 bytes
+	good, _ := EncodeFrame(Frame{KindPut, 5, []byte("ab"), []byte("xyz"), nil}) // 35 bytes
 	cases := []struct {
 		field    string
 		offset   int
@@ -95,12 +100,12 @@ func TestFrameFieldCorruption(t *testing.T) {
 		t.Run(tc.field, func(t *testing.T) {
 			b := bytes.Clone(good)
 			b[tc.offset] ^= tc.mask
-			total, d := checkLengthPrefix(b)
+			total, d := checkLengthPrefix(b, layoutV1)
 			if d == (defect{}) {
 				if int(total) != len(b) {
 					t.Fatalf("length changed without detection")
 				}
-				_, d = decodeFrame(b)
+				_, d = decodeFrame(b, layoutV1)
 			}
 			if want := (defect{tc.category, tc.reason}); d != want {
 				t.Fatalf("%+v, want %+v", d, want)
@@ -114,8 +119,8 @@ func TestFrameFieldCorruption(t *testing.T) {
 // frame would decode or fail with another reason (spec §16.3.1). Each is
 // a field check, so the category is WAL_FRAME.
 func TestFrameRangeRules(t *testing.T) {
-	small := Frame{KindPut, 5, []byte("ab"), []byte("xyz")} // 35 bytes
-	maxValue := Frame{KindPut, 5, []byte("a"), make([]byte, MaxValueLen)}
+	small := Frame{KindPut, 5, []byte("ab"), []byte("xyz"), nil} // 35 bytes
+	maxValue := Frame{KindPut, 5, []byte("a"), make([]byte, MaxValueLen), nil}
 	cases := []struct {
 		name   string
 		base   Frame
@@ -158,12 +163,12 @@ func TestFrameRangeRules(t *testing.T) {
 			}
 			b = tc.edit(b)
 			resealFrame(b)
-			total, d := checkLengthPrefix(b)
+			total, d := checkLengthPrefix(b, layoutV1)
 			if d != (defect{}) || int(total) != len(b) {
 				t.Fatalf("prefix: total=%d %+v", total, d)
 			}
 			want := defect{CategoryWALFrame, tc.reason}
-			if _, d := decodeFrame(b); d != want {
+			if _, d := decodeFrame(b, layoutV1); d != want {
 				t.Fatalf("%+v, want %+v", d, want)
 			}
 		})
@@ -173,7 +178,7 @@ func TestFrameRangeRules(t *testing.T) {
 // TestFrameExample pins the bytes shown in FORMAT.md. The CRC was
 // checked against an independent CRC32C implementation.
 func TestFrameExample(t *testing.T) {
-	b, _ := EncodeFrame(Frame{KindPut, 1, []byte("a"), []byte("1")})
+	b, _ := EncodeFrame(Frame{KindPut, 1, []byte("a"), []byte("1"), nil})
 	const want = "00000020ffffffdf0001010000000000000000010001000000016131625d07cf"
 	if got := hex.EncodeToString(b); got != want {
 		t.Fatalf("frame hex = %s, want %s", got, want)

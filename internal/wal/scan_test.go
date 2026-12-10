@@ -28,16 +28,16 @@ func buildSegment(t *testing.T, walSegmentID int64, frames ...Frame) ([]byte, []
 
 func threeFrames(t *testing.T) ([]byte, []int64) {
 	return buildSegment(t, 1,
-		Frame{KindPut, 1, []byte("alpha"), []byte{0, 1, 2}},
-		Frame{KindDelete, 2, []byte("beta"), nil},
-		Frame{KindPut, 3, []byte("gamma"), []byte{}},
+		Frame{KindPut, 1, []byte("alpha"), []byte{0, 1, 2}, nil},
+		Frame{KindDelete, 2, []byte("beta"), nil, nil},
+		Frame{KindPut, 3, []byte("gamma"), []byte{}, nil},
 	)
 }
 
 func scanBytes(t *testing.T, b []byte, walSegmentID int64) (ScanResult, []Frame) {
 	t.Helper()
 	var got []Frame
-	res, err := scan(bytes.NewReader(b), int64(len(b)), walSegmentID, func(f Frame) error {
+	res, err := scan(bytes.NewReader(b), int64(len(b)), walSegmentID, layoutV1, func(f Frame) error {
 		got = append(got, f)
 		return nil
 	})
@@ -151,8 +151,8 @@ func TestScanCorruptMiddleFrameStopsScan(t *testing.T) {
 
 func TestScanSequenceMustIncrease(t *testing.T) {
 	seg, starts := buildSegment(t, 1,
-		Frame{KindPut, 5, []byte("a"), nil},
-		Frame{KindPut, 5, []byte("b"), nil},
+		Frame{KindPut, 5, []byte("a"), nil, nil},
+		Frame{KindPut, 5, []byte("b"), nil, nil},
 	)
 	res, _ := scanBytes(t, seg, 1)
 	if res.Status != StatusCorrupt || res.ValidEnd != starts[1] || res.Category != CategoryWALSequenceOrder ||
@@ -238,7 +238,7 @@ func TestScanCallbackErrorStopsScan(t *testing.T) {
 	seg, _ := threeFrames(t)
 	stop := errors.New("stop")
 	calls := 0
-	_, err := scan(bytes.NewReader(seg), int64(len(seg)), 1, func(Frame) error {
+	_, err := scan(bytes.NewReader(seg), int64(len(seg)), 1, layoutV1, func(Frame) error {
 		calls++
 		return stop
 	})

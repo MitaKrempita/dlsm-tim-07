@@ -142,10 +142,10 @@ func arm(t *testing.T, r *failpoint.Registry, token, body string) {
 }
 
 var (
-	putAlpha  = Frame{KindPut, 1, []byte("alpha"), []byte{0x00, 0xff, 0x0a}}
-	delBeta   = Frame{KindDelete, 2, []byte("beta"), nil}
-	emptyPut  = Frame{KindPut, 3, []byte("gamma"), []byte{}}
-	candidate = Frame{KindPut, 4, []byte("candidate"), []byte("C-value")}
+	putAlpha  = Frame{KindPut, 1, []byte("alpha"), []byte{0x00, 0xff, 0x0a}, nil}
+	delBeta   = Frame{KindDelete, 2, []byte("beta"), nil, nil}
+	emptyPut  = Frame{KindPut, 3, []byte("gamma"), []byte{}, nil}
+	candidate = Frame{KindPut, 4, []byte("candidate"), []byte("C-value"), nil}
 )
 
 // TestAppendIsDurableAndCounted: each confirmed append moves every WAL
@@ -216,7 +216,7 @@ func requireBroken(t *testing.T, w *Writer, path string, c *stats.Counters) {
 	fsio.SetHook(nil)
 	failpoint.SetDefault(nil)
 	before, onDisk := readCounts(c), fileBytesAt(t, path)
-	err := w.Append(context.Background(), Frame{KindPut, 99, []byte("after"), []byte("x")})
+	err := w.Append(context.Background(), Frame{KindPut, 99, []byte("after"), []byte("x"), nil})
 	if !errors.Is(err, ErrWriterBroken) {
 		t.Fatalf("append after failure: err = %v, want ErrWriterBroken", err)
 	}
@@ -374,9 +374,9 @@ func TestAppendRejectsBadInput(t *testing.T) {
 	}
 	before, onDisk := readCounts(c), fileBytesAt(t, path)
 	for _, f := range []Frame{
-		{KindPut, 3, []byte("bad/key"), nil},
-		{KindPut, 2, []byte("same-seq"), nil},
-		{KindPut, 1, []byte("lower-seq"), nil},
+		{KindPut, 3, []byte("bad/key"), nil, nil},
+		{KindPut, 2, []byte("same-seq"), nil, nil},
+		{KindPut, 1, []byte("lower-seq"), nil, nil},
 	} {
 		if err := w.Append(context.Background(), f); err == nil {
 			t.Fatalf("%+v accepted", f)

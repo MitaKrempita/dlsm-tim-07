@@ -60,6 +60,20 @@ type Config struct {
 	// Required, like Stats: New rejects nil instead of falling back to a
 	// silent default logger, so no instance logs without its nodeId.
 	Logger *slog.Logger
+	// Replica marks the engine of a partition replica (CP2 §11). Its WAL
+	// records carry the replication identity (record version 2) and
+	// recovery accepts no other version; a standalone engine (false, the
+	// CP1 profile) reads and writes version 1 only (FORMAT.md
+	// "Identitet operacije u CP1 WAL zapisu").
+	Replica bool
+}
+
+// walRecordVersion is the only WAL record version this engine reads.
+func (e *Engine) walRecordVersion() uint16 {
+	if e.cfg.Replica {
+		return wal.RecordVersionReplicated
+	}
+	return wal.RecordVersion
 }
 
 // Engine is one local LSM engine over one data directory. Locks, view,

@@ -407,7 +407,7 @@ func (e *Engine) validateSegments(_ context.Context, rs *recoveryState) error {
 	rs.scans = make([]wal.ScanResult, 0, len(rs.walSegmentIDs))
 	var highest int64
 	for i, walSegmentID := range rs.walSegmentIDs {
-		res, err := wal.ScanSegment(filepath.Join(e.walDir(), wal.SegmentFileName(walSegmentID)), nil)
+		res, err := wal.ScanSegmentVersion(filepath.Join(e.walDir(), wal.SegmentFileName(walSegmentID)), e.walRecordVersion(), nil)
 		if err != nil {
 			return err
 		}
@@ -468,9 +468,9 @@ func (e *Engine) replaySegments(_ context.Context, rs *recoveryState) error {
 		if res.LastSequence <= flushed {
 			continue // empty or fully covered by the published tables
 		}
-		again, err := wal.ScanSegment(filepath.Join(e.walDir(), wal.SegmentFileName(res.WalSegmentID)), func(f wal.Frame) error {
+		again, err := wal.ScanSegmentVersion(filepath.Join(e.walDir(), wal.SegmentFileName(res.WalSegmentID)), e.walRecordVersion(), func(f wal.Frame) error {
 			if f.MutationSequence > flushed {
-				recovered.Apply(record.Record{Key: f.Key, MutationSequence: f.MutationSequence, Kind: record.Kind(f.Kind), Value: f.Value})
+				recovered.Apply(record.Record{Key: f.Key, MutationSequence: f.MutationSequence, Kind: record.Kind(f.Kind), Value: f.Value, Replication: f.Replication})
 				applied++
 			}
 			return nil
