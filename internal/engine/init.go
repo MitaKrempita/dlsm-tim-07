@@ -257,6 +257,8 @@ func (e *Engine) initializeVolume(ctx context.Context) (volumeClass, error) {
 	e.wal = writer
 	e.walSegments = []walSegment{{walSegmentID: walSegmentID, role: WALRoleActive}}
 	e.nextSequence = 1
+	// A new database has applied no replicated operation (apply.go). [Paja]
+	e.applied = appliedState{known: true}
 	// 0 means no ID is left for the next rotation; walSegmentID itself is
 	// valid (1..2^63-1).
 	if walSegmentID < math.MaxInt64 {
