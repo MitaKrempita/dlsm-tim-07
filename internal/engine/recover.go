@@ -121,6 +121,12 @@ type recoveryState struct {
 	// nextSequence and lastDurableSequence are set by step 11.
 	nextSequence        int64
 	lastDurableSequence int64
+	// lastWALIdentity and lastWALSequence describe the highest valid WAL
+	// frame, seen by step 8 in a replica engine; step 11 decides from it
+	// what the engine knows of its last applied operation (apply.go).
+	lastWALIdentity *record.Replication
+	lastWALSequence int64
+	applied         appliedState
 
 	// writer and active are the new pair of step 12; step 14 hands them to
 	// the engine and clears writer.
@@ -407,7 +413,17 @@ func (e *Engine) validateSegments(_ context.Context, rs *recoveryState) error {
 	rs.scans = make([]wal.ScanResult, 0, len(rs.walSegmentIDs))
 	var highest int64
 	for i, walSegmentID := range rs.walSegmentIDs {
-		res, err := wal.ScanSegmentVersion(filepath.Join(e.walDir(), wal.SegmentFileName(walSegmentID)), e.walRecordVersion(), nil)
+		// Frames rise strictly within and across valid segments, so the
+		// last frame seen is the highest; a corrupt segment ends recovery
+		// before it is used.
+		var lastFrame func(wal.Frame) error
+		if e.cfg.Replica {
+			lastFrame = func(f wal.Frame) error {
+				rs.lastWALIdentity, rs.lastWALSequence = f.Replication, f.MutationSequence
+				return nil
+			}
+		}
+		res, err := wal.ScanSegmentVersion(filepath.Join(e.walDir(), wal.SegmentFileName(walSegmentID)), e.walRecordVersion(), lastFrame)
 		if err != nil {
 			return err
 		}
@@ -516,6 +532,9 @@ func (e *Engine) computeNextSequence(ctx context.Context, rs *recoveryState) err
 		return &FatalError{Code: CategoryRangeExhausted, Message: "mutationSequence exhausted"}
 	}
 	rs.nextSequence, rs.lastDurableSequence = highest+1, highest
+	if e.cfg.Replica {
+		rs.applied = recoverApplied(rs.class.manifest.FlushedThroughSequence, rs.lastWALIdentity, rs.lastWALSequence)
+	}
 	return failpoint.Hit(ctx, walReplayFailpoint)
 }
 
@@ -600,6 +619,7 @@ func (e *Engine) installView(_ context.Context, rs *recoveryState) error {
 	e.walSegments = segments
 	e.nextSequence = rs.nextSequence
 	e.lastDurableSequence = rs.lastDurableSequence
+	e.applied = rs.applied
 	e.nextWALSegmentID = 0 // no ID left for the next rotation
 	if walSegmentID < math.MaxInt64 {
 		e.nextWALSegmentID = walSegmentID + 1

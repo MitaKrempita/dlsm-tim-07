@@ -131,6 +131,9 @@ type Engine struct {
 	lastDurableSequence int64
 	// backpressuredWriters counts writers waiting on backpressure. [Paja]
 	backpressuredWriters int64
+	// applied is what a replica engine knows of the last replicated
+	// operation it applied (apply.go); zero in a standalone engine. [Paja]
+	applied appliedState
 	// maintenanceStatus is the last Maintenance.Status() the controller
 	// reported through SetMaintenanceLocked.
 	maintenanceStatus MaintenanceStatus
@@ -311,12 +314,17 @@ func (e *Engine) Maintenance() *Maintenance {
 // engine is then FAILED); *NotReadyError when the engine is not READY or
 // became FAILED while the request waited; a ctx error; ErrInvalidArgument
 // for a key or value the API layer should have rejected (no state is
-// touched, CLAUDE.md §10-B1).
+// touched, CLAUDE.md §10-B1); ErrWrongProfile in a replica engine, which
+// is written only through ApplyCommitted (apply.go).
 func (e *Engine) Put(ctx context.Context, key, value []byte) error {
 	if !record.ValidKey(key) || len(value) > record.MaxValueLen {
 		return ErrInvalidArgument
 	}
-	return e.mutate(ctx, record.KindPut, key, value)
+	if e.cfg.Replica {
+		return ErrWrongProfile
+	}
+	_, err := e.mutate(ctx, record.KindPut, key, value, nil, nil)
+	return err
 }
 
 // Delete writes a tombstone for key (spec §4). It is a full mutation also
@@ -325,7 +333,11 @@ func (e *Engine) Delete(ctx context.Context, key []byte) error {
 	if !record.ValidKey(key) {
 		return ErrInvalidArgument
 	}
-	return e.mutate(ctx, record.KindDelete, key, nil)
+	if e.cfg.Replica {
+		return ErrWrongProfile
+	}
+	_, err := e.mutate(ctx, record.KindDelete, key, nil, nil, nil)
+	return err
 }
 
 // Get returns the newest version of key over the active and immutable

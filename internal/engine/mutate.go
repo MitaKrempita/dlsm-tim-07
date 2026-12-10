@@ -40,17 +40,31 @@ const (
 	fpAfterApplyBeforeResponse = "memtable.after-apply.before-response"
 )
 
-// mutate runs steps 2-10 for one validated record. key and value belong to
-// the caller; the MemTable copies them (memtable.Apply, CLAUDE.md §10-A18).
-func (e *Engine) mutate(ctx context.Context, kind record.Kind, key, value []byte) error {
+// mutate runs steps 2-10 for one validated record and returns its
+// sequence. key and value belong to the caller; the MemTable copies them
+// (memtable.Apply, CLAUDE.md §10-A18).
+//
+// id is the replication identity of a replica engine's record (apply.go),
+// nil for Put and Delete; it goes into the WAL frame (record version 2)
+// and the MemTable record unchanged, and must not be changed afterwards.
+// check, when non-nil, runs after step 3 under the write lock, before a
+// sequence is assigned: an error refuses the mutation and false ends it
+// without a write, both with nothing touched (CLAUDE.md §10-B1). The
+// sequence returned is then 0.
+func (e *Engine) mutate(ctx context.Context, kind record.Kind, key, value []byte, id *record.Replication, check func() (bool, error)) (int64, error) {
 	if err := ctx.Err(); err != nil {
-		return err
+		return 0, err
 	}
 	e.engineLock.Lock()
 	defer e.engineLock.Unlock()
 
 	if err := e.admitLocked(ctx); err != nil {
-		return err
+		return 0, err
+	}
+	if check != nil {
+		if write, err := check(); err != nil || !write {
+			return 0, err
+		}
 	}
 
 	// Step 4. From here the mutation runs to the end, whatever the deadline
@@ -72,23 +86,28 @@ func (e *Engine) mutate(ctx context.Context, kind record.Kind, key, value []byte
 
 	// Steps 5-7. Any failure breaks the writer for good; nothing is retried
 	// or truncated by the live process (CLAUDE.md §10-A7, B7).
-	if err := e.wal.Append(ctx, wal.Frame{Kind: wal.Kind(kind), MutationSequence: seq, Key: key, Value: value}); err != nil {
+	if err := e.wal.Append(ctx, wal.Frame{Kind: wal.Kind(kind), MutationSequence: seq, Key: key, Value: value, Replication: id}); err != nil {
 		e.transition(EngineModeFailed, err)
 		e.publishStatusLocked()
-		return &StorageIOError{Op: "wal.append", Err: err}
+		return 0, &StorageIOError{Op: "wal.append", Err: err}
 	}
 	e.lastDurableSequence = seq
+	if id != nil {
+		// The operation is durable from here on (§9.2); a retry must find
+		// it, whatever happens before the response.
+		e.applied = appliedState{known: true, last: id, mutationSequence: seq}
+	}
 
 	// The record is durable but not in the MemTable: carrying on would let
 	// readers miss a linearized mutation, so a hook error here is FAILED.
 	// Recovery replays the frame (§9.3).
 	if err := failpoint.Hit(ctx, fpAfterSyncBeforeMemtable); err != nil {
 		e.transition(EngineModeFailed, err)
-		return err
+		return 0, err
 	}
 
 	// Steps 8-9.
-	e.view.active.Apply(record.Record{Key: key, MutationSequence: seq, Kind: kind, Value: value})
+	e.view.active.Apply(record.Record{Key: key, MutationSequence: seq, Kind: kind, Value: value, Replication: id})
 	if e.sequenceExhausted {
 		// §6: the allocator has nothing left to assign; this mutation is
 		// durable and stands, every later one is refused.
@@ -98,7 +117,7 @@ func (e *Engine) mutate(ctx context.Context, kind record.Kind, key, value []byte
 
 	// The mutation is durable and visible; an error here only means the
 	// client gets no success, which §9.3 allows. The state stays consistent.
-	return failpoint.Hit(ctx, fpAfterApplyBeforeResponse)
+	return seq, failpoint.Hit(ctx, fpAfterApplyBeforeResponse)
 }
 
 // admitLocked is step 3. It returns nil when the mutation may take a

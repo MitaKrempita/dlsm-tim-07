@@ -1,8 +1,7 @@
 // Owner: Paja (CP2 area C).
 //
 // apply.go is the engine side of applyCommitted (CP2 §12): the one entry
-// through which a replica partition writes user data. It is a contract for
-// now (CP2 task 0); task 6 fills the bodies.
+// through which a replica partition writes user data.
 //
 // An engine that serves a replica partition is written only through
 // ApplyCommitted, a standalone engine only through Put and Delete. Both
@@ -13,7 +12,7 @@
 // (record.Replication, CP2 §12.1).
 //
 // The engine remembers only the last applied identity and the local
-// sequence of its first application (DESIGN.md, "Pamćenje identiteta
+// sequence of its first application (appliedState) (DESIGN.md, "Pamćenje identiteta
 // operacije u mehanizmu"). Older operations are judged by the partition
 // layer from the replication log before it calls ApplyCommitted (CP2 §12.2:
 // "applyCommitted i njegov particioni sloj"); the engine refuses them
@@ -87,8 +86,48 @@ var (
 	ErrPartitionMismatch = errors.New("engine: operation of another partition")
 )
 
-// errApplyNotImplemented marks the contract stub until CP2 task 6.
-var errApplyNotImplemented = errors.New("engine: ApplyCommitted not implemented yet (CP2 area C, task 6)")
+// ErrIdentityUnknown: the replica engine does not know its last applied
+// operation, because the highest one was flushed into an SSTable and tables
+// do not carry the identity yet (DESIGN.md, "Pamćenje identiteta operacije
+// u mehanizmu"; CP2 area E). The engine refuses instead of guessing, so an
+// operation is never applied twice (CP2 §12.2, CLAUDE.md §0.14) → 503
+// PARTITION_RECOVERY_REQUIRED.
+var ErrIdentityUnknown = errors.New("engine: last applied operation unknown")
+
+// ErrWrongProfile: Put or Delete on a replica engine, or ApplyCommitted on
+// a standalone engine (engine.Config.Replica). Nothing is touched.
+var ErrWrongProfile = errors.New("engine: operation not allowed for this engine profile")
+
+// appliedState is what a replica engine knows of the last replicated
+// operation it applied. Guarded by engineLock.
+type appliedState struct {
+	// known is false only when recovery could not find the last applied
+	// operation (ErrIdentityUnknown).
+	known bool
+	// last is nil when the engine has applied no replicated operation.
+	// The pointed-to value is never changed.
+	last             *record.Replication
+	mutationSequence int64 // local sequence of last's first application
+}
+
+// recoverApplied is the part of recovery step 11 that finds the last
+// applied operation of a replica engine. Every record of a replica engine
+// carries an identity and operations are applied in partitionSequence
+// order, so the last applied one is the record with the highest
+// mutationSequence. The highest valid WAL frame is that record when its
+// sequence is at least flushedThroughSequence, because no published table
+// holds a higher one. With no frame and nothing flushed the engine is new.
+// Otherwise the record is in an SSTable, which does not carry the identity
+// yet: unknown.
+func recoverApplied(flushedThroughSequence int64, lastWAL *record.Replication, lastWALSequence int64) appliedState {
+	switch {
+	case lastWAL != nil && lastWALSequence >= flushedThroughSequence:
+		return appliedState{known: true, last: lastWAL, mutationSequence: lastWALSequence}
+	case lastWAL == nil && flushedThroughSequence == 0:
+		return appliedState{known: true}
+	}
+	return appliedState{}
+}
 
 // ApplyCommitted applies one committed replicated operation (CP2 §12,
 // §18.1 step 5, §19.1 step 9). id carries the operation ID and the digest
@@ -106,24 +145,105 @@ var errApplyNotImplemented = errors.New("engine: ApplyCommitted not implemented 
 //	id.PartitionSequence < L               → ErrOldOperation
 //	other epoch                            → ErrStaleEpoch / ErrFutureEpoch
 //	other partition                        → ErrPartitionMismatch
+//	L unknown after recovery               → ErrIdentityUnknown
 //
 // The first operation of an engine with no L is accepted as given: the
 // partition layer has checked it against the replication log, whose
 // committed index is the authority on order (CP2 §16.2).
 //
+// The comparison runs under engineLock for writing after admission
+// (FAILED, rotation, backpressure; mutate.go step 3) and before a sequence
+// is assigned, so a refusal or a duplicate touches nothing and takes no
+// local sequence (CP2-REP-010). From the WAL Sync on, the operation is L.
+//
 // Other errors are those of Put: *StorageIOError, *NotReadyError, a ctx
-// error before a sequence is assigned, ErrInvalidArgument.
+// error before a sequence is assigned, ErrInvalidArgument (also for an ID
+// outside its ranges), ErrWrongProfile in a standalone engine.
 func (e *Engine) ApplyCommitted(ctx context.Context, id record.Replication, kind record.Kind, key, value []byte) (ApplyResult, error) {
-	return ApplyResult{}, errApplyNotImplemented
+	if kind == record.KindDelete {
+		value = nil
+	}
+	switch {
+	case !record.ValidKey(key), len(value) > record.MaxValueLen,
+		kind != record.KindPut && kind != record.KindDelete,
+		id.PartitionID >= partitionCount, id.Epoch == 0, id.PartitionSequence == 0:
+		return ApplyResult{}, ErrInvalidArgument
+	case !e.cfg.Replica:
+		return ApplyResult{}, ErrWrongProfile
+	}
+	own := &id // a private copy: the caller's value is never shared
+	var result ApplyResult
+	seq, err := e.mutate(ctx, kind, key, value, own, func() (bool, error) {
+		write, already, err := e.applied.compare(own)
+		if already {
+			result = ApplyResult{Outcome: ApplyAlreadyApplied, MutationSequence: e.applied.mutationSequence}
+		}
+		return write, err
+	})
+	if err != nil {
+		if seq != 0 {
+			// Durable and applied; only a hook after the MemTable failed.
+			return ApplyResult{Outcome: ApplyApplied, MutationSequence: seq}, err
+		}
+		return ApplyResult{}, err
+	}
+	if seq == 0 {
+		return result, nil
+	}
+	return ApplyResult{Outcome: ApplyApplied, MutationSequence: seq}, nil
+}
+
+// partitionCount bounds partitionId (PI §16.1); it mirrors
+// protocol.PartitionCount without importing the protocol package.
+const partitionCount = 16
+
+// compare applies the CP2 §12.2 rules to id against the last applied
+// operation. write is true for the next operation, already for an exact
+// duplicate of the last one; otherwise err says why id is refused.
+func (a appliedState) compare(id *record.Replication) (write, already bool, err error) {
+	if !a.known {
+		return false, false, ErrIdentityUnknown
+	}
+	last := a.last
+	if last == nil {
+		return true, false, nil
+	}
+	switch {
+	case id.PartitionID != last.PartitionID:
+		return false, false, ErrPartitionMismatch
+	case id.Epoch < last.Epoch:
+		return false, false, ErrStaleEpoch
+	case id.Epoch > last.Epoch:
+		return false, false, ErrFutureEpoch
+	case id.PartitionSequence == last.PartitionSequence:
+		if id.Digest != last.Digest {
+			return false, false, ErrOperationConflict
+		}
+		return false, true, nil
+	case id.PartitionSequence < last.PartitionSequence:
+		return false, false, ErrOldOperation
+	case id.PartitionSequence-1 != last.PartitionSequence:
+		return false, false, ErrSequenceGap
+	}
+	return true, false, nil
 }
 
 // LastApplied returns the identity of the last replicated operation this
 // engine applied and the local sequence of that application, recovered
-// from the WAL and the published SSTables (DESIGN.md, "Pamćenje identiteta
-// operacije u mehanizmu"). ok is false when the engine has applied none.
-// The startup cross-check (CP2 §13 step 7, replication/recover.go) compares
-// it with the replication log: a COMMIT without APPLIED whose ID and
-// digest equal it was applied before a crash and only needs its marker.
-func (e *Engine) LastApplied() (id record.Replication, mutationSequence int64, ok bool) {
-	return record.Replication{}, 0, false
+// from the WAL (DESIGN.md, "Pamćenje identiteta operacije u mehanizmu").
+// ok is false when the engine has applied none; err is ErrIdentityUnknown
+// when recovery could not tell (see recoverApplied). The startup
+// cross-check (CP2 §13 step 7, replication/recover.go) compares it with
+// the replication log: a COMMIT without APPLIED whose ID and digest equal
+// it was applied before a crash and only needs its marker.
+func (e *Engine) LastApplied() (id record.Replication, mutationSequence int64, ok bool, err error) {
+	e.engineLock.RLock()
+	defer e.engineLock.RUnlock()
+	switch {
+	case !e.applied.known:
+		return record.Replication{}, 0, false, ErrIdentityUnknown
+	case e.applied.last == nil:
+		return record.Replication{}, 0, false, nil
+	}
+	return *e.applied.last, e.applied.mutationSequence, true, nil
 }
