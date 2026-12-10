@@ -612,6 +612,16 @@ Osam izbora koje §37 prepušta timu, politike koje specifikacija traži „doku
 
 ## Pamćenje identiteta operacije u mehanizmu
 
+**Predlog (Paja, oblast C; ugovor u `internal/engine/apply.go` i `internal/record/record.go`; telo je CP2 zadatak 6).**
+
+- **Nošenje identiteta.** `record.Record` dobija opciono polje `Replication *record.Replication` (`partitionId`, `epoch`, `partitionSequence`, `operationDigest`; CP2 §12.1). Standalone zapis ima `nil`. Identitet putuje sa zapisom kroz WAL, MemTable, flush i compaction i nikad ne učestvuje u izboru pobednika: pobeđuje najveći lokalni `mutationSequence` (I3, CP2 §12.3). Tip je u `record`, a ne u `protocol`, jer `protocol` uvozi `record`.
+- **Ulaz.** Mehanizam replike piše samo kroz `Engine.ApplyCommitted(ctx, id, kind, key, value) (ApplyResult, error)`, a standalone samo kroz `Put`/`Delete`. Oba završavaju istim CP1 putem mutacije (okvir, `Sync`, MemTable), pa I1 i I2 važe nepromenjeni.
+- **Šta mehanizam pamti.** Samo poslednji primenjeni identitet `L` i lokalni redni broj njegove prve primene (`Engine.LastApplied`). Ishodi CP2 §12.2 prema `L`: sledeći uzastopni → primena; tačan `L` i isti digest → `ALREADY_APPLIED` bez novog `mutationSequence`; tačan `L`, drugi digest → `OPERATION_CONFLICT`; praznina → `SEQUENCE_GAP`; druga epoha → `STALE_EPOCH`/`FUTURE_EPOCH`; stariji od `L` → odbijanje bez promene skladišta.
+- **Zašto je `L` dovoljan.** Pravilo jedne operacije u toku (CP2 §19.1 korak 2, §12.3) znači da najviše jedna operacija može imati trajan COMMIT bez oznake `APPLIED`, i to je uvek poslednja koju je mehanizam možda primenio. Za starije operacije particioni sloj odgovara iz replikacionog dnevnika (zapis `APPLIED` sa digest-om) i ne zove mehanizam (CP2 §12.2: „applyCommitted i njegov particioni sloj“).
+- **Zašto `L` preživljava flush i compaction.** U mehanizmu replike svaki zapis nosi identitet, a operacije se primenjuju redom po `partitionSequence`, pa `L` nosi zapis sa najvećim lokalnim `mutationSequence`. Taj zapis je najnovija verzija svog ključa. Flush čuva sve zapise, a compaction čuva najnoviju verziju svakog ključa, i tombstone (CLAUDE.md §10-F1, F2). Zato se `L` nikad ne gubi, iako compaction sme da odbaci starije potisnute verzije.
+- **Oporavak `L`.** Ako replay WAL-a primeni bar jedan zapis, `L` je identitet poslednjeg. Inače `L` nosi tabela sa najvećim `maxSequence`. Da li se `L` tada čita iz metapodataka SSTable-a (footer) ili jednim prolazom kroz tu tabelu, odlučuje Dimi (oblast E, identitet u SSTable zapisu).
+- **Unakrsna provera pri pokretanju (CP2 §13 korak 7).** COMMIT bez `APPLIED` čiji su ID i digest jednaki `L` već je primenjen pre pada; dopisuje se samo oznaka `APPLIED` sa rednim brojem iz `LastApplied`. Inače ide kroz `ApplyCommitted`, koji sam odbija konflikt i prazninu. Usamljen `PREPARE` → `UNRESOLVED_PREPARE` (CP2 §13.1).
+
 ## Konstante ponavljanja i razmaka
 
 ## CP2 odstupanja od preporuka

@@ -55,6 +55,28 @@ type Record struct {
 	MutationSequence int64 // 1..2^63-1, assigned under engineLock (§9.1 step 4)
 	Kind             Kind
 	Value            []byte // empty for KindDelete
+
+	// Replication is the identity of the replicated operation whose first
+	// local application wrote this record (CP2 §12.1), nil for a
+	// standalone PUT or DELETE. It travels with the record through the
+	// WAL, the MemTable, flush and compaction and never takes part in
+	// choosing a winner: MutationSequence alone does that (I3, CP2 §12.3).
+	// The pointed-to value is never changed after the record is made, so
+	// copies of a Record may share it.
+	Replication *Replication
+}
+
+// Replication is the replication identity a record carries (CP2 §12.1):
+// the operation ID (partitionId, epoch, partitionSequence) and the
+// operation digest. It mirrors protocol.OperationID and protocol.Digest
+// field for field; it is declared here because protocol imports record.
+// PartitionSequence is the partition's sequence space, never compared
+// with or mixed into MutationSequence (CLAUDE.md §2, CP2 §8).
+type Replication struct {
+	PartitionID       uint32
+	Epoch             uint64 // partitionEpoch, from the ID of the committed operation
+	PartitionSequence uint64
+	Digest            [32]byte // SHA-256 of the canonical mutation (CP2 §14.2)
 }
 
 // Tombstone reports whether r is a DELETE.
@@ -65,6 +87,7 @@ func (r Record) Tombstone() bool {
 // Clone returns r with Key and Value copied into new memory, so the result
 // shares no bytes with a request or block buffer (CLAUDE.md §10-A18).
 // An empty Value may come back nil; Kind still says it is a PUT.
+// Replication stays shared: it is never changed after the record is made.
 func (r Record) Clone() Record {
 	r.Key = append([]byte(nil), r.Key...)
 	r.Value = append([]byte(nil), r.Value...)

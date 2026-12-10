@@ -174,11 +174,11 @@ func TestTombstoneOnlyByKind(t *testing.T) {
 		r    Record
 		want bool
 	}{
-		{"delete, nil value", Record{[]byte("alpha"), 2, KindDelete, nil}, true},
-		{"delete, empty value", Record{[]byte("alpha"), 2, KindDelete, []byte{}}, true},
-		{"empty put, empty value", Record{[]byte("alpha"), 2, KindPut, []byte{}}, false},
-		{"empty put, nil value", Record{[]byte("alpha"), 2, KindPut, nil}, false},
-		{"put", Record{[]byte("alpha"), 2, KindPut, []byte{0x00}}, false},
+		{"delete, nil value", Record{[]byte("alpha"), 2, KindDelete, nil, nil}, true},
+		{"delete, empty value", Record{[]byte("alpha"), 2, KindDelete, []byte{}, nil}, true},
+		{"empty put, empty value", Record{[]byte("alpha"), 2, KindPut, []byte{}, nil}, false},
+		{"empty put, nil value", Record{[]byte("alpha"), 2, KindPut, nil, nil}, false},
+		{"put", Record{[]byte("alpha"), 2, KindPut, []byte{0x00}, nil}, false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -229,9 +229,9 @@ func TestCloneKeepsKind(t *testing.T) {
 		r         Record
 		tombstone bool
 	}{
-		{"empty put, empty value", Record{[]byte("alpha"), 3, KindPut, []byte{}}, false},
-		{"empty put, nil value", Record{[]byte("alpha"), 3, KindPut, nil}, false},
-		{"delete", Record{[]byte("alpha"), 4, KindDelete, nil}, true},
+		{"empty put, empty value", Record{[]byte("alpha"), 3, KindPut, []byte{}, nil}, false},
+		{"empty put, nil value", Record{[]byte("alpha"), 3, KindPut, nil, nil}, false},
+		{"delete", Record{[]byte("alpha"), 4, KindDelete, nil, nil}, true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
