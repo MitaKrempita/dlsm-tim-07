@@ -85,6 +85,17 @@ func (s *State) Unresolved() []protocol.OperationID {
 	return ids
 }
 
+// Observe dodaje stanju zapis koji je pozivalac upravo trajno dopisao
+// (Writer.Append je uspeo), po istim pravilima kao skener. Greška znači da
+// zapis krši protokol; stanje se tada ne menja. Pozivalac ne sme da menja
+// r.Key ni r.Value posle poziva.
+func (s *State) Observe(r Record) error {
+	if d := s.apply(r); d != (defect{}) {
+		return &CorruptionError{PartitionID: s.PartitionID, Reason: d.reason, category: d.category}
+	}
+	return nil
+}
+
 // apply dodaje jedan dekodiran zapis. Ne-nulti defect znači da zapis krši
 // protokol; stanje se tada ne menja. Key i Value se ne kopiraju: skener
 // pravi nov bafer za svaki okvir, pa ga drži samo ova operacija.
