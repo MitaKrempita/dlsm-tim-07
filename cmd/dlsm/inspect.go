@@ -5,7 +5,7 @@
 // inspector registered for the kind (spec §25).
 //
 //	dlsm inspect manifest [--data-dir=<dir>]
-//	dlsm inspect wal [--data-dir=<dir>]
+//	dlsm inspect wal [--data-dir=<dir>] [--partition=<0..15>]            (--partition: CP2, Paja)
 //	dlsm inspect sstable [--data-dir=<dir>] <file-or-tableId>
 //	dlsm inspect replication [--data-dir=<dir>] --partition=<0..15>   (CP2, Paja)
 //
@@ -53,7 +53,9 @@ type InspectRequest struct {
 	// Target is <file-or-tableId> for sstable, "" otherwise. The
 	// inspector decides whether it names a file or a tableId.
 	Target string
-	// Partition is --partition for replication, -1 otherwise.
+	// Partition is --partition for replication (required) and wal
+	// (optional: the engine of partitions/p-NN/ on a cluster volume), -1
+	// otherwise.
 	Partition int
 	Stdout    io.Writer
 	Stderr    io.Writer
@@ -93,7 +95,7 @@ func registerInspector(kind string, fn InspectFunc) {
 
 const inspectUsage = `usage:
   dlsm inspect manifest [--data-dir=<dir>]
-  dlsm inspect wal [--data-dir=<dir>]
+  dlsm inspect wal [--data-dir=<dir>] [--partition=<0..15>]
   dlsm inspect sstable [--data-dir=<dir>] <file-or-tableId>
   dlsm inspect replication [--data-dir=<dir>] --partition=<0..15>
 --data-dir defaults to /var/lib/dlsm; flags come before <file-or-tableId>.
@@ -117,7 +119,7 @@ func runInspect(args []string, stdout, stderr io.Writer, registry map[string]Ins
 	fs := flag.NewFlagSet("inspect "+kind, flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	dataDir := fs.String("data-dir", DefaultDataDir, "root of the persistent state")
-	partition := fs.Int("partition", -1, "partition 0..15 (replication only)")
+	partition := fs.Int("partition", -1, "partition 0..15 (replication, wal)")
 	if err := fs.Parse(args[1:]); err != nil {
 		fmt.Fprint(stderr, inspectUsage)
 		return exitUsage
@@ -132,8 +134,11 @@ func runInspect(args []string, stdout, stderr io.Writer, registry map[string]Ins
 		fmt.Fprintln(stderr, "dlsm inspect replication: --partition=<0..15> is required")
 		fmt.Fprint(stderr, inspectUsage)
 		return exitUsage
-	case kind != inspectReplication && *partition != -1:
-		fmt.Fprintf(stderr, "dlsm inspect %s: --partition is only for replication\n", kind)
+	case kind == inspectWAL && *partition != -1 && (*partition < 0 || *partition > 15):
+		fmt.Fprintln(stderr, "dlsm inspect wal: --partition must be 0..15")
+		return exitUsage
+	case kind != inspectReplication && kind != inspectWAL && *partition != -1:
+		fmt.Fprintf(stderr, "dlsm inspect %s: --partition is only for replication and wal\n", kind)
 		return exitUsage
 	case kind == inspectSSTable && fs.NArg() != 1:
 		fmt.Fprintln(stderr, "dlsm inspect sstable: exactly one <file-or-tableId> is required")
@@ -154,6 +159,8 @@ func runInspect(args []string, stdout, stderr io.Writer, registry map[string]Ins
 		fmt.Fprintf(stderr, "dlsm inspect %s: unexpected argument %q\n", kind, fs.Arg(0))
 		fmt.Fprint(stderr, inspectUsage)
 		return exitUsage
+	case kind == inspectWAL:
+		req.Partition = *partition
 	}
 	fn := registry[kind]
 	if fn == nil {
