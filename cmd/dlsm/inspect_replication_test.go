@@ -129,7 +129,7 @@ func TestInspectReplicationMissingAndUsage(t *testing.T) {
 			t.Fatalf("%v: exit %d, want %d", args, code, exitUsage)
 		}
 	}
-	for _, args := range [][]string{{"manifest", "--partition=1"}, {"sstable", "--partition=1", "1"}, {"wal", "--partition=16"}} {
+	for _, args := range [][]string{{"manifest", "--partition=1"}, {"sstable", "--partition=16", "1"}, {"wal", "--partition=16"}} {
 		var out, errb bytes.Buffer
 		if code := runInspect(args, &out, &errb, inspectors); code != exitUsage {
 			t.Fatalf("%v: exit %d, want %d", args, code, exitUsage)
