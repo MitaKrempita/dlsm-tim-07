@@ -9,7 +9,9 @@
 // order, never from block 0. Every block is validated again when it is
 // read (§17.3); a failure is a CorruptionError, never "not found" (I7).
 // Reads use ReadAt, so one table serves several readers (CLAUDE.md
-// §10-A9). *Table satisfies engine.Table.
+// §10-A9). *Table satisfies engine.Table. A Table is read in the one
+// format version of its Format (FORMAT.md, "Identitet operacije u SSTable
+// zapisu"); the package-level Open, OpenSized and Validate read version 1.
 
 package sstable
 
@@ -27,20 +29,41 @@ import (
 // Table is one open, validated table.
 type Table struct {
 	f     *os.File
+	l     layout
 	file  string
 	size  int64
 	meta  Meta
 	index []indexEntry
 	bloom *bloomFilter
 	stats *stats.Counters
+	// last is the identity of the record with the highest mutationSequence
+	// (lastSeq), nil in a version 1 table (walk.go).
+	last    *record.Replication
+	lastSeq int64
+}
+
+// Open is Standalone.Open: a version 1 table, the CP1 format.
+func Open(path string, c *stats.Counters) (*Table, error) {
+	return Standalone.Open(path, c)
+}
+
+// OpenSized is Standalone.OpenSized.
+func OpenSized(path string, sizeBytes int64, c *stats.Counters) (*Table, error) {
+	return Standalone.OpenSized(path, sizeBytes, c)
+}
+
+// Validate is Standalone.Validate.
+func Validate(path string, sizeBytes int64, c *stats.Counters) (Meta, error) {
+	return Standalone.Validate(path, sizeBytes, c)
 }
 
 // Open opens and fully validates the table file at path (CLAUDE.md
-// §10-D11). Validation reads count in c (§24: startup validation counts);
-// nil disables counting. The error of an invalid file is a
-// *CorruptionError with its category.
-func Open(path string, c *stats.Counters) (*Table, error) {
-	return OpenSized(path, 0, c)
+// §10-D11) as a table of f's version. Validation reads count in c (§24:
+// startup validation counts); nil disables counting. The error of an
+// invalid file is a *CorruptionError with its category; a table of
+// another version is FOOTER.
+func (f Format) Open(path string, c *stats.Counters) (*Table, error) {
+	return f.OpenSized(path, 0, c)
 }
 
 // OpenSized is Open for a table the manifest declares with sizeBytes
@@ -48,7 +71,11 @@ func Open(path string, c *stats.Counters) (*Table, error) {
 // (CLAUDE.md §10-G13). sizeBytes 0 means unknown. The caller compares the
 // returned Meta with the manifest entry; a longer file shows up there as
 // a size mismatch.
-func OpenSized(path string, sizeBytes int64, c *stats.Counters) (*Table, error) {
+func (fm Format) OpenSized(path string, sizeBytes int64, c *stats.Counters) (*Table, error) {
+	l, err := fm.layout()
+	if err != nil {
+		return nil, err
+	}
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, err
@@ -64,19 +91,20 @@ func OpenSized(path string, sizeBytes int64, c *stats.Counters) (*Table, error) 
 		return nil, fmt.Errorf("sstable %s: not a regular file", name)
 	}
 	nameID, _ := ParseTableFileName(name)
-	w := &walker{r: f, size: st.Size(), expected: sizeBytes, file: name, nameTableID: nameID, stats: c}
+	w := &walker{r: f, l: l, size: st.Size(), expected: sizeBytes, file: name, nameTableID: nameID, stats: c}
 	if err := w.run(); err != nil {
 		f.Close()
 		return nil, err
 	}
-	return &Table{f: f, file: name, size: st.Size(), meta: w.footer.meta(st.Size()), index: w.index, bloom: w.bloom, stats: c}, nil
+	return &Table{f: f, l: l, file: name, size: st.Size(), meta: w.footer.meta(st.Size()), index: w.index, bloom: w.bloom, stats: c,
+		last: w.lastIdentity, lastSeq: w.lastSeq}, nil
 }
 
 // Validate fully validates the table at path and returns its metadata
 // without keeping it open: recovery step 4 and inspect manifest use it
 // through engine.TableValidator.
-func Validate(path string, sizeBytes int64, c *stats.Counters) (Meta, error) {
-	t, err := OpenSized(path, sizeBytes, c)
+func (f Format) Validate(path string, sizeBytes int64, c *stats.Counters) (Meta, error) {
+	t, err := f.OpenSized(path, sizeBytes, c)
 	if err != nil {
 		return Meta{}, err
 	}
@@ -100,6 +128,18 @@ func (t *Table) SizeBytes() int64   { return t.meta.SizeBytes }
 
 // BlockCount returns the number of data blocks.
 func (t *Table) BlockCount() int64 { return int64(len(t.index)) }
+
+// LastIdentity returns the replication identity of the record with the
+// highest mutationSequence in this table and that sequence: the last
+// replicated operation the table holds (CP2 §12.2, §12.3). ok is false for
+// a version 1 table, whose records carry no identity. The value was
+// collected by the validating walk at Open, so no block is read again.
+func (t *Table) LastIdentity() (id record.Replication, mutationSequence int64, ok bool) {
+	if t.last == nil {
+		return record.Replication{}, 0, false
+	}
+	return *t.last, t.lastSeq, true
+}
 
 // MayContain is the Bloom filter answer for key, without counters: the
 // component-level probe of SST-002 (through inspect) and of tests. Get
@@ -160,7 +200,7 @@ func (t *Table) readBlock(i int, scan bool) ([]record.Record, error) {
 		return nil, err
 	}
 	blockRead(t.stats, e.length, scan)
-	recs, reason := decodeBlock(frame, e.firstKey, nil)
+	recs, reason := decodeBlock(frame, e.firstKey, nil, t.l)
 	if reason != "" {
 		return nil, &CorruptionError{Code: CategoryDataBlock, File: t.file, Region: "block", Offset: e.offset, Reason: reason}
 	}

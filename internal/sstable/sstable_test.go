@@ -412,11 +412,11 @@ func TestCorruptionCategories(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	f, reason := decodeFooter(valid[len(valid)-FooterSize:], int64(len(valid)))
+	f, reason := decodeFooter(valid[len(valid)-FooterSize:], int64(len(valid)), FormatVersion)
 	if reason != "" {
 		t.Fatal(reason)
 	}
-	idx, reason := decodeIndex(valid[f.indexOffset:f.indexOffset+f.indexLength], f)
+	idx, reason := decodeIndex(valid[f.indexOffset:f.indexOffset+f.indexLength], f, layoutV1)
 	if reason != "" {
 		t.Fatal(reason)
 	}
@@ -457,7 +457,7 @@ func TestCorruptionCategories(t *testing.T) {
 			// it sorts before the first record, then fix the CRC.
 			e := idx[1]
 			frame := b[e.offset : e.offset+e.length]
-			first, n, _ := decodeRecord(frame[8:])
+			first, n, _ := decodeRecord(frame[8:], layoutV1)
 			_ = first
 			second := frame[8+n:]
 			k := int(binary.BigEndian.Uint16(second[2:4]))
@@ -769,7 +769,7 @@ func TestSmallTableExample(t *testing.T) {
 	if len(b) != 24+47+23+32+360 || meta.SizeBytes != int64(len(b)) {
 		t.Fatalf("size %d", len(b))
 	}
-	f, reason := decodeFooter(b[len(b)-FooterSize:], int64(len(b)))
+	f, reason := decodeFooter(b[len(b)-FooterSize:], int64(len(b)), FormatVersion)
 	if reason != "" || f.indexOffset != 71 || f.indexLength != 23 || f.bloomOffset != 94 || f.bloomLength != 32 {
 		t.Fatalf("footer %+v %s", f, reason)
 	}

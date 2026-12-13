@@ -24,11 +24,18 @@ import (
 
 // Layout constants (FORMAT.md, "SSTable"). All integers are big-endian.
 const (
+	// FormatVersion is the CP1 table, the only one a standalone engine
+	// writes or reads.
 	FormatVersion = 1
-	HeaderSize    = 24
-	FooterSize    = 360
-	headerMagic   = "LSMSST01"
-	footerMagic   = "LSMSSTF1"
+	// FormatVersionReplicated is the table whose every record carries the
+	// replication identity (CP2 §12.1, FORMAT.md "Identitet operacije u
+	// SSTable zapisu"), the only one a replica engine writes or reads.
+	FormatVersionReplicated = 2
+
+	HeaderSize  = 24
+	FooterSize  = 360
+	headerMagic = "LSMSST01"
+	footerMagic = "LSMSSTF1"
 
 	MaxKeyLen   = record.MaxKeyLen
 	MaxValueLen = record.MaxValueLen
@@ -36,6 +43,12 @@ const (
 	// recordFixedSize is every record byte except key and value: 1 kind +
 	// 1 reserved + 2 key length + 4 value length + 8 sequence.
 	recordFixedSize = 16
+	// identitySize is the replication identity of a version 2 record:
+	// partitionId u32, epoch u64, partitionSequence u64, digest 32 B. It
+	// sits right after mutationSequence, so key and value move by 52.
+	identitySize        = 4 + 8 + 8 + 32
+	identityOffset      = 16
+	recordFixedSizeRepl = recordFixedSize + identitySize // 68
 	// blockFrameSize is every block byte except the records: 4 payload
 	// length + 4 record count + 4 CRC.
 	blockFrameSize = 12
@@ -44,6 +57,14 @@ const (
 	BlockTargetBytes = 4096
 	MinBlockLen      = blockFrameSize + recordFixedSize + 1                       // 29
 	MaxBlockLen      = blockFrameSize + recordFixedSize + MaxKeyLen + MaxValueLen // 262300
+	// Version 2 bounds: the identity adds 52 bytes to every record.
+	MinBlockLenReplicated = blockFrameSize + recordFixedSizeRepl + 1                       // 81
+	MaxBlockLenReplicated = blockFrameSize + recordFixedSizeRepl + MaxKeyLen + MaxValueLen // 262352
+
+	// partitionCount bounds partitionId in a version 2 record (PI §16.1,
+	// CP2 §40.1). It mirrors protocol.PartitionCount; sstable does not
+	// import the protocol package.
+	partitionCount = 16
 
 	// minIndexLen is an index with one entry for a one-byte key: 4 count
 	// + (2 + 1 + 8 + 4) entry + 4 CRC.
@@ -93,6 +114,68 @@ const (
 	fpBeforeRename  = "sstable.after-sync.before-rename"
 	fpBeforeDirSync = "sstable.after-rename.before-directory-sync"
 )
+
+// layout is what a format version changes in a table: the fixed part of a
+// record and the block length bounds that follow from it. The header, the
+// index, the Bloom filter and the footer have the same shape in every
+// version; only their version fields differ.
+type layout struct {
+	version     uint16
+	fixedSize   int // record bytes before the key
+	minBlockLen int64
+	maxBlockLen int64
+}
+
+var (
+	layoutV1 = layout{FormatVersion, recordFixedSize, MinBlockLen, MaxBlockLen}
+	layoutV2 = layout{FormatVersionReplicated, recordFixedSizeRepl, MinBlockLenReplicated, MaxBlockLenReplicated}
+)
+
+// layoutFor returns the layout of a supported format version.
+func layoutFor(version uint16) (layout, bool) {
+	switch version {
+	case FormatVersion:
+		return layoutV1, true
+	case FormatVersionReplicated:
+		return layoutV2, true
+	}
+	return layout{}, false
+}
+
+// Format is the table format of one engine profile (FORMAT.md, "Identitet
+// operacije u SSTable zapisu"): the only version it writes and the only one
+// it reads. Standalone is version 1, the CP1 table, whose records carry no
+// identity; Replicated is version 2, whose every record carries
+// record.Replication. A table of the other version is CORRUPT (FOOTER,
+// "unsupported format version") and is never read by guessing (I7). The
+// package-level NewBuilder, Open, OpenSized, Validate and Inspect are
+// Standalone's. The zero Format is no version and is refused.
+type Format struct{ version uint16 }
+
+var (
+	Standalone = Format{FormatVersion}
+	Replicated = Format{FormatVersionReplicated}
+)
+
+// FormatFor returns Replicated for a replica engine and Standalone for a
+// standalone one (engine.Config.Replica).
+func FormatFor(replica bool) Format {
+	if replica {
+		return Replicated
+	}
+	return Standalone
+}
+
+// Version returns the format version this Format writes and reads.
+func (f Format) Version() uint16 { return f.version }
+
+func (f Format) layout() (layout, error) {
+	l, ok := layoutFor(f.version)
+	if !ok {
+		return layout{}, fmt.Errorf("sstable: unsupported format version %d", f.version)
+	}
+	return l, nil
+}
 
 var castagnoli = crc32.MakeTable(crc32.Castagnoli)
 
@@ -180,20 +263,20 @@ func ParseTableFileName(name string) (tableID int64, ok bool) {
 	return id, true
 }
 
-// encodeHeader returns the 24-byte header.
-func encodeHeader(tableID int64) []byte {
+// encodeHeader returns the 24-byte header of a table of the given version.
+func encodeHeader(tableID int64, version uint16) []byte {
 	b := make([]byte, HeaderSize)
 	copy(b[0:8], headerMagic)
-	binary.BigEndian.PutUint16(b[8:10], FormatVersion)
+	binary.BigEndian.PutUint16(b[8:10], version)
 	binary.BigEndian.PutUint16(b[10:12], 0)
 	binary.BigEndian.PutUint64(b[12:20], uint64(tableID))
 	binary.BigEndian.PutUint32(b[20:24], checksum(b[0:20]))
 	return b
 }
 
-// decodeHeader validates the header against the tableId the footer
-// carries. The CRC is checked before the fields.
-func decodeHeader(b []byte, tableID int64) (reason string) {
+// decodeHeader validates the header against the tableId and the version
+// the footer carries. The CRC is checked before the fields.
+func decodeHeader(b []byte, tableID int64, version uint16) (reason string) {
 	if len(b) != HeaderSize {
 		return "header incomplete"
 	}
@@ -203,7 +286,7 @@ func decodeHeader(b []byte, tableID int64) (reason string) {
 	if string(b[0:8]) != headerMagic {
 		return "bad header magic"
 	}
-	if binary.BigEndian.Uint16(b[8:10]) != FormatVersion {
+	if binary.BigEndian.Uint16(b[8:10]) != version {
 		return "unsupported format version in header"
 	}
 	if binary.BigEndian.Uint16(b[10:12]) != 0 {
@@ -217,6 +300,7 @@ func decodeHeader(b []byte, tableID int64) (reason string) {
 
 // footer is the decoded fixed footer (FORMAT.md, "Footer").
 type footer struct {
+	version     uint16
 	tableID     int64
 	dataOffset  int64
 	dataLength  int64
@@ -255,7 +339,7 @@ const (
 
 func encodeFooter(f footer) []byte {
 	b := make([]byte, FooterSize)
-	binary.BigEndian.PutUint16(b[0:2], FormatVersion)
+	binary.BigEndian.PutUint16(b[0:2], f.version)
 	binary.BigEndian.PutUint16(b[2:4], 0)
 	binary.BigEndian.PutUint64(b[fTableID:], uint64(f.tableID))
 	binary.BigEndian.PutUint64(b[fDataOffset:], uint64(f.dataOffset))
@@ -278,9 +362,10 @@ func encodeFooter(f footer) []byte {
 }
 
 // decodeFooter validates the footer of a file of fileSize bytes: magic,
-// CRC, version, reserved, region bounds and adjacency, statistics and key
-// bounds (FORMAT.md, "Footer"). It returns a non-empty reason on failure.
-func decodeFooter(b []byte, fileSize int64) (f footer, reason string) {
+// CRC, version (it must be the one the reader's profile reads), reserved,
+// region bounds and adjacency, statistics and key bounds (FORMAT.md,
+// "Footer"). It returns a non-empty reason on failure.
+func decodeFooter(b []byte, fileSize int64, version uint16) (f footer, reason string) {
 	if len(b) != FooterSize {
 		return f, "footer incomplete"
 	}
@@ -290,9 +375,10 @@ func decodeFooter(b []byte, fileSize int64) (f footer, reason string) {
 	if binary.BigEndian.Uint32(b[fCRC:]) != checksum(b[0:fCRC]) {
 		return f, "footer checksum mismatch"
 	}
-	if binary.BigEndian.Uint16(b[0:2]) != FormatVersion {
+	if binary.BigEndian.Uint16(b[0:2]) != version {
 		return f, "unsupported format version"
 	}
+	f.version = version
 	if binary.BigEndian.Uint16(b[2:4]) != 0 {
 		return f, "footer reserved field not zero"
 	}
