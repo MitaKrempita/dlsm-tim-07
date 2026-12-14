@@ -28,12 +28,15 @@ const (
 )
 
 // Upper bounds. maxPauseTimeoutMs keeps the timeout far from overflowing
-// time.Duration; maxPrefixBytes is the largest WAL frame (CLAUDE.md §6,
-// 262302 bytes) minus one. The WAL package is not imported, because it
-// calls into this one.
+// time.Duration; maxPrefixBytes is the largest WAL frame minus one. The
+// largest frame is the version 2 record of a replica engine, 262354 bytes
+// (version 1 plus the 52-byte operation identity, CP2 §12.1, FORMAT.md);
+// a standalone version 1 frame is at most 262302 bytes (CLAUDE.md §6). A
+// prefix that does not fit the frame at hand does not trigger (prefix.go).
+// The WAL package is not imported, because it calls into this one.
 const (
 	maxPauseTimeoutMs = math.MaxInt32
-	maxPrefixBytes    = 262302 - 1
+	maxPrefixBytes    = 262354 - 1
 	maxPartitionID    = math.MaxInt32
 )
 

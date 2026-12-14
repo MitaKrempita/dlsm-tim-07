@@ -106,6 +106,12 @@ func TestParseRuleDefaults(t *testing.T) {
 		"parameters":{"PrefixBytes":4}}`)); !failpoint.IsValidation(err) {
 		t.Fatalf("PrefixBytes accepted: %v", err)
 	}
+	// The largest prefix is the largest WAL frame minus one: a version 2
+	// record of a replica engine is 262354 bytes (CP2 §12.1).
+	if r, err := failpoint.ParseRule([]byte(`{"name":"wal.after-record-prefix","action":"CRASH",
+		"parameters":{"prefixBytes":262353}}`)); err != nil || r.Parameters.PrefixBytes == nil || *r.Parameters.PrefixBytes != 262353 {
+		t.Fatalf("largest version 2 prefix: %+v %v", r, err)
+	}
 	// A long pause is accepted (FLS-007).
 	if _, err := failpoint.ParseRule([]byte(`{"name":"rotation.after-switch.before-flush","action":"PAUSE","pauseTimeoutMs":600000}`)); err != nil {
 		t.Fatal(err)
@@ -141,7 +147,7 @@ func TestParseRuleRejects(t *testing.T) {
 		"invalid requestId":     `{"name":"wal.before-append","action":"PAUSE","filters":{"requestId":"a b"}}`,
 		"prefix missing":        `{"name":"wal.after-record-prefix","action":"CRASH"}`,
 		"prefix zero":           `{"name":"wal.after-record-prefix","action":"CRASH","parameters":{"prefixBytes":0}}`,
-		"prefix above max":      `{"name":"wal.after-record-prefix","action":"CRASH","parameters":{"prefixBytes":262302}}`,
+		"prefix above max":      `{"name":"wal.after-record-prefix","action":"CRASH","parameters":{"prefixBytes":262354}}`,
 		"parameters not object": `{"name":"wal.after-record-prefix","action":"CRASH","parameters":5}`,
 		// Field names are case-sensitive: "Name" is an unknown field.
 		"Name without name":     `{"Name":"wal.before-append","action":"PAUSE"}`,
