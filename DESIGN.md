@@ -598,6 +598,8 @@ Osam izbora koje §37 prepušta timu, politike koje specifikacija traži „doku
 
 ## Granice modula upravljačkog sloja i sloja podataka
 
+**Oblast B, predlog veze sa A, D i E.** U `cmd/dlsm/storage.go` interfejs `storageNode` razdvaja izvore nadležnosti i stanja od HTTP-a. `PartitionOf`, `Current` i `Refresh` povezuju ruter sa potvrđenom mapom. `Handle` bira particiju i operaciju, a `Scan` poziva koordinator. `Status` čita već objavljen nepromenljiv snimak i tokom oporavka. Spisak adresa iz konfiguracije služi samo za uspostavljanje veze.
+
 `internal/protocol` određuje oblik sedam tipova poruka, identitete, kodove i prevođenje internih grešaka u javne. Interne HTTP pozive šalje `internal/transport`. Za GET ključ je u putanji, a epoha i revizija u upitu moraju odgovarati JSON omotaču. Dijagnostički `GET /admin/v1/metadata` prikazuje lokalno poznatu mapu sa `consistency=LOCAL`. Za odluku o nadležnosti potreban je potvrđen pogled.
 
 ## Beleženje i validacija pogleda na metapodatke
@@ -618,6 +620,10 @@ Osam izbora koje §37 prepušta timu, politike koje specifikacija traži „doku
 ## Scatter–gather validacija i k-struko spajanje
 
 ## Životni ciklus čvora i particija
+
+`serveStorage` postavlja zajednički transport, registre i brojače, vezuje sva tri porta i pokreće `Recover`. Dok oporavak traje, javni ulaz i peer ne primaju operacije. Neuspešno vezivanje zatvara već otvorene portove. Gašenje zatvara prijem, otpušta pauze, gasi HTTP, čeka završetak oporavka i poziva `Close` uz ograničen rok. Stvarni konstruktor čvora još nije povezan. Klasterski režim tada odbija pokretanje pre otvaranja skladišta.
+
+**Status i brojači.** `ClusterCounters.SnapshotWith` uparuje brojače sa objavljenim statusom bez zaključavanja particija. `Reset` izdvaja prethodne vrednosti, nulira brojače i povećava `resetEpoch` pod istom bravom. Epoha particije, dnevnik i pravila ostaju isti. `Peer` broji prijem PREPARE i COMMIT, transport broji pokušaj slanja pred HTTP pozivom. `backupPeer` koristi bravu jedne particije i broji duplikat prema potvrdi. `CommitObserved` broji prvu lokalnu primenu odmah po povratku iz mehanizma, pre oznake APPLIED. Ponovljena isporuka mora sačuvati prvi lokalni redni broj (D7).
 
 **Testni režim.** Standalone katalog ima 21 ime, klasterski 38. Registracija imena sama ne dokazuje da ga je servis dostigao. Filteri razlikuju čvor, particiju 0, zahtev, identitet operacije i vrstu zapisa. Status tokena sadrži izbor rutera u `lastRoute` ili granicu pisanja u `lastJournalRecord`. Mrežna pravila se razmatraju po tokenu. Sva poklapanja se broje, a najviše jedno pravilo deluje u svakoj fazi pokušaja. Brisanje ili zamena budi odloženi poziv. Čekanje je van brave registra.
 

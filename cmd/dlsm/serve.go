@@ -40,6 +40,7 @@ import (
 	"dlsm/internal/failpoint"
 	"dlsm/internal/fsio"
 	"dlsm/internal/httpapi"
+	"dlsm/internal/protocol"
 	"dlsm/internal/stats"
 )
 
@@ -70,6 +71,7 @@ const standalonePartition = 0
 
 // serveDeps are the parts of serve that tests replace.
 type serveDeps struct {
+	newStorage      storageFactory
 	lookupEnv       func(string) (string, bool)
 	openEngine      EngineFactory
 	listen          func(network, address string) (net.Listener, error)
@@ -91,6 +93,7 @@ type serveConfig struct {
 	DataDir          string
 	ConfigPath       string
 	Ports            ports
+	Peers            map[string]string
 	TestMode         bool
 	MemtableMaxBytes int64
 	Bootstrap        []failpoint.TokenRule
@@ -98,6 +101,7 @@ type serveConfig struct {
 
 // serveFlags holds the three required flags.
 type serveFlags struct {
+	Cluster    bool
 	NodeID     string
 	DataDir    string
 	ConfigPath string
@@ -109,6 +113,7 @@ func parseServeFlags(args []string, stderr io.Writer) (serveFlags, error) {
 	var f serveFlags
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
 	fs.SetOutput(stderr)
+	fs.BoolVar(&f.Cluster, "cluster", false, "run a cluster storage node")
 	fs.StringVar(&f.NodeID, "node-id", "", "configured node identity (required)")
 	fs.StringVar(&f.DataDir, "data-dir", "", "root of the persistent state (required)")
 	fs.StringVar(&f.ConfigPath, "config", "", "path to cluster.json (required)")
@@ -176,14 +181,24 @@ func loadServeConfig(f serveFlags, lookupEnv func(string) (string, bool)) (serve
 	// Unset and empty are the same for the bootstrap variable: no rules
 	// (DESIGN.md, "internal/failpoint", Bootstrap).
 	v, _ = lookupEnv(failpoint.BootstrapEnv)
-	if cfg.Bootstrap, err = failpoint.ParseBootstrap(v, cfg.TestMode); err != nil {
+	parseBootstrap := failpoint.ParseBootstrap
+	if f.Cluster {
+		parseBootstrap = failpoint.ParseClusterBootstrap
+	}
+	if cfg.Bootstrap, err = parseBootstrap(v, cfg.TestMode); err != nil {
 		return serveConfig{}, err
 	}
 	v, set = lookupEnv(envMemtableMaxBytes)
 	if cfg.MemtableMaxBytes, err = parseMemtableMaxBytes(v, set); err != nil {
 		return serveConfig{}, err
 	}
-	if cfg.Ports, err = loadPorts(cfg.ConfigPath); err != nil {
+	if f.Cluster {
+		cfg.Peers, err = loadStoragePeers(cfg.ConfigPath)
+		cfg.Ports = ports{Public: 8080, Admin: 8082}
+	} else {
+		cfg.Ports, err = loadPorts(cfg.ConfigPath)
+	}
+	if err != nil {
 		return serveConfig{}, err
 	}
 	return cfg, nil
@@ -203,12 +218,31 @@ func serve(ctx context.Context, args []string, stdout, stderr io.Writer, deps se
 	}
 	logger := newLogger(stdout, flags.NodeID, slog.LevelInfo)
 
+	// A cluster volume must never be initialized as a standalone engine.
+	// Until the node runtime can verify the committed map (CP2 §13), reject
+	// both explicit cluster startup and a missing flag on a cluster node.
+	if flags.Cluster && !protocol.ValidStorageNodeID(flags.NodeID) {
+		configError(logger, stderr, errors.New("--cluster requires --node-id=storage-1 through storage-5"))
+		return exitUsage
+	}
+	if !flags.Cluster && (strings.HasPrefix(flags.NodeID, "storage-") || strings.HasPrefix(flags.NodeID, "meta-")) {
+		configError(logger, stderr, errors.New("a cluster node cannot serve in standalone mode"))
+		return exitUsage
+	}
+	if flags.Cluster && deps.newStorage == nil {
+		configError(logger, stderr, errors.New("cluster startup requires metadata bootstrap and the storage node runtime"))
+		return exitUsage
+	}
+
 	cfg, err := loadServeConfig(flags, deps.lookupEnv)
 	if err != nil {
 		configError(logger, stderr, err)
 		return exitUsage
 	}
 
+	if flags.Cluster {
+		return serveStorage(ctx, cfg, logger, stderr, deps)
+	}
 	zero := standalonePartition
 	reg := failpoint.New(failpoint.Options{
 		TestMode: cfg.TestMode, Logger: logger, DefaultPartitionID: &zero,

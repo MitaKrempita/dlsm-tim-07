@@ -487,6 +487,10 @@ func TestServeEndToEnd(t *testing.T) {
 		for _, args := range [][]string{
 			{"serve"},
 			{"serve", "--data-dir=" + dir, "--config=" + config},
+			{"serve", "--cluster", "--node-id=storage-4", "--data-dir=" + dir, "--config=" + config},
+			{"serve", "--cluster", "--node-id=standalone", "--data-dir=" + dir, "--config=" + config},
+			{"serve", "--node-id=storage-4", "--data-dir=" + dir, "--config=" + config},
+			{"serve", "--node-id=meta-1", "--data-dir=" + dir, "--config=" + config},
 			{"serve", "--node-id=standalone", "--data-dir=" + dir, "--config=" + filepath.Join(dir, "absent.json")},
 			{"inspect"},
 			{"nope"},

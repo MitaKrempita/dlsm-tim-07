@@ -32,10 +32,11 @@ const (
 // §25.2). Package flag stops at the first non-flag argument, so flags come
 // before <file-or-tableId>.
 const usage = `usage:
-  dlsm serve --node-id=<id> --data-dir=<dir> --config=<cluster.json>
+  dlsm serve [--cluster] --node-id=<id> --data-dir=<dir> --config=<cluster.json>
   dlsm healthcheck [--config=<cluster.json>]
   dlsm inspect manifest [--data-dir=<dir>]
-  dlsm inspect wal [--data-dir=<dir>]
+  dlsm inspect wal [--data-dir=<dir>] [--partition=<0..15>]
+  dlsm inspect replication [--data-dir=<dir>] --partition=<0..15>
   dlsm inspect sstable [--data-dir=<dir>] <file-or-tableId>
 healthcheck reads /etc/dlsm/cluster.json and inspect reads /var/lib/dlsm
 unless the flag is given.
