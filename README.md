@@ -35,6 +35,39 @@ Svih 33 scenarija ima telo i pokreće produkcioni binar kao proces dete. Na `mai
 | `./dbctl inspect sstable <fajl-ili-tableId>` | `VALID` daje 0, `CORRUPT` i nedostajuća tabela daju 1, cilj koji nije ni `tableId` ni ime tabele daje 2 |
 | `./dbctl smoke` | prolazi ceo tok (`PUT`, `docker compose kill`, `up`, `GET`) u sopstvenom Compose projektu |
 
+## CP2 u razvoju
+
+Za [CP2](docs/spec/Checkpoint_2.md) postoje protokol, transport, usmeravanje, HTTP interfejsi i profil `cluster`. Sledeće komande proveravaju komponente, raspored servisa i izbor scenarija.
+
+```sh
+./dbctl check
+./dbctl build
+./test/cluster-run-test.sh
+./test/cluster-layout.sh
+./dbctl test checkpoint-2 --list
+./dbctl test checkpoint-2 --case CP2-RTE-005 --seed 12345
+./dbctl test checkpoint-2 --seed 12345
+```
+
+`cluster-run-test.sh` proverava redosled komandi i obradu grešaka pomoću testnih funkcija u shell-u. `cluster-layout.sh` kreira dva stvarna Compose projekta bez pokretanja servisa. Proverava komande, portove, politiku restarta i prazne volumene. Posle uklanjanja jednog projekta proverava da li drugi i dalje ima svoju mrežu i upisane podatke. Zatim pokreće testni kontejner, zamenjuje svih osam volumena preostalog projekta i proverava da li isti kontejner dobija potvrdu zamene i odbijanje nepoznate komande.
+
+`--list` ispisuje 30 ID-jeva bez kreiranja klastera. Za svaki izabrani ID domaćinski `dbctl` pravi posebnu mrežu i po jedan volumen za svaki od tri metadata i pet storage čvorova. Više opcija `--case` čini jedan izbor. Izvršavač uklanja ponovljene ID-jeve i prati redosled iz §32. Svaki rezultat i trag ostaju u `reports/artifacts/<seed>/<runId>/<ID>/`. Zbirni izveštaj `reports/checkpoint-2-<seed>.json` zamenjuje se pri sledećem pozivu sa istim seed-om.
+
+Poslednje dve komande trenutno vraćaju izlaz 1. RTE-002 do RTE-005, OBS-001 i MDL-002 prijavljuju `FAILED` u pripremi dok ne budu povezani bootstrap i pokretanje čvorova. Preostala 24 prijavljuju `not-implemented`.
+
+Za MDL-002 mogu se posebno zadati vrsta zapisa za pauzu i za grešku upisa (`PREPARE`, `COMMIT` ili `APPLIED`), kao i redni broj pomoćne replike za pauzu (1 ili 2). Sledeća komanda sada proverava izbor i parametre. Izvršavanje kampanje zavisi od živog klastera.
+
+```sh
+./dbctl test checkpoint-2 --case CP2-MDL-002 --seed 42 \
+  --param io-record=APPLIED --param pause-record=COMMIT --param backup-offset=2
+```
+
+Kada kampanja počne, `cluster/boundaries.json` u direktorijumu slučaja povezuje provere sa aktivacijama iz `trace.json`, odgovorima na otpuštanje, mrežnim pokušajima i snimcima stanja. U pripremi se pokrivenost vodi kao 0/27. Pokretanje testova komponenti ne menja taj broj.
+
+Privremeni predlog za integraciju sa oblašću A je `config/bootstrap.json` sa celom komandom iz CP2 §9.1 i digest-om kanonskih bajtova predmeta. Fajl još nije isporučen. Izvršavač proverava oblik komande i poredi odgovor sa linearizabilnom mapom. Za nezavisnu proveru digest-a potrebni su kanonski bajtovi.
+
+`./dbctl up cluster` čeka povezivanje pokretanja čvora, bootstrap-a, primarne replike i čitanja. Do tada odmah vraća grešku i ostavlja volumene netaknute. Inspekcija postojećeg volumena radi za `replication`, `wal`, `manifest` i `sstable`, na primer `./dbctl inspect replication --node storage-4 --partition 13`. Kod `sstable` na kraj dodati ime fajla ili ID tabele. Inspekcije `metadata` i `routing` čekaju potvrđenu mapu i odgovarajuće inspektore.
+
 ## Preduslovi na domaćinu
 
 Potrebni su samo (PI §14.3):

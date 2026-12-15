@@ -30,12 +30,22 @@ import (
 
 	"dlsm/test/harness"
 	"dlsm/test/scenarios"
+	"dlsm/test/scenarios/cp2"
 )
 
 // run is main without the process: it returns the exit status.
 func run(ctx context.Context, args []string, stdout, stderr io.Writer, registry []scenarios.Scenario, def options) int {
+	if len(args) > 0 && args[0] == "bootstrap-project" {
+		return bootstrapProject(ctx, args[1:], stderr)
+	}
 	if len(args) > 0 && args[0] == SmokeCommand {
 		return runSmoke(ctx, args[1:], stdout, stderr)
+	}
+	if len(args) > 0 && args[0] == clusterSuite {
+		registry = cp2.All()
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, cp2.SuiteBudget)
+		defer cancel()
 	}
 	if err := scenarios.Validate(registry); err != nil {
 		fmt.Fprintf(stderr, "dlsm-tests: invalid scenario registry: %v\n", err)
@@ -62,7 +72,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer, registry 
 		stdout:        stdout,
 		stderr:        stderr,
 		artifactsRoot: artifactsRoot(inv.Opts.ReportsDir, inv.Seed, inv.Opts.RunID),
-		path:          reportPath(inv.Opts.ReportsDir, inv.Seed),
+		path:          reportPath(inv.Opts.ReportsDir, inv.Suite, inv.Seed),
 	}
 	return r.execute(args)
 }
@@ -98,7 +108,21 @@ type plan struct {
 func (r *runner) execute(args []string) int {
 	seed := harness.FormatSeed(r.inv.Seed)
 	caseIDs := slices.Clone(r.inv.Cases)
-	if len(caseIDs) == 0 {
+	if r.inv.Suite == clusterSuite {
+		// Use the registry order even for repeated out-of-order --case flags.
+		selected := caseIDs
+		caseIDs = nil
+		for _, s := range r.registry {
+			if len(selected) == 0 || slices.Contains(selected, s.ID) {
+				caseIDs = append(caseIDs, s.ID)
+			}
+		}
+		for _, name := range selected {
+			if _, known := scenarios.Lookup(r.registry, name); !known {
+				caseIDs = append(caseIDs, name)
+			}
+		}
+	} else if len(caseIDs) == 0 {
 		for _, s := range r.registry {
 			caseIDs = append(caseIDs, s.ID)
 		}
@@ -107,7 +131,7 @@ func (r *runner) execute(args []string) int {
 
 	r.report = &Report{
 		SchemaVersion:   1,
-		Suite:           Suite,
+		Suite:           r.inv.Suite,
 		Seed:            seed,
 		RunID:           r.inv.Opts.RunID,
 		SelectedCaseIDs: caseIDs,
@@ -137,7 +161,7 @@ func (r *runner) execute(args []string) int {
 			res := &r.report.Cases[i]
 			if !p.known {
 				res.Phase = PhaseSelection
-				res.Diagnostic = "unknown scenario ID; ./dbctl test " + Suite + " --list prints the 33 IDs"
+				res.Diagnostic = "unknown scenario ID; ./dbctl test " + r.inv.Suite + " --list prints the IDs"
 				continue
 			}
 			res.Phase = PhaseConfiguration
@@ -148,6 +172,26 @@ func (r *runner) execute(args []string) int {
 		r.writeReport()
 		return 2
 	}
+	stage := ""
+	if r.inv.Suite == clusterSuite {
+		stage = os.Getenv("DLSM_TESTS_STAGE")
+		switch stage {
+		case "":
+		case "plan":
+			if err := os.MkdirAll(filepath.Dir(r.artifactsRoot), 0o755); err != nil {
+				fmt.Fprintln(r.stderr, err)
+				return 2
+			}
+			if err := os.Mkdir(r.artifactsRoot, 0o755); err != nil {
+				fmt.Fprintf(r.stderr, "cannot reserve fresh CP2 artifact directory: %v\n", err)
+				return 2
+			}
+		case "merge":
+			return r.mergeCluster(plans, os.Getenv("DLSM_TESTS_OUTCOMES"))
+		default:
+			return r.runClusterPart(plans, stage)
+		}
+	}
 	// Every entry names a trace from the first write on, so a runner that
 	// dies mid-suite leaves a trace for each unrun entry too (CLAUDE.md §6,
 	// "Izveštaj"). A scenario's own trace replaces it when the scenario runs.
@@ -155,6 +199,15 @@ func (r *runner) execute(args []string) int {
 		r.report.Cases[i].ArtifactPaths = r.stubTrace(p.caseID, r.report.Cases[i].Diagnostic)
 	}
 	r.writeReport()
+
+	if stage == "plan" {
+		if r.writeErr != nil {
+			return 2
+		}
+		deadline, _ := r.ctx.Deadline()
+		fmt.Fprintf(r.stdout, "run %d %s %s\n", deadline.Unix(), harness.FormatSeed(r.inv.Seed), strings.Join(caseIDs, " "))
+		return 0
+	}
 
 	if err := checkWorkRoot(r.inv.Opts.WorkRoot); err != nil {
 		fmt.Fprintf(r.stderr, "dlsm-tests: %v\n", err)
@@ -287,6 +340,12 @@ func (r *runner) newResult(p plan) CaseResult {
 		ArtifactPaths: []string{},
 		Parameters:    map[string]string{},
 	}
+	if r.inv.Suite == clusterSuite {
+		res.Cluster = &scenarios.ClusterEvidence{Partitions: []uint32{}, OperationIDs: []string{}, Coverage: map[string]int{}}
+		for _, name := range p.sc.RequiredCoverage {
+			res.Cluster.Coverage[name] = 0
+		}
+	}
 	if p.known {
 		res.Title = p.sc.Title
 		res.Owner = p.sc.Owner
@@ -306,7 +365,7 @@ func (r *runner) caseConfig(p plan) *CaseConfig {
 		WorkDir:        filepath.Join(r.inv.Opts.WorkRoot, r.inv.Opts.RunID, p.caseID),
 		DlsmBinary:     r.inv.Opts.DlsmBinary,
 		ConfigTemplate: r.inv.Opts.ConfigTemplate,
-		Reproduce:      reproduceCommand(p.caseID, r.inv.Seed, values),
+		Reproduce:      reproduceCommand(r.inv.Suite, p.caseID, r.inv.Seed, values),
 	}
 }
 
@@ -413,7 +472,7 @@ func (r *runner) runCase(p plan) (res CaseResult) {
 	}()
 
 	returned, runErr := awaitScenario(done, ctx.Done())
-	budgetOver := errors.Is(ctx.Err(), context.DeadlineExceeded) && r.ctx.Err() == nil
+	budgetOver := errors.Is(ctx.Err(), context.DeadlineExceeded)
 	timedOut := budgetOver && (!returned || runErr != nil)
 	interrupted := r.ctx.Err() != nil && (!returned || runErr != nil)
 	cancel()
@@ -440,6 +499,9 @@ func (r *runner) runCase(p plan) (res CaseResult) {
 	}
 	res.ArtifactPaths = c.ArtifactPaths()
 	prog := env.Progress()
+	if prog.Cluster != nil {
+		res.Cluster = prog.Cluster
+	}
 
 	var f *scenarios.Failure
 	var pe *panicError

@@ -8,6 +8,14 @@
 
 name: dlsm
 
+x-cluster-node: &cluster-node
+  profiles: ["cluster"]
+  image: dlsm-standalone:local
+  environment:
+    TEST_MODE: "true"
+    MEMTABLE_MAX_BYTES: "${MEMTABLE_MAX_BYTES:-1048576}"
+    DLSM_TEST_BOOTSTRAP_FAILPOINTS_B64:
+
 services:
   standalone:
     profiles: ["standalone"]
@@ -27,6 +35,54 @@ services:
       - "127.0.0.1:${DLSM_HOST_PUBLIC_PORT:-18080}:8080"
       - "127.0.0.1:${DLSM_HOST_ADMIN_PORT:-18082}:8082"
 
+  meta-1:
+    <<: *cluster-node
+    command: ["meta", "--node-id=meta-1", "--data-dir=/var/lib/dlsm", "--config=/etc/dlsm/cluster.json"]
+    volumes:
+      - meta-1-data:/var/lib/dlsm
+
+  meta-2:
+    <<: *cluster-node
+    command: ["meta", "--node-id=meta-2", "--data-dir=/var/lib/dlsm", "--config=/etc/dlsm/cluster.json"]
+    volumes:
+      - meta-2-data:/var/lib/dlsm
+
+  meta-3:
+    <<: *cluster-node
+    command: ["meta", "--node-id=meta-3", "--data-dir=/var/lib/dlsm", "--config=/etc/dlsm/cluster.json"]
+    volumes:
+      - meta-3-data:/var/lib/dlsm
+
+  storage-1:
+    <<: *cluster-node
+    command: ["serve", "--cluster", "--node-id=storage-1", "--data-dir=/var/lib/dlsm", "--config=/etc/dlsm/cluster.json"]
+    volumes:
+      - storage-1-data:/var/lib/dlsm
+
+  storage-2:
+    <<: *cluster-node
+    command: ["serve", "--cluster", "--node-id=storage-2", "--data-dir=/var/lib/dlsm", "--config=/etc/dlsm/cluster.json"]
+    volumes:
+      - storage-2-data:/var/lib/dlsm
+
+  storage-3:
+    <<: *cluster-node
+    command: ["serve", "--cluster", "--node-id=storage-3", "--data-dir=/var/lib/dlsm", "--config=/etc/dlsm/cluster.json"]
+    volumes:
+      - storage-3-data:/var/lib/dlsm
+
+  storage-4:
+    <<: *cluster-node
+    command: ["serve", "--cluster", "--node-id=storage-4", "--data-dir=/var/lib/dlsm", "--config=/etc/dlsm/cluster.json"]
+    volumes:
+      - storage-4-data:/var/lib/dlsm
+
+  storage-5:
+    <<: *cluster-node
+    command: ["serve", "--cluster", "--node-id=storage-5", "--data-dir=/var/lib/dlsm", "--config=/etc/dlsm/cluster.json"]
+    volumes:
+      - storage-5-data:/var/lib/dlsm
+
   # Run only through ./dbctl test: it adds a fresh volume named after the
   # run ID at /var/lib/dlsm-tests (the runner's work root, deliberately
   # absent from the image) and removes it afterwards.
@@ -43,3 +99,11 @@ services:
 
 volumes:
   standalone-data:
+  meta-1-data:
+  meta-2-data:
+  meta-3-data:
+  storage-1-data:
+  storage-2-data:
+  storage-3-data:
+  storage-4-data:
+  storage-5-data:

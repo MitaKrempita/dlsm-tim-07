@@ -14,9 +14,8 @@ cd "$(dirname "$0")"
 # The project is always "dlsm" (the "name:" in docker-compose.yml) with the
 # profiles dbctl passes explicitly: reset and inspect address the standalone
 # volume by its fixed name, so an inherited project name, file list or
-# profile set must not redirect them to another project. The one exception
-# is "smoke", which runs in its own project dlsm-smoke-<id> (smoke_compose)
-# and never addresses "dlsm".
+# profile set must not redirect them to another project. Smoke and CP2
+# tests use their own generated project names for isolation.
 unset COMPOSE_PROJECT_NAME COMPOSE_FILE COMPOSE_PROFILES
 
 standalone_image=dlsm-standalone:local
@@ -37,7 +36,7 @@ compose() {
 
 # compose_all addresses every service of the project, whatever its profile.
 compose_all() {
-	compose --profile standalone --profile tests "$@"
+	compose --profile standalone --profile cluster --profile tests "$@"
 }
 
 usage() {
@@ -46,6 +45,7 @@ usage: ./dbctl <command>
   build                   build all images without starting services
   up standalone           start the standalone profile and wait until /health/ready
                           is 200 (at most 20 s); builds the image only if it is missing
+  up cluster              unavailable until metadata bootstrap and node startup are connected
   down                    stop and remove containers of every profile, keep volumes
   reset                   down, then remove project volumes and every file in reports/
                           that git does not track
@@ -54,13 +54,16 @@ usage: ./dbctl <command>
                           v2); exit 0 whether or not the service runs
   logs [compose logs options]
                           print service logs, e.g. ./dbctl logs -f standalone
+  test checkpoint-2 ...   list or select the 30 cluster scenarios
   test checkpoint-1 ...   run the scenario suite (--list | --seed N | --case ID --seed N)
                           [--param [ID.]name=value]... overrides a scenario parameter default;
                           writes reports/checkpoint-1-<seed>.json
-  inspect manifest        decode the standalone manifest
-  inspect wal             classify and decode the standalone WAL segments
+  inspect replication --node storage-N --partition P
+  inspect manifest        decode the manifest
+  inspect wal             classify and decode WAL segments
   inspect sstable <file-or-tableId>
-                          check and decode one standalone SSTable
+                          check and decode one SSTable
+                          for cluster data add --node storage-N --partition P after the kind
                           inspect reads a stopped service's volume read-only, or a copy
                           taken while the running service is paused; exit status is the
                           inspector's (0 VALID/TORN_TAIL, 1 CORRUPT or missing, 2 usage,
@@ -392,15 +395,14 @@ run_tests() {
 	test_run_id=$(new_run_id)
 	test_volume="dlsm-tests-$test_run_id"
 	test_container="dlsm-tests-$test_run_id"
-
 	mkdir -p reports
 	compose --profile tests build student-tests >&2
-	docker volume create --label "dlsm.test-run=$test_run_id" "$test_volume" >/dev/null
+	test_status=0
 	trap 'test_status=$?; cleanup_test_run; exit "$test_status"' EXIT
 	trap 'exit 130' INT
 	trap 'exit 143' TERM
 
-	test_status=0
+	docker volume create --label "dlsm.test-run=$test_run_id" "$test_volume" >/dev/null
 	compose --profile tests run --rm -T \
 		--name "$test_container" \
 		--env "DLSM_TESTS_RUN_ID=$test_run_id" \
@@ -411,8 +413,9 @@ run_tests() {
 
 cleanup_test_run() {
 	docker rm -f "$test_container" >/dev/null 2>&1 || true
-	if ! docker volume rm "$test_volume" >/dev/null; then
+	if docker volume inspect "$test_volume" >/dev/null 2>&1 && ! docker volume rm "$test_volume" >/dev/null; then
 		echo "dbctl: could not remove volume $test_volume" >&2
+		test_status=1
 	fi
 }
 
@@ -427,30 +430,63 @@ run_inspector() {
 	shift
 	docker run --rm --network none --no-healthcheck \
 		--mount "type=volume,source=$inspect_source,target=/var/lib/dlsm,readonly" \
-		"$standalone_image" inspect "$inspect_kind" --data-dir=/var/lib/dlsm "$@"
+		"$standalone_image" inspect "$inspect_kind" --data-dir="$inspect_dir" "$@"
 }
 
-# inspect_standalone implements "dbctl inspect" (spec CP1 §25, DESIGN.md
-# "dbctl, Docker i Compose"). It never writes the standalone volume and never
-# stops or restarts the service: a stopped service's volume is mounted
-# read-only; a running service is paused, its volume is copied read-only into
-# a fresh labelled volume, the service is unpaused (always, also when the
-# copy fails or dbctl is interrupted), and the inspector reads the copy,
-# which is then removed.
-inspect_standalone() {
-	if [ "$#" -eq 0 ]; then
+# Select exactly one source before taking the snapshot lock. The CP1
+# manifest and SSTable inspectors already accept the engine's directory.
+inspect_data() {
+	inspect_service=standalone
+	inspect_volume=$standalone_volume
+	inspect_dir=/var/lib/dlsm
+	inspect_profile=standalone
+	kind=${1:-}
+	case "$kind" in
+		manifest|wal|sstable|replication) shift ;;
+		metadata|routing)
+			echo "dbctl: inspect $kind requires a committed metadata view and the metadata inspector" >&2
+			exit 3
+			;;
+		*) usage; exit 2 ;;
+	esac
+	if [ "${1:-}" = --node ]; then
+		case "${2:-}" in storage-[1-5]) inspect_service=$2 ;; *) usage; exit 2 ;; esac
+		[ "${3:-}" = --partition ] || { usage; exit 2; }
+		case "${4:-}" in [0-9]|1[0-5]) partition=$4 ;; *) usage; exit 2 ;; esac
+		shift 4
+		inspect_profile=cluster
+		inspect_volume="dlsm_${inspect_service}-data"
+		case "$kind" in
+			replication|wal)
+				[ "$#" -eq 0 ] || { usage; exit 2; }
+				set -- "--partition=$partition"
+				;;
+			manifest|sstable)
+				if [ "$kind" = manifest ]; then
+					[ "$#" -eq 0 ] || { usage; exit 2; }
+				else
+					[ "$#" -eq 1 ] || { usage; exit 2; }
+					set -- -- "$1"
+				fi
+				inspect_dir="$inspect_dir/partitions/p-$(printf '%02d' "$partition")/engine"
+				;;
+		esac
+	elif [ "$kind" = sstable ]; then
+		[ "$#" -eq 1 ] || { usage; exit 2; }
+		set -- -- "$1"
+	elif [ "$kind" = replication ] || [ "$#" -ne 0 ]; then
 		usage
 		exit 2
 	fi
-	case "$1" in
-		manifest|wal|sstable) ;;
-		*)
-			usage
-			exit 2
-			;;
-	esac
-	if ! docker volume inspect "$standalone_volume" >/dev/null 2>&1; then
-		echo "dbctl: volume $standalone_volume does not exist; start the standalone profile first" >&2
+	set -- "$kind" "$@"
+	inspect_snapshot "$@"
+}
+
+# Never restart a service for inspection. Pause a running node only for
+# the copy, then inspect the private snapshot after resuming the node.
+inspect_snapshot() {
+	if ! docker volume inspect "$inspect_volume" >/dev/null 2>&1; then
+		echo "dbctl: volume $inspect_volume does not exist; start the $inspect_profile profile first" >&2
 		exit 1
 	fi
 	ensure_standalone_image || exit "$inspect_infra_status"
@@ -469,7 +505,7 @@ inspect_standalone() {
 	# see the first one's pause as "paused by someone else" and copy while the
 	# first one unpauses the service.
 	take_inspect_lock || exit "$inspect_infra_status"
-	cid=$(standalone_container) || exit "$inspect_infra_status"
+	cid=$(compose --profile "$inspect_profile" ps --all --quiet "$inspect_service") || exit "$inspect_infra_status"
 	state=none
 	if [ -n "$cid" ]; then
 		state=$(docker inspect --format '{{.State.Status}}' "$cid") || exit "$inspect_infra_status"
@@ -477,7 +513,7 @@ inspect_standalone() {
 	case "$state" in
 		running|paused) ;;
 		restarting)
-			echo "dbctl: standalone is restarting; try again when it is running or stopped" >&2
+			echo "dbctl: $inspect_service is restarting; try again when it is running or stopped" >&2
 			exit "$inspect_infra_status"
 			;;
 		*)
@@ -485,7 +521,7 @@ inspect_standalone() {
 			# volume and nothing is paused, so other inspects may proceed.
 			release_inspect_lock
 			inspect_status=0
-			run_inspector "$standalone_volume" "$@" || inspect_status=$?
+			run_inspector "$inspect_volume" "$@" || inspect_status=$?
 			exit "$inspect_status"
 			;;
 	esac
@@ -500,16 +536,16 @@ inspect_standalone() {
 	# container is already paused.
 	if [ "$state" = running ]; then
 		paused_by_us=1
-		compose --profile standalone pause standalone >/dev/null || exit "$inspect_infra_status"
+		compose --profile "$inspect_profile" pause "$inspect_service" >/dev/null || exit "$inspect_infra_status"
 	fi
 	copy_status=0
 	docker run --rm --network none --no-healthcheck \
-		--mount "type=volume,source=$standalone_volume,target=/src,readonly" \
+		--mount "type=volume,source=$inspect_volume,target=/src,readonly" \
 		--mount "type=volume,source=$inspect_copy,target=/dst" \
 		--entrypoint /bin/cp "$standalone_image" -a /src/. /dst/ || copy_status=$?
-	unpause_standalone || exit "$inspect_infra_status"
+	unpause_service || exit "$inspect_infra_status"
 	if [ "$copy_status" -ne 0 ]; then
-		echo "dbctl: copying $standalone_volume failed" >&2
+		echo "dbctl: copying $inspect_volume failed" >&2
 		exit "$inspect_infra_status"
 	fi
 	inspect_status=0
@@ -517,24 +553,24 @@ inspect_standalone() {
 	exit "$inspect_status"
 }
 
-# unpause_standalone undoes dbctl's own pause, at most once. A container
+# unpause_service undoes dbctl's own pause, at most once. A container
 # that is not paused (the pause failed, or it is already undone) needs
 # nothing.
-unpause_standalone() {
+unpause_service() {
 	if [ "$paused_by_us" -ne 1 ]; then
 		return 0
 	fi
 	now=$(docker inspect --format '{{.State.Status}}' "$cid" 2>/dev/null) || now=gone
 	if [ "$now" = paused ] &&
-		! compose --profile standalone unpause standalone >/dev/null; then
-		echo "dbctl: could not unpause standalone; run: docker compose --profile standalone unpause standalone" >&2
+		! compose --profile "$inspect_profile" unpause "$inspect_service" >/dev/null; then
+		echo "dbctl: could not unpause $inspect_service; run: docker compose --profile $inspect_profile unpause $inspect_service" >&2
 		return 1
 	fi
 	paused_by_us=0
 }
 
 cleanup_inspect() {
-	unpause_standalone || inspect_status=$inspect_infra_status
+	unpause_service || inspect_status=$inspect_infra_status
 	if [ -n "$inspect_copy" ] &&
 		docker volume inspect "$inspect_copy" >/dev/null 2>&1 &&
 		! docker volume rm "$inspect_copy" >/dev/null; then
@@ -611,7 +647,15 @@ case "$cmd" in
 			'
 		;;
 	test)
-		run_tests "$@"
+		if [ "${1:-}" = checkpoint-2 ]; then
+			. ./test/cluster-run.sh
+			test_run_id=$(new_run_id)
+			test_volume="dlsm-tests-$test_run_id"
+			mkdir -p reports
+			run_cluster_tests "$@"
+		else
+			run_tests "$@"
+		fi
 		;;
 	up)
 		if [ "$#" -ne 1 ]; then
@@ -623,7 +667,7 @@ case "$cmd" in
 				up_standalone
 				;;
 			cluster)
-				echo "dbctl: the cluster profile does not exist in checkpoint 1" >&2
+				echo "dbctl: cluster startup needs the metadata bootstrap and storage node runtime" >&2
 				exit 2
 				;;
 			*)
@@ -658,7 +702,7 @@ case "$cmd" in
 		compose_all logs "$@"
 		;;
 	inspect)
-		inspect_standalone "$@"
+		inspect_data "$@"
 		;;
 	smoke)
 		run_smoke "$@"

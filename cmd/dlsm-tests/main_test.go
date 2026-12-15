@@ -91,7 +91,7 @@ func TestUsageErrors(t *testing.T) {
 	for name, args := range map[string][]string{
 		"no suite":          {},
 		"flag first":        {"--list"},
-		"other suite":       {"checkpoint-2", "--list"},
+		"other suite":       {"checkpoint-3", "--list"},
 		"no seed":           {"checkpoint-1"},
 		"no seed with case": {"checkpoint-1", "--case", "CP1-WAL-005"},
 		"bad seed":          {"checkpoint-1", "--seed", "-1"},
@@ -549,7 +549,7 @@ func TestInterruptStopsTheSuite(t *testing.T) {
 }
 
 func TestReproduceCommand(t *testing.T) {
-	got := reproduceCommand("CP1-MDL-002", 12345, map[string]string{"cycles": "60", "a": "x"})
+	got := reproduceCommand(Suite, "CP1-MDL-002", 12345, map[string]string{"cycles": "60", "a": "x"})
 	want := "./dbctl test checkpoint-1 --case CP1-MDL-002 --seed 12345 --param CP1-MDL-002.a=x --param CP1-MDL-002.cycles=60"
 	if got != want {
 		t.Fatalf("got  %s\nwant %s", got, want)

@@ -154,6 +154,8 @@ CP2 komande (CP2 §35; dodaje oblast B):
 ./dbctl inspect wal --node storage-4 --partition 13   # CP1 inspektori uz izbor čvora i particije
 ```
 
+**Stanje integracije CP2 oblasti B, 2026-12-15.** `test/cluster-run.sh` i `test/cluster-lifecycle.sh` vode projekte i prelaze u MDL-002. Predlog `config/bootstrap.json` zahteva potvrdu sa A i kanonske bajtove za predmet. `dbctl up cluster`, metadata servisi i konstruktor skladišnog čvora još čekaju povezivanje. Komponentne provere, testni HTTP odgovori i provera izolacije u Dockeru ne donose pokrivenost CP2 scenarija. Detalji i primeri parametara su u `README.md` i `DESIGN.md`.
+
 ## 6. Fiksne vrednosti (ne menjati)
 
 - **Javni API, port 8080:** `PUT /v1/kv/{key}` sa telom `{"value":"<Base64>"}`, `GET /v1/kv/{key}`, `DELETE /v1/kv/{key}`, `GET /v1/scan?start=&end=&limit=`. Prihvaćen `DELETE` je puna mutacija (`sequence`, WAL okvir, `Sync`, tombstone) i kad ključ ne postoji ili je već obrisan; vraća `200`, nikad `404` ni uspeh bez upisa (§4, PI §5, PI §18.5, API-002).
@@ -502,6 +504,8 @@ Kad zadatak odgovara jednoj od ovih procedura, prati je korak po korak.
 | Kategorije oštećenja replikacionog dnevnika (CLAUDE.md §10-G13) | Predlog: `REPLOG_HEADER`, `REPLOG_FRAME`, `REPLOG_LENGTH_GUARD`, `REPLOG_CHECKSUM`, `REPLOG_PROTOCOL` (praznina, nemoguć prelaz, konflikt ili dupli zapis) (konstante u `internal/replog/format.go` i `state.go`, mapiranje u `FORMAT.md`); čeka saglasnost Bokija, Dimija i Mite pre upotrebe u oporavku | Paja (oblast C) |
 | Grupisanje podskeniranja po primarnoj (CP2 §25.1 korak 4, §40.2) | Polazna vrednost: jedan RPC po particiji (16 logičkih i 16 transportnih) | Dimi (oblast E) |
 | Konstante ponavljanja i razmaka konvergencije (CP2 §22, §40.2) | Otvoreno; upisati u `DESIGN.md` | Boki (oblast D) |
+| Izolacija i izveštaj za CP2 (PI §25.2, CP2 §31.2) | Predlog Fiće. Domaćinski `dbctl` upravlja projektom za svaki scenario, a `student-tests` proverava izbor, čuva rezultat pre čišćenja i sastavlja zbirni izveštaj. Detalji u `DESIGN.md` | Fića |
+| Veza rutera, čvora i primarne replike (CP2 §15, §27) | Predlog Fiće za pregled sa timom. `storageNode` daje `Current/Refresh`, zajednički `Handle`, `Scan` i objavljeni `Status`. Za proveru kvoruma i odbijanja status nosi `operationDigest`, `quorumReplicaIds`, `logEnd` i `logDigest`. Detalji u `DESIGN.md` i `PROTOCOL.md` | Fića, Mita, Boki, Dimi |
 | Lokalno čitanje posle otkaza puta upisa particije; spremnost čvora kad jedna particija otkaže (CP2 §40.2) | Polazna vrednost: particija `FAILED` ne služi ni čitanja; čvor prijavljuje nespremnost i ne sakriva particiju (CP2 §30.1) | Mita, Boki (oblasti A, D) |
 
 Svaka odluka o ponašanju ili formatu iz tabele, i polazna, upisuje se u `DESIGN.md` (formatska u `FORMAT.md`); promena ide u taj fajl i u tabelu u istom commit-u.

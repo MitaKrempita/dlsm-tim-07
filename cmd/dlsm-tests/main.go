@@ -1,5 +1,5 @@
-// Command dlsm-tests lists and runs the Checkpoint 1 scenarios and writes
-// reports/checkpoint-1-<seed>.json (spec §32; spec File 01 §24.2, §25.3).
+// Command dlsm-tests lists and runs the Checkpoint 1 and 2 scenarios and writes
+// reports/<suite>-<seed>.json (spec §32; spec File 01 §24.2, §25.3).
 //
 // Owner: Fića.
 //

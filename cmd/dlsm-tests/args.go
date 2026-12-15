@@ -1,7 +1,7 @@
 // Owner: Fića.
 //
 // args.go parses the command line. A syntax error, a missing seed or a
-// suite other than checkpoint-1 is a usage error (exit 2, no report: the
+// suite other than checkpoint-1 or checkpoint-2 is a usage error (exit 2, no report: the
 // report name needs the seed). Selection and parameter errors are found
 // later, once the seed is known, so that they still produce a report.
 
@@ -22,8 +22,8 @@ import (
 	"dlsm/test/harness"
 )
 
-// Suite is the only checkpoint this runner implements.
 const Suite = "checkpoint-1"
+const clusterSuite = "checkpoint-2"
 
 // EnvRunID is how ./dbctl test hands its generated run ID to the runner,
 // so the volume name and the work directories share it.
@@ -59,6 +59,7 @@ func defaultOptions() options {
 
 // invocation is a parsed command line.
 type invocation struct {
+	Suite   string
 	List    bool
 	Seed    uint64
 	SeedSet bool
@@ -77,13 +78,13 @@ func (l listFlag) Set(v string) error {
 
 func usage(w io.Writer) {
 	fmt.Fprintf(w, `usage:
-  dlsm-tests %[1]s --list
-  dlsm-tests %[1]s --seed N [--case ID]... [--param [ID.]name=value]...
+  dlsm-tests %[1]s|checkpoint-2 --list
+  dlsm-tests %[1]s|checkpoint-2 --seed N [--case ID]... [--param [ID.]name=value]...
   dlsm-tests smoke put|get --public-url URL [--seed N]   (client of ./dbctl smoke)
 
-  --list              print the 33 scenario IDs, one per line
+  --list              print the suite’s scenario IDs, one per line
   --seed N            unsigned 64-bit decimal seed, required to run
-  --case ID           run only this scenario (repeatable; default all 33)
+  --case ID           run only this scenario (repeatable; default all)
   --param name=value  override a scenario parameter; "ID.name=value"
                       limits it to one scenario (repeatable)
   --work-root DIR     mounted per-run volume (default %[2]s)
@@ -102,10 +103,11 @@ func parseArgs(args []string, def options, stderr io.Writer) (invocation, error)
 		usage(stderr)
 		return inv, errors.New("missing suite name")
 	}
-	if args[0] != Suite {
-		return inv, fmt.Errorf("unknown suite %q; this runner implements %s", args[0], Suite)
+	if args[0] != Suite && args[0] != clusterSuite {
+		return inv, fmt.Errorf("unknown suite %q; expected %s or %s", args[0], Suite, clusterSuite)
 	}
-	fs := flag.NewFlagSet("dlsm-tests "+Suite, flag.ContinueOnError)
+	inv.Suite = args[0]
+	fs := flag.NewFlagSet("dlsm-tests "+inv.Suite, flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	fs.Usage = func() { usage(stderr) }
 	fs.BoolVar(&inv.List, "list", false, "")

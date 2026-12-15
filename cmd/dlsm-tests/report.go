@@ -1,6 +1,6 @@
 // Owner: Fića.
 //
-// report.go writes reports/checkpoint-1-<seed>.json (spec File 01 §25.3;
+// report.go writes reports/<suite>-<seed>.json (spec File 01 §25.3;
 // CLAUDE.md §6, "Izveštaj"). Every selected ID has exactly one entry from
 // the first write on: an entry starts as FAILED in phase "not-run" and is
 // replaced when its scenario ends, and the file is rewritten after every
@@ -23,6 +23,7 @@ import (
 	"strings"
 
 	"dlsm/test/harness"
+	"dlsm/test/scenarios"
 )
 
 // Statuses (spec File 01 §25.3).
@@ -80,15 +81,17 @@ type Summary struct {
 
 // CaseResult is one entry of "cases".
 type CaseResult struct {
-	ID            string            `json:"id"`
-	Status        string            `json:"status"`
-	Seed          string            `json:"seed"`
-	DurationMs    int64             `json:"durationMs"`
-	ArtifactPaths []string          `json:"artifactPaths"`
-	Title         string            `json:"title,omitempty"`
-	Owner         string            `json:"owner,omitempty"`
-	BudgetMs      int64             `json:"budgetMs,omitempty"`
-	Parameters    map[string]string `json:"parameters"`
+	ComposeProject string                     `json:"composeProject,omitempty"`
+	Cluster        *scenarios.ClusterEvidence `json:"cluster,omitempty"`
+	ID             string                     `json:"id"`
+	Status         string                     `json:"status"`
+	Seed           string                     `json:"seed"`
+	DurationMs     int64                      `json:"durationMs"`
+	ArtifactPaths  []string                   `json:"artifactPaths"`
+	Title          string                     `json:"title,omitempty"`
+	Owner          string                     `json:"owner,omitempty"`
+	BudgetMs       int64                      `json:"budgetMs,omitempty"`
+	Parameters     map[string]string          `json:"parameters"`
 
 	// Failure details; empty for PASSED.
 	Phase             string            `json:"phase,omitempty"`
@@ -113,16 +116,16 @@ type CaseConfig struct {
 	Reproduce      string            `json:"reproduce"`
 }
 
-// reportPath is <reports dir>/checkpoint-1-<seed>.json.
-func reportPath(reportsDir string, seed uint64) string {
-	return filepath.Join(reportsDir, Suite+"-"+harness.FormatSeed(seed)+".json")
+// reportPath is <reports dir>/<suite>-<seed>.json.
+func reportPath(reportsDir, suite string, seed uint64) string {
+	return filepath.Join(reportsDir, suite+"-"+harness.FormatSeed(seed)+".json")
 }
 
 // reproduceCommand is the dbctl command that repeats one scenario with
 // the same seed and parameter values.
-func reproduceCommand(caseID string, seed uint64, params map[string]string) string {
+func reproduceCommand(suite, caseID string, seed uint64, params map[string]string) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "./dbctl test %s --case %s --seed %s", Suite, caseID, harness.FormatSeed(seed))
+	fmt.Fprintf(&b, "./dbctl test %s --case %s --seed %s", suite, caseID, harness.FormatSeed(seed))
 	names := make([]string, 0, len(params))
 	for name := range params {
 		names = append(names, name)
