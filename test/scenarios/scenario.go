@@ -18,6 +18,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"slices"
 	"sync"
 	"time"
 
@@ -40,7 +41,7 @@ const PhaseRun = "run"
 // mandatory subcase and oracle passed (spec §29, "Zajednička pravila").
 type RunFunc func(ctx context.Context, env *Env) error
 
-// Scenario is one of the 33 stable CP1 scenario IDs.
+// Scenario describes a mandatory checkpoint case.
 type Scenario struct {
 	ID    string // e.g. "CP1-WAL-005"
 	Title string // the spec heading after the ID
@@ -50,7 +51,9 @@ type Scenario struct {
 	Budget time.Duration
 	// Params are the inputs the staff may vary (spec §30), with defaults.
 	Params []ParamSpec
-	Run    RunFunc
+	// RequiredCoverage is available even if setup fails before the worker starts.
+	RequiredCoverage []string
+	Run              RunFunc
 }
 
 // EffectiveBudget returns Budget or DefaultBudget.
@@ -98,6 +101,7 @@ type Env struct {
 	ids        map[string]string
 	opIndex    *int64
 	model      json.RawMessage
+	cluster    *ClusterEvidence
 }
 
 // NewEnv returns the Env of one run.
@@ -157,8 +161,50 @@ func (e *Env) RecordModel(model any) error {
 	return nil
 }
 
+// ClusterEvidence records observations, including partial results on failure.
+// Before bootstrap the configuration digest and revision are unknown.
+type ClusterEvidence struct {
+	Indices             []ReplicaIndices            `json:"indices,omitempty"`
+	CounterDeltas       map[string]map[string]int64 `json:"counterDeltas,omitempty"`
+	ConfigurationDigest string                      `json:"configurationDigest"`
+	MetadataRevision    uint64                      `json:"metadataRevision"`
+	Partitions          []uint32                    `json:"partitions"`
+	OperationIDs        []string                    `json:"operationIds"`
+	Coverage            map[string]int              `json:"coverage"`
+	ModelDigest         string                      `json:"modelDigest,omitempty"`
+	ResetEpochs         map[string]int64            `json:"resetEpochs,omitempty"`
+}
+
+type ReplicaIndices struct {
+	NodeID      string `json:"nodeId"`
+	PartitionID uint32 `json:"partitionId"`
+	Prepared    uint64 `json:"preparedIndex"`
+	Committed   uint64 `json:"commitIndex"`
+	Applied     uint64 `json:"appliedIndex"`
+}
+
+func (c ClusterEvidence) clone() *ClusterEvidence {
+	c.Indices = slices.Clone(c.Indices)
+	c.CounterDeltas = maps.Clone(c.CounterDeltas)
+	for node, counts := range c.CounterDeltas {
+		c.CounterDeltas[node] = maps.Clone(counts)
+	}
+	c.Partitions = slices.Clone(c.Partitions)
+	c.OperationIDs = slices.Clone(c.OperationIDs)
+	c.Coverage = maps.Clone(c.Coverage)
+	c.ResetEpochs = maps.Clone(c.ResetEpochs)
+	return &c
+}
+
+func (e *Env) RecordCluster(c ClusterEvidence) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.cluster = c.clone()
+}
+
 // Progress is what Env recorded, for the report.
 type Progress struct {
+	Cluster          *ClusterEvidence
 	Phase            string
 	LastPassedOracle string
 	IDs              map[string]string
@@ -175,6 +221,9 @@ func (e *Env) Progress() Progress {
 		LastPassedOracle: e.lastOracle,
 		IDs:              maps.Clone(e.ids),
 		Model:            append(json.RawMessage(nil), e.model...),
+	}
+	if e.cluster != nil {
+		p.Cluster = e.cluster.clone()
 	}
 	if e.opIndex != nil {
 		i := *e.opIndex
