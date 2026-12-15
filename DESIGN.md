@@ -598,6 +598,8 @@ Osam izbora koje §37 prepušta timu, politike koje specifikacija traži „doku
 
 ## Granice modula upravljačkog sloja i sloja podataka
 
+`internal/protocol` određuje oblik sedam tipova poruka, identitete, kodove i prevođenje internih grešaka u javne. Interne HTTP pozive šalje `internal/transport`. Za GET ključ je u putanji, a epoha i revizija u upitu moraju odgovarati JSON omotaču. Dijagnostički `GET /admin/v1/metadata` prikazuje lokalno poznatu mapu sa `consistency=LOCAL`. Za odluku o nadležnosti potreban je potvrđen pogled.
+
 ## Beleženje i validacija pogleda na metapodatke
 
 ## Vlasništvo nad direktorijumima i objektima po čvoru i particiji
@@ -609,6 +611,8 @@ Osam izbora koje §37 prepušta timu, politike koje specifikacija traži „doku
 ## Scatter–gather validacija i k-struko spajanje
 
 ## Životni ciklus čvora i particija
+
+**Testni režim.** Standalone katalog ima 21 ime, klasterski 38. Registracija imena sama ne dokazuje da ga je servis dostigao. Filteri razlikuju čvor, particiju 0, zahtev, identitet operacije i vrstu zapisa. Status tokena sadrži izbor rutera u `lastRoute` ili granicu pisanja u `lastJournalRecord`. Mrežna pravila se razmatraju po tokenu. Sva poklapanja se broje, a najviše jedno pravilo deluje u svakoj fazi pokušaja. Brisanje ili zamena budi odloženi poziv. Čekanje je van brave registra.
 
 ## Pamćenje identiteta operacije u mehanizmu
 
