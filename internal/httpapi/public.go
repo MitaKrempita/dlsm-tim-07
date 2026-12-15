@@ -50,9 +50,9 @@ const (
 
 // PublicConfig configures the port 8080 handler.
 type PublicConfig struct {
-	// Store is the engine, or an adapter that reports RECOVERING until the
-	// engine is open. Required.
-	Store Store
+	// Supply exactly one backend. Store serves standalone, Cluster serves storage nodes.
+	Cluster *ClusterPublic
+	Store   Store
 	// Logger receives one "http.request" event per request. The slog
 	// message is the stable event name and no "event" attribute is added:
 	// the handler writes the message under the "event" key. It should
@@ -72,17 +72,17 @@ type PublicConfig struct {
 }
 
 type publicHandler struct {
+	cluster     *ClusterPublic
 	store       Store
 	logger      *slog.Logger
 	withRequest func(ctx context.Context, requestID string, partitionID int64) context.Context
 	ids         *RequestIDs
 }
 
-// NewPublic returns the http.Handler for port 8080. It panics if
-// cfg.Store is nil.
+// NewPublic returns the http.Handler for port 8080. It needs one backend.
 func NewPublic(cfg PublicConfig) http.Handler {
-	if cfg.Store == nil {
-		panic("httpapi: PublicConfig.Store is nil")
+	if (cfg.Store == nil) == (cfg.Cluster == nil) {
+		panic("httpapi: supply one public backend")
 	}
 	logger := cfg.Logger
 	if logger == nil {
@@ -92,14 +92,14 @@ func NewPublic(cfg PublicConfig) http.Handler {
 	if ids == nil {
 		ids = NewRequestIDs()
 	}
-	return &publicHandler{store: cfg.Store, logger: logger, withRequest: cfg.WithRequest, ids: ids}
+	return &publicHandler{cluster: cfg.Cluster, store: cfg.Store, logger: logger, withRequest: cfg.WithRequest, ids: ids}
 }
 
 type okResponse struct {
 	Status      string `json:"status"`
 	RequestID   string `json:"requestId"`
-	PartitionID int64  `json:"partitionId"`
-	Epoch       int64  `json:"epoch"`
+	PartitionID uint32 `json:"partitionId"`
+	Epoch       uint64 `json:"epoch"`
 }
 
 // getResponse carries value as a Base64 string, not []byte: a copied empty
@@ -110,8 +110,8 @@ type getResponse struct {
 	RequestID   string `json:"requestId"`
 	Key         string `json:"key"`
 	Value       string `json:"value"`
-	PartitionID int64  `json:"partitionId"`
-	Epoch       int64  `json:"epoch"`
+	PartitionID uint32 `json:"partitionId"`
+	Epoch       uint64 `json:"epoch"`
 }
 
 type scanItem struct {
@@ -136,9 +136,10 @@ type scanResponse struct {
 
 // outcome is what the request log records about one answer.
 type outcome struct {
-	operation string
-	status    int
-	code      string
+	partitionID, epoch uint64
+	operation          string
+	status             int
+	code               string
 }
 
 func (h *publicHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -155,7 +156,14 @@ func (h *publicHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 func (h *publicHandler) serve(w http.ResponseWriter, r *http.Request, requestID string, idOK bool, received time.Time) outcome {
 	op := operationName(r)
 	fail := func(e *apiError) outcome {
-		writeError(w, requestID, true, e)
+		if h.cluster != nil {
+			// Validation and readiness precede hashing. There is no
+			// known partition or epoch yet, including for invalid scans.
+			writeJSON(w, e.status, requestID, true, errorEnvelope{Status: "ERROR", Code: e.code,
+				RequestID: requestID, Message: e.message, Retryable: e.retryable})
+		} else {
+			writeError(w, requestID, true, e)
+		}
 		return outcome{operation: op, status: e.status, code: e.code}
 	}
 	if !idOK {
@@ -177,14 +185,20 @@ func (h *publicHandler) serve(w http.ResponseWriter, r *http.Request, requestID 
 		if !validKey(key) {
 			return fail(invalidRequest("The key must be 1 to 128 characters from [A-Za-z0-9._~-]."))
 		}
-		switch r.Method {
-		case http.MethodPut:
-			value, e := readPutValue(w, r)
+		var value []byte
+		if r.Method == http.MethodPut {
+			var e *apiError
+			value, e = readPutValue(w, r)
 			if e != nil {
 				return fail(e)
 			}
+		}
+		switch {
+		case h.cluster != nil:
+			call = func(ctx context.Context) outcome { return h.routed(ctx, w, requestID, op, key, value) }
+		case r.Method == http.MethodPut:
 			call = func(ctx context.Context) outcome { return h.put(ctx, w, requestID, op, key, value) }
-		case http.MethodGet:
+		case r.Method == http.MethodGet:
 			call = func(ctx context.Context) outcome { return h.get(ctx, w, requestID, op, key) }
 		default:
 			call = func(ctx context.Context) outcome { return h.delete(ctx, w, requestID, op, key) }
@@ -207,22 +221,22 @@ func (h *publicHandler) serve(w http.ResponseWriter, r *http.Request, requestID 
 	}
 	ctx, cancel := context.WithDeadline(r.Context(), received.Add(time.Duration(timeoutMs)*time.Millisecond))
 	defer cancel()
-	if h.withRequest != nil {
+	if h.cluster == nil && h.withRequest != nil {
 		ctx = h.withRequest(ctx, requestID, standalonePartitionID)
 	}
 	// The budget may already be spent reading a slow body. The engine checks
 	// the deadline again before it assigns a sequence (CLAUDE.md §10-B9).
 	if ctx.Err() != nil {
-		return fail(h.engineError(ctx.Err()))
+		return fail(engineAPIError(ctx.Err(), h.lifecycle))
 	}
 	return call(ctx)
 }
 
-// notReady answers 503 NODE_NOT_READY unless the engine's lifecycle
-// snapshot is READY. Only RECOVERING is retryable: FAILED needs a restart
-// (DESIGN.md, "retryable").
+// In a degraded cluster the partition handler still admits healthy
+// partitions (CP2 REP-006). Node readiness remains false (§30.1).
 func (h *publicHandler) notReady() *apiError {
-	if lc := h.store.Lifecycle(); lc != LifecycleReady {
+	lc := h.lifecycle()
+	if lc != LifecycleReady && !(h.cluster != nil && lc == "DEGRADED") {
 		return notReadyError(lc)
 	}
 	return nil
@@ -266,6 +280,9 @@ func (h *publicHandler) get(ctx context.Context, w http.ResponseWriter, requestI
 }
 
 func (h *publicHandler) scan(ctx context.Context, w http.ResponseWriter, requestID, op, start, end string, limit int) outcome {
+	if h.cluster != nil {
+		return h.cluster.scan(ctx, w, requestID, start, end, limit)
+	}
 	items := make([]scanItem, 0)
 	err := h.store.Scan(ctx, []byte(start), []byte(end), limit, func(key, value []byte) {
 		items = append(items, scanItem{Key: string(key), Value: base64.StdEncoding.EncodeToString(value)})
@@ -304,8 +321,8 @@ func (h *publicHandler) logRequest(ctx context.Context, requestID string, out ou
 	}
 	attrs := []slog.Attr{
 		slog.String("requestId", requestID),
-		slog.Int64("partitionId", standalonePartitionID),
-		slog.Int64("epoch", standaloneEpoch),
+		slog.Uint64("partitionId", out.partitionID),
+		slog.Uint64("epoch", out.epoch),
 		slog.String("operation", out.operation),
 		slog.Int("httpStatus", out.status),
 		slog.Int64("durationMs", d.Milliseconds()),

@@ -606,6 +606,13 @@ Osam izbora koje §37 prepušta timu, politike koje specifikacija traži „doku
 
 ## Putanja poziva usmeravanja za lokalnu i udaljenu primarnu repliku
 
+1. Javni handler na 8080 validira zahtev. `Router.Route` računa particiju i uzima jedan pogled za pokušaj. Na lokalnom putu poziva `node.Handle` sa `routeHop=0`. Za udaljenu primarnu zaustavna tačka je posle izbora cilja i pre predaje transportu. Ruter ne drži bravu mape tokom mrežnog poziva.
+2. `Peer` na 8081 proverava putanju, identitet čvorova, skok, epohu, reviziju, ulogu i sadržaj prema svom pogledu. Do istog `node.Handle` stiže samo važeći prosleđeni poziv sa `routeHop=1`. Primalac nema put nazad do rutera. Skok veći od jedan daje `409 ROUTING_LOOP` (D2, D10).
+3. `ValidPrimaryResult` za mutaciju proverava identitet, ponovo računa digest i proverava indekse i članstvo kvoruma. Potrebne su primarna i najmanje jedna različita dodeljena pomoćna replika. Za stvarno prikupljanje potvrda trajne primene odgovara primarni handler (D6). Za GET se proverava jednakost commit i applied indeksa (D9). Javni uspeh ne otkriva interne članove kvoruma.
+4. Javni SCAN odbija rezultat sa neuspelom particijom, nedostajućom epohom, prekoračenjem limita, duplikatom ili pogrešnim redosledom i opsegom ključeva. Greška ne nosi delimične stavke. Provera pojedinačnih podrezultata i njihovo spajanje pripadaju koordinatoru oblasti E (D11).
+
+**Primer za odbranu.** Za početnu mapu `PUT /v1/kv/alpha` preko `storage-2` ide na particiju 13, epoha 1, primarna `storage-4`. Isti PUT direktno na `storage-4` preskače mrežni skok. Primarna dodeljuje redni broj. Za uspeh mora da potvrdi sopstvenu trajnu primenu i primenu na `storage-5` ili `storage-1`. Ovaj primer opisuje očekivani tok posle povezivanja primarne replike.
+
 ## Konkurentnost particija, barijere čitanja, redosled brava i pozadinski radnici
 
 ## Scatter–gather validacija i k-struko spajanje

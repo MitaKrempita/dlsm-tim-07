@@ -43,6 +43,7 @@ import (
 
 	"dlsm/internal/failpoint"
 	"dlsm/internal/stats"
+	"dlsm/internal/transport"
 )
 
 const (
@@ -68,6 +69,9 @@ const (
 
 // AdminConfig configures the port 8082 handler.
 type AdminConfig struct {
+	// Cluster selects the storage node profile (CP2 §27). Status,
+	// Maintenance and Stats below are required only for standalone.
+	Cluster *ClusterAdmin
 	// Status is the engine's status snapshot, or a PendingEngine until the
 	// engine exists. Required.
 	Status StatusSource
@@ -85,6 +89,9 @@ type AdminConfig struct {
 	// Failpoints is the process registry. Required when TestMode is set,
 	// and when set its TestMode must match.
 	Failpoints *failpoint.Registry
+	// NetworkRules is shared with the outbound cluster client. Leave it
+	// nil in standalone mode or when test controls are disabled.
+	NetworkRules *transport.Rules
 	// Logger receives one "http.request" event per request (polling routes
 	// at DEBUG) and "stats.reset". It should already carry nodeId. nil
 	// discards logs.
@@ -100,11 +107,13 @@ type AdminConfig struct {
 }
 
 type adminHandler struct {
+	cluster     *ClusterAdmin
 	status      StatusSource
 	maintenance Maintenance
 	stats       *stats.Counters
 	testMode    bool
 	fp          *failpoint.Registry
+	network     *transport.Rules
 	logger      *slog.Logger
 	withRequest func(ctx context.Context, requestID string, partitionID int64) context.Context
 	ids         *RequestIDs
@@ -114,11 +123,13 @@ type adminHandler struct {
 // required field or a registry whose TEST_MODE differs from cfg.TestMode.
 func NewAdmin(cfg AdminConfig) http.Handler {
 	switch {
-	case cfg.Status == nil:
+	case cfg.Cluster != nil && (cfg.Cluster.Status == nil || cfg.Cluster.Stats == nil):
+		panic("httpapi: ClusterAdmin requires Status and Stats")
+	case cfg.Cluster == nil && cfg.Status == nil:
 		panic("httpapi: AdminConfig.Status is nil")
-	case cfg.Maintenance == nil:
+	case cfg.Cluster == nil && cfg.Maintenance == nil:
 		panic("httpapi: AdminConfig.Maintenance is nil")
-	case cfg.Stats == nil:
+	case cfg.Cluster == nil && cfg.Stats == nil:
 		panic("httpapi: AdminConfig.Stats is nil")
 	case cfg.TestMode && cfg.Failpoints == nil:
 		panic("httpapi: AdminConfig.Failpoints is nil in TEST_MODE")
@@ -134,8 +145,10 @@ func NewAdmin(cfg AdminConfig) http.Handler {
 		ids = NewRequestIDs()
 	}
 	return &adminHandler{
-		status: cfg.Status, maintenance: cfg.Maintenance, stats: cfg.Stats,
+		cluster: cfg.Cluster,
+		status:  cfg.Status, maintenance: cfg.Maintenance, stats: cfg.Stats,
 		testMode: cfg.TestMode, fp: cfg.Failpoints, logger: logger,
+		network:     cfg.NetworkRules,
 		withRequest: cfg.WithRequest, ids: ids,
 	}
 }
@@ -163,7 +176,7 @@ type adminRoute struct {
 	op string
 	// testOnly routes exist only with TEST_MODE=true.
 	testOnly bool
-	// hasToken marks the failpoint token routes; token is their {token}
+	// hasToken marks the test control routes; token is their {token}
 	// path segment, not yet validated.
 	hasToken bool
 	token    string
@@ -180,6 +193,10 @@ func matchAdminRoute(method, path string) (adminRoute, *apiError) {
 		return rt, nil
 	}
 	switch path {
+	case metadataPath:
+		return only(http.MethodGet, adminRoute{op: opMetadata})
+	case replicationResetPath:
+		return only(http.MethodPost, adminRoute{op: opReplicationReset, testOnly: true})
 	case nodeStatusPath:
 		return only(http.MethodGet, adminRoute{op: opNodeStatus})
 	case storageStatusPath:
@@ -192,8 +209,16 @@ func matchAdminRoute(method, path string) (adminRoute, *apiError) {
 		return only(http.MethodPost, adminRoute{op: opStatsReset, testOnly: true})
 	case failpointsPath:
 		return only(http.MethodDelete, adminRoute{op: opFailpointDeleteAll, testOnly: true})
+	case networkRulesPath:
+		return only(http.MethodDelete, adminRoute{op: opNetworkDeleteAll, testOnly: true})
 	case failpointsPrefix + catalogSegment:
 		return only(http.MethodGet, adminRoute{op: opFailpointCatalog, testOnly: true})
+	}
+	if path == replicationStatusPath || strings.HasPrefix(path, replicationStatusPath+"/") {
+		return only(http.MethodGet, adminRoute{op: opReplicationStatus})
+	}
+	if token, ok := strings.CutPrefix(path, networkRulesPath+"/"); ok {
+		return networkRoute(method, token)
 	}
 	if !strings.HasPrefix(path, failpointsPrefix) {
 		return adminRoute{}, invalidRequest("Unknown route.")
@@ -248,6 +273,9 @@ func (h *adminHandler) serve(w http.ResponseWriter, r *http.Request, requestID s
 	}
 	op := opUnknown
 	fail := func(e *apiError) adminOutcome {
+		if h.cluster != nil {
+			return h.cluster.Status().fail(w, requestID, op, nil, e)
+		}
 		writeError(w, requestID, false, e)
 		return adminOutcome{operation: op, status: e.status, code: e.code}
 	}
@@ -268,11 +296,35 @@ func (h *adminHandler) serve(w http.ResponseWriter, r *http.Request, requestID s
 	}
 	if rt.hasToken {
 		if err := failpoint.ValidateToken(rt.token); err != nil {
-			return fail(invalidRequest("The failpoint token must be 1 to 64 characters from [A-Za-z0-9._:-], not . , .. or catalog."))
+			return fail(invalidRequest("The token must be 1 to 64 characters from [A-Za-z0-9._:-], not . , .. or catalog."))
 		}
 	}
 
+	if h.cluster == nil && (op == opMetadata || op == opReplicationStatus || op == opReplicationReset) {
+		return fail(invalidRequest("Replication requires a storage node in cluster mode."))
+	}
+	if h.cluster != nil {
+		switch op {
+		case opMetadata:
+			return h.cluster.metadata(w, requestID)
+		case opNodeStatus, opReplicationStatus:
+			return h.cluster.statusResponse(w, requestID, op, r.URL.Path)
+		case opStorageStatus, opStatsReset, opFlush, opCompact:
+			return fail(invalidRequest("This route requires a local partition engine."))
+		}
+	}
 	switch op {
+	case opReplicationReset:
+		if e := readEmptyOrObject(w, r); e != nil {
+			return fail(e)
+		}
+		epoch, ended := h.cluster.Stats.Reset()
+		h.logger.LogAttrs(r.Context(), slog.LevelInfo, "replication.stats.reset",
+			slog.String("requestId", requestID),
+			slog.Int64("resetEpoch", epoch),
+			slog.Any("endedEpochCounters", ended),
+		)
+		writeJSON(w, http.StatusOK, requestID, false, stats.NewResetResponse(epoch))
 	case opNodeStatus:
 		writeJSON(w, http.StatusOK, requestID, false, nodeStatusBody(h.status.Status()))
 	case opStorageStatus:
@@ -306,12 +358,16 @@ func (h *adminHandler) serve(w http.ResponseWriter, r *http.Request, requestID s
 		writeJSON(w, http.StatusOK, requestID, false, stats.NewResetResponse(epoch))
 	case opFailpointCatalog:
 		writeJSON(w, http.StatusOK, requestID, false, h.fp.Catalog())
+	case opNetworkPut, opNetworkGet, opNetworkDelete, opNetworkDeleteAll:
+		if e := h.networkControl(w, r, requestID, rt); e != nil {
+			return fail(e)
+		}
 	case opFailpointPut:
 		body, e := readAdminBody(w, r)
 		if e != nil {
 			return fail(e)
 		}
-		rule, err := failpoint.ParseRule(body)
+		rule, err := h.fp.ParseRule(body)
 		if err != nil {
 			return fail(failpointError(err))
 		}
@@ -365,16 +421,29 @@ func (h *adminHandler) health(w http.ResponseWriter, r *http.Request, requestID 
 	}
 	if r.Method != http.MethodGet {
 		e := invalidRequest("Unsupported method for " + r.URL.Path + ".")
+		if h.cluster != nil {
+			return h.cluster.snapshot().fail(w, requestID, op, nil, e)
+		}
 		writeError(w, requestID, false, e)
 		return adminOutcome{operation: op, status: e.status, code: e.code}
 	}
-	lc := h.status.Lifecycle()
+	var lc string
+	var node ClusterStatus
+	if h.cluster != nil {
+		node = h.cluster.snapshot()
+		lc = node.Lifecycle
+	} else {
+		lc = h.status.Lifecycle()
+	}
 	if op == opHealthReady && lc != LifecycleReady {
 		e := notReadyError(lc)
+		if h.cluster != nil {
+			return node.fail(w, requestID, op, nil, e)
+		}
 		writeJSON(w, e.status, requestID, false, healthErrorBody{
 			errorEnvelope: errorEnvelope{
 				Status: "ERROR", Code: e.code, Message: e.message, RequestID: requestID,
-				Retryable: e.retryable, PartitionID: standalonePartitionID, Epoch: standaloneEpoch,
+				Retryable: e.retryable, PartitionID: new(uint32(standalonePartitionID)), Epoch: new(uint64(standaloneEpoch)),
 			},
 			Lifecycle: lc,
 		})
@@ -492,7 +561,7 @@ func readEmptyOrObject(w http.ResponseWriter, r *http.Request) *apiError {
 func (h *adminHandler) logRequest(ctx context.Context, requestID string, out adminOutcome, d time.Duration) {
 	poll := false
 	switch out.operation {
-	case opHealthLive, opHealthReady, opNodeStatus, opStorageStatus, opFailpointGet, opFailpointCatalog:
+	case opHealthLive, opHealthReady, opNodeStatus, opMetadata, opStorageStatus, opReplicationStatus, opFailpointGet, opFailpointCatalog, opNetworkGet:
 		poll = true
 	}
 	level := slog.LevelInfo
@@ -504,11 +573,12 @@ func (h *adminHandler) logRequest(ctx context.Context, requestID string, out adm
 	}
 	attrs := []slog.Attr{
 		slog.String("requestId", requestID),
-		slog.Int64("partitionId", standalonePartitionID),
-		slog.Int64("epoch", standaloneEpoch),
 		slog.String("operation", out.operation),
 		slog.Int("httpStatus", out.status),
 		slog.Int64("durationMs", d.Milliseconds()),
+	}
+	if h.cluster == nil {
+		attrs = append(attrs, slog.Int64("partitionId", standalonePartitionID), slog.Int64("epoch", standaloneEpoch))
 	}
 	if out.code != "" {
 		attrs = append(attrs, slog.String("code", out.code))

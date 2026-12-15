@@ -6,8 +6,8 @@
 // panic guard (CLAUDE.md §10-I2). Every answer is written once, as JSON, by
 // writeJSON; nothing here writes text/plain.
 //
-// partitionId and epoch are plain int64 fields without omitempty, so the
-// standalone values 0 and 0 are always present (CLAUDE.md §10-I3).
+// A nil pointer means unknown authority in cluster mode (PI §18.7).
+// Standalone always supplies the synthetic zero values (CLAUDE.md §10-I3).
 
 package httpapi
 
@@ -38,18 +38,19 @@ const (
 // Standalone compatibility values (CLAUDE.md §6). CP1 has one artificial
 // partition 0 at epoch 0; they are API placeholders, not metadata.
 const (
-	standalonePartitionID int64 = 0
-	standaloneEpoch       int64 = 0
+	standalonePartitionID = 0
+	standaloneEpoch       = 0
 )
 
 type errorEnvelope struct {
-	Status      string `json:"status"`
-	Code        string `json:"code"`
-	Message     string `json:"message"`
-	RequestID   string `json:"requestId"`
-	Retryable   bool   `json:"retryable"`
-	PartitionID int64  `json:"partitionId"`
-	Epoch       int64  `json:"epoch"`
+	Status             string   `json:"status"`
+	Code               string   `json:"code"`
+	Message            string   `json:"message"`
+	RequestID          string   `json:"requestId"`
+	Retryable          bool     `json:"retryable"`
+	PartitionID        *uint32  `json:"partitionId,omitempty"`
+	Epoch              *uint64  `json:"epoch,omitempty"`
+	FailedPartitionIDs []uint32 `json:"failedPartitionIds,omitempty"`
 }
 
 // apiError is one error answer. It never carries the text of an internal
@@ -176,8 +177,8 @@ func writeError(w http.ResponseWriter, requestID string, publicPort bool, e *api
 		Message:     e.message,
 		RequestID:   requestID,
 		Retryable:   e.retryable,
-		PartitionID: standalonePartitionID,
-		Epoch:       standaloneEpoch,
+		PartitionID: new(uint32(standalonePartitionID)),
+		Epoch:       new(uint64(standaloneEpoch)),
 	})
 }
 
