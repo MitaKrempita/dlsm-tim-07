@@ -29,6 +29,8 @@ const (
 	EventHTTPComplete     = "http.complete"
 	EventFailpointArm     = "failpoint.arm"
 	EventFailpointEvident = "failpoint.evidence"
+	EventNetworkArm       = "network.arm"
+	EventNetworkEvident   = "network.evidence"
 	EventProcessStart     = "process.start"
 	EventProcessKill      = "process.kill"
 	EventProcessExit      = "process.exit"
@@ -70,6 +72,7 @@ type Event struct {
 	Note      string          `json:"note,omitempty"`
 	HTTP      *HTTPEvent      `json:"http,omitempty"`
 	Failpoint *FailpointEvent `json:"failpoint,omitempty"`
+	Network   *NetworkEvent   `json:"network,omitempty"`
 	Process   *ProcessEvent   `json:"process,omitempty"`
 	Wait      *WaitEvent      `json:"wait,omitempty"`
 	File      *FileEdit       `json:"file,omitempty"`
@@ -80,35 +83,40 @@ type Event struct {
 // and complete events of the same request. Values are never written, only
 // their length and SHA-256 (spec §28.1, part 2).
 type HTTPEvent struct {
-	Call            int    `json:"call"`
-	Index           *int   `json:"index,omitempty"`
-	RequestID       string `json:"requestId,omitempty"`
-	Port            string `json:"port"`
-	Op              string `json:"op"`
-	Method          string `json:"method"`
-	Path            string `json:"path"`
-	Key             string `json:"key,omitempty"`
-	ValueLen        *int   `json:"valueLen,omitempty"`
-	ValueSHA256     string `json:"valueSha256,omitempty"`
-	TimeoutMs       int    `json:"timeoutMs,omitempty"`
-	Outcome         string `json:"outcome,omitempty"`
-	HTTPStatus      int    `json:"httpStatus,omitempty"`
-	Code            string `json:"code,omitempty"`
-	ResponseID      string `json:"responseRequestId,omitempty"`
-	RespValueLen    *int   `json:"responseValueLen,omitempty"`
-	RespValueSHA256 string `json:"responseValueSha256,omitempty"`
-	ItemCount       *int   `json:"itemCount,omitempty"`
-	Error           string `json:"error,omitempty"`
-	CheckError      string `json:"checkError,omitempty"`
-	DurationMs      int64  `json:"durationMs,omitempty"`
+	NodeID          string        `json:"nodeId,omitempty"`
+	Peer            *PeerEvidence `json:"peer,omitempty"`
+	PartitionID     *int64        `json:"partitionId,omitempty"`
+	Epoch           *int64        `json:"epoch,omitempty"`
+	Call            int           `json:"call"`
+	Index           *int          `json:"index,omitempty"`
+	RequestID       string        `json:"requestId,omitempty"`
+	Port            string        `json:"port"`
+	Op              string        `json:"op"`
+	Method          string        `json:"method"`
+	Path            string        `json:"path"`
+	Key             string        `json:"key,omitempty"`
+	ValueLen        *int          `json:"valueLen,omitempty"`
+	ValueSHA256     string        `json:"valueSha256,omitempty"`
+	TimeoutMs       int           `json:"timeoutMs,omitempty"`
+	Outcome         string        `json:"outcome,omitempty"`
+	HTTPStatus      int           `json:"httpStatus,omitempty"`
+	Code            string        `json:"code,omitempty"`
+	ResponseID      string        `json:"responseRequestId,omitempty"`
+	RespValueLen    *int          `json:"responseValueLen,omitempty"`
+	RespValueSHA256 string        `json:"responseValueSha256,omitempty"`
+	ItemCount       *int          `json:"itemCount,omitempty"`
+	Error           string        `json:"error,omitempty"`
+	CheckError      string        `json:"checkError,omitempty"`
+	DurationMs      int64         `json:"durationMs,omitempty"`
 }
 
 // FailpointEvent records an armed rule or the observed token state that
 // proves a hook was reached.
 type FailpointEvent struct {
-	Token string         `json:"token"`
-	Rule  *FailpointRule `json:"rule,omitempty"`
-	State *TokenStatus   `json:"state,omitempty"`
+	NodeID string         `json:"nodeId,omitempty"`
+	Token  string         `json:"token"`
+	Rule   *FailpointRule `json:"rule,omitempty"`
+	State  *TokenStatus   `json:"state,omitempty"`
 	// Source says where State came from: EvidenceStatus (the token API)
 	// or EvidenceLog (the activation line of a crashed process, crash.go).
 	Source string `json:"source,omitempty"`
@@ -124,6 +132,7 @@ const (
 
 // WaitEvent records the end of one bounded wait.
 type WaitEvent struct {
+	NodeID    string `json:"nodeId,omitempty"`
 	What      string `json:"what"`
 	Target    string `json:"target,omitempty"`
 	Result    string `json:"result"`

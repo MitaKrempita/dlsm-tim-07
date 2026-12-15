@@ -78,7 +78,7 @@ func poll(ctx context.Context, c *Client, rt Runtime, what, target string, check
 	polls := 0
 	detail := ""
 	finish := func(result string, err error) error {
-		ev := &WaitEvent{What: what, Target: target, Result: result, Polls: polls,
+		ev := &WaitEvent{NodeID: c.clusterNodeID(), What: what, Target: target, Result: result, Polls: polls,
 			ElapsedMs: time.Since(began).Milliseconds(), Detail: detail}
 		if err != nil && detail == "" {
 			ev.Detail = err.Error()
@@ -201,7 +201,7 @@ func WaitToken(ctx context.Context, c *Client, rt Runtime, token string) (TokenS
 	}
 	evidence := last
 	c.trace.add(Event{Kind: EventFailpointEvident, Subcase: c.subcase,
-		Failpoint: &FailpointEvent{Token: token, State: &evidence, Source: EvidenceStatus}})
+		Failpoint: &FailpointEvent{NodeID: c.clusterNodeID(), Token: token, State: &evidence, Source: EvidenceStatus}})
 	return last, nil
 }
 

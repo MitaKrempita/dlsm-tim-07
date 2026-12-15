@@ -23,9 +23,10 @@ import (
 
 // Failpoint actions.
 const (
-	ActionPause   = "PAUSE"
-	ActionCrash   = "CRASH"
-	ActionIOError = "IO_ERROR"
+	ActionPause       = "PAUSE"
+	ActionCrash       = "CRASH"
+	ActionIOError     = "IO_ERROR"
+	ActionReturnError = "RETURN_ERROR"
 )
 
 // Token states (spec File 01 §21.1).
@@ -54,8 +55,11 @@ type FailpointRule struct {
 
 // FailpointFilters restrict which arrivals count. Nil accepts any value.
 type FailpointFilters struct {
-	RequestID   *string `json:"requestId,omitempty"`
-	PartitionID *int64  `json:"partitionId,omitempty"`
+	RequestID   *string      `json:"requestId,omitempty"`
+	PartitionID *int64       `json:"partitionId,omitempty"`
+	NodeID      *string      `json:"nodeId,omitempty"`
+	RecordType  *string      `json:"recordType,omitempty"`
+	OperationID *OperationID `json:"operationId,omitempty"`
 }
 
 // FailpointParameters carries hook-specific parameters.
@@ -64,18 +68,57 @@ type FailpointParameters struct {
 	PrefixBytes *int64 `json:"prefixBytes,omitempty"`
 }
 
+// JournalRecord is a snapshot at the journal hook. BytesWritten reports
+// writes completed before this hook. Only successful Sync proves Forced.
+type JournalRecord struct {
+	Offset          int64       `json:"offset"`
+	Length          int         `json:"length"`
+	RecordType      string      `json:"recordType"`
+	OperationID     OperationID `json:"operationId"`
+	OperationDigest string      `json:"operationDigest"`
+	BytesWritten    int         `json:"bytesWritten"`
+	Forced          bool        `json:"forced"`
+}
+
+// Missing zero-valued fields cannot attest to a pre-append failure.
+func (j *JournalRecord) UnmarshalJSON(raw []byte) error {
+	type plain JournalRecord
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		return err
+	}
+	for _, name := range []string{"offset", "length", "recordType", "operationId", "operationDigest", "bytesWritten", "forced"} {
+		if len(fields[name]) == 0 || string(fields[name]) == "null" {
+			return fmt.Errorf("missing journal evidence %s", name)
+		}
+	}
+	return json.Unmarshal(raw, (*plain)(j))
+}
+
+type RouteSnapshot struct {
+	RequestID        string  `json:"requestId"`
+	PartitionID      *uint32 `json:"partitionId"`
+	MetadataRevision uint64  `json:"metadataRevision"`
+	Epoch            uint64  `json:"epoch"`
+	PrimaryNodeID    string  `json:"primaryNodeId"`
+}
+
 // TokenStatus is the body of GET /admin/v1/failpoints/{token}. The field
 // names are the harness's expectation of internal/failpoint (DESIGN.md,
 // "test/harness").
 type TokenStatus struct {
-	Token        string `json:"token"`
-	State        string `json:"state"`
-	Name         string `json:"name"`
-	Action       string `json:"action"`
-	Hits         int64  `json:"hits"`
-	TriggerCount int64  `json:"triggerCount"`
-	PrefixBytes  *int64 `json:"prefixBytes,omitempty"`
-	FrameLength  *int64 `json:"frameLength,omitempty"`
+	PausedOperations  *int           `json:"pausedOperations,omitempty"`
+	PauseTimeouts     *int64         `json:"pauseTimeouts,omitempty"`
+	LastRoute         *RouteSnapshot `json:"lastRoute,omitempty"`
+	LastJournalRecord *JournalRecord `json:"lastJournalRecord,omitempty"`
+	Token             string         `json:"token"`
+	State             string         `json:"state"`
+	Name              string         `json:"name"`
+	Action            string         `json:"action"`
+	Hits              int64          `json:"hits"`
+	TriggerCount      int64          `json:"triggerCount"`
+	PrefixBytes       *int64         `json:"prefixBytes,omitempty"`
+	FrameLength       *int64         `json:"frameLength,omitempty"`
 }
 
 // Reached reports whether the state proves the hook was reached.
@@ -292,7 +335,7 @@ func (c *Client) ArmFailpoint(ctx context.Context, token string, rule FailpointR
 		return nil, err
 	}
 	c.trace.add(Event{Kind: EventFailpointArm, Subcase: c.subcase,
-		Failpoint: &FailpointEvent{Token: token, Rule: &rule}})
+		Failpoint: &FailpointEvent{NodeID: c.clusterNodeID(), Token: token, Rule: &rule}})
 	return c.adminCall(ctx, Request{Method: http.MethodPut, Path: path, Body: body, Op: "FAILPOINT_PUT"}, nil)
 }
 
@@ -318,6 +361,32 @@ func (c *Client) ReleaseFailpoint(ctx context.Context, token string) (*Result, e
 		return nil, err
 	}
 	return c.adminCall(ctx, Request{Method: http.MethodPost, Path: path + "/release", Op: "FAILPOINT_RELEASE"}, nil)
+}
+
+// ReleasePause checks the admin response itself. A timeout also leaves an
+// exhausted token, but is not an explicit release (CP2 §32.6).
+func (c *Client) ReleasePause(ctx context.Context, hit TokenStatus) error {
+	if hit.Token == "" || hit.Name == "" || hit.Action != ActionPause || hit.State != TokenTriggered ||
+		hit.TriggerCount != 1 || hit.PausedOperations == nil || *hit.PausedOperations != 1 ||
+		hit.PauseTimeouts == nil || *hit.PauseTimeouts != 0 {
+		return fmt.Errorf("harness: no active pause for %q", hit.Token)
+	}
+	res, err := c.ReleaseFailpoint(ctx, hit.Token)
+	if err != nil {
+		return err
+	}
+	var released TokenStatus
+	if err := json.Unmarshal(res.Body, &released); err != nil {
+		return err
+	}
+	c.trace.add(Event{Kind: EventFailpointEvident, Subcase: c.subcase,
+		Failpoint: &FailpointEvent{NodeID: c.clusterNodeID(), Token: hit.Token, State: &released, Source: EvidenceStatus}})
+	if released.Token != hit.Token || released.Name != hit.Name || released.Action != ActionPause ||
+		(released.State != TokenReleased && released.State != TokenExhausted) || released.TriggerCount != 1 ||
+		released.PausedOperations == nil || *released.PausedOperations != 0 || released.PauseTimeouts == nil || *released.PauseTimeouts != 0 {
+		return fmt.Errorf("harness: missing explicit release for %q", hit.Token)
+	}
+	return nil
 }
 
 // DeleteFailpoint sends DELETE /admin/v1/failpoints/{token}.

@@ -49,9 +49,14 @@ const (
 	PublicPort Port = iota
 	// AdminPort is health, status, maintenance and failpoints (8082).
 	AdminPort
+	// PeerPort carries internal cluster envelopes (8081).
+	PeerPort
 )
 
 func (p Port) String() string {
+	if p == PeerPort {
+		return "peer"
+	}
 	if p == AdminPort {
 		return "admin"
 	}
@@ -152,6 +157,20 @@ type PartitionEpoch struct {
 	Epoch       int64 `json:"epoch"`
 }
 
+// Partition zero is a real member of a scan, never a default for an
+// omitted identity.
+func (p *PartitionEpoch) UnmarshalJSON(raw []byte) error {
+	var fields struct {
+		PartitionID *int64 `json:"partitionId"`
+		Epoch       *int64 `json:"epoch"`
+	}
+	if json.Unmarshal(raw, &fields) != nil || fields.PartitionID == nil || fields.Epoch == nil {
+		return errors.New("invalid observed partition")
+	}
+	p.PartitionID, p.Epoch = *fields.PartitionID, *fields.Epoch
+	return nil
+}
+
 type scanItem struct {
 	Key   *string `json:"key"`
 	Value *string `json:"value"`
@@ -172,6 +191,7 @@ type Envelope struct {
 	Items              *[]scanItem       `json:"items"`
 	Count              *int              `json:"count"`
 	ObservedPartitions *[]PartitionEpoch `json:"observedPartitions"`
+	FailedPartitionIDs []uint32          `json:"failedPartitionIds,omitempty"`
 }
 
 // Result is everything the client learned about one call.
@@ -262,6 +282,7 @@ func (p *Pending) Wait() *Result {
 // Client sends the requests of one scenario (sub)case to one instance.
 type Client struct {
 	ep      Endpoints
+	cluster *ClusterEndpoints
 	hc      *http.Client
 	trace   *Trace
 	ids     *RequestIDs
@@ -315,7 +336,8 @@ func (c *Client) Send(ctx context.Context, req Request) *Pending {
 	case req.OmitRequestID:
 	case req.RequestID != "":
 		res.RequestID = req.RequestID
-		if ValidRequestID(req.RequestID) {
+		// A peer retry preserves the original request ID (CP2 §31.2).
+		if req.Port != PeerPort && ValidRequestID(req.RequestID) {
 			index, err := c.ids.claim(req.RequestID)
 			if err != nil {
 				return notSent(err)
@@ -331,8 +353,18 @@ func (c *Client) Send(ctx context.Context, req Request) *Pending {
 	}
 
 	base := c.ep.PublicBaseURL()
-	if req.Port == AdminPort {
+	switch req.Port {
+	case AdminPort:
 		base = c.ep.AdminBaseURL()
+	case PeerPort:
+		if c.cluster == nil {
+			return notSent(errors.New("harness: peer port requires cluster endpoints"))
+		}
+		base = c.cluster.PeerURL
+	case PublicPort:
+		if base == "" {
+			return notSent(errors.New("harness: node has no public port"))
+		}
 	}
 	timeout := req.ClientTimeout
 	if timeout <= 0 {
@@ -346,10 +378,10 @@ func (c *Client) Send(ctx context.Context, req Request) *Pending {
 			}
 			p.sentOnce.Do(func() {
 				if !req.quiet {
-					c.trace.add(Event{Kind: EventHTTPSent, Subcase: c.subcase, HTTP: &HTTPEvent{
-						Call: res.Call, RequestID: res.RequestID, Port: req.Port.String(),
-						Op: req.Op, Method: req.Method, Path: req.Path,
-					}})
+					ev := &HTTPEvent{Call: res.Call, RequestID: res.RequestID, Port: req.Port.String(),
+						Op: req.Op, Method: req.Method, Path: req.Path}
+					c.clusterTrace(ev, req, nil)
+					c.trace.add(Event{Kind: EventHTTPSent, Subcase: c.subcase, HTTP: ev})
 				}
 				close(p.sent)
 			})
@@ -396,9 +428,12 @@ func (c *Client) Send(ctx context.Context, req Request) *Pending {
 				res.HTTPStatus = resp.StatusCode
 				res.Header = resp.Header
 				res.Body = data
-				if req.Port == PublicPort {
-					res.CheckErr = checkPublic(req, res)
-				} else {
+				switch req.Port {
+				case PublicPort:
+					res.CheckErr = checkPublic(req, res, c.cluster != nil)
+				case PeerPort:
+					res.CheckErr = c.checkPeer(req, res)
+				default:
 					res.CheckErr = checkAdmin(res)
 				}
 			}
@@ -438,6 +473,7 @@ func (c *Client) httpEvent(req Request, res *Result) *HTTPEvent {
 		ev.ValueLen = &n
 		ev.ValueSHA256 = digest(req.Value)
 	}
+	c.clusterTrace(ev, req, res)
 	return ev
 }
 
@@ -494,7 +530,7 @@ func isJSON(h http.Header) bool {
 
 // checkPublic applies the public response rules of spec §29 and decodes
 // GET and SCAN bodies.
-func checkPublic(req Request, res *Result) error {
+func checkPublic(req Request, res *Result, cluster bool) error {
 	var problems []string
 	bad := func(format string, args ...any) { problems = append(problems, fmt.Sprintf(format, args...)) }
 
@@ -516,6 +552,9 @@ func checkPublic(req Request, res *Result) error {
 		}
 	} else {
 		codes, known := publicCodes[res.HTTPStatus]
+		if cluster {
+			codes, known = clusterCodes[res.HTTPStatus]
+		}
 		switch {
 		case !known:
 			bad("unexpected HTTP status %d", res.HTTPStatus)
@@ -531,11 +570,15 @@ func checkPublic(req Request, res *Result) error {
 			bad("error envelope without retryable")
 		}
 	}
-	if env.PartitionID == nil || *env.PartitionID != 0 {
-		bad("partitionId %s, want 0", showInt(env.PartitionID))
-	}
-	if env.Epoch == nil || *env.Epoch != 0 {
-		bad("epoch %s, want 0", showInt(env.Epoch))
+	if cluster {
+		checkClusterEnvelope(req, res, bad)
+	} else {
+		if env.PartitionID == nil || *env.PartitionID != 0 {
+			bad("partitionId %s, want 0", showInt(env.PartitionID))
+		}
+		if env.Epoch == nil || *env.Epoch != 0 {
+			bad("epoch %s, want 0", showInt(env.Epoch))
+		}
 	}
 	switch {
 	case env.RequestID == nil || *env.RequestID == "":
@@ -557,7 +600,7 @@ func checkPublic(req Request, res *Result) error {
 		case OpGet:
 			checkGet(req, res, bad)
 		case OpScan:
-			checkScan(res, bad)
+			checkScan(res, bad, cluster)
 		}
 	}
 	if len(problems) > 0 {
@@ -583,7 +626,7 @@ func checkGet(req Request, res *Result, bad func(string, ...any)) {
 	res.Found, res.Value = true, v
 }
 
-func checkScan(res *Result, bad func(string, ...any)) {
+func checkScan(res *Result, bad func(string, ...any), cluster bool) {
 	env := &res.Envelope
 	if env.Items == nil {
 		bad("items missing or null")
@@ -609,7 +652,9 @@ func checkScan(res *Result, bad func(string, ...any)) {
 	if env.Count == nil || *env.Count != len(*env.Items) {
 		bad("count %v, items %d", env.Count, len(*env.Items))
 	}
-	if env.ObservedPartitions == nil || len(*env.ObservedPartitions) != 1 ||
+	if cluster {
+		checkObservedPartitions(env.ObservedPartitions, bad)
+	} else if env.ObservedPartitions == nil || len(*env.ObservedPartitions) != 1 ||
 		(*env.ObservedPartitions)[0] != (PartitionEpoch{}) {
 		bad("observedPartitions %v, want [{0 0}]", env.ObservedPartitions)
 	}

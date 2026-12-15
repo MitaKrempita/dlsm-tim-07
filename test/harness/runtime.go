@@ -17,8 +17,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-
-	"dlsm/internal/failpoint"
 )
 
 // StartOptions is the full environment of one start. Every controlled
@@ -64,6 +62,7 @@ type Exit struct {
 // evidence a scenario needs before it may treat a hook as reached
 // (CLAUDE.md §10-J2, K3).
 const (
+	crashExitCode = 99
 	// ExitKindCrash: exit status failpoint.CrashExitCode, not by a signal.
 	ExitKindCrash = "CRASH_FAILPOINT"
 	// ExitKindKilled: the SIGKILL the harness sent ended the process.
@@ -80,7 +79,7 @@ const (
 // crashed and then received the harness's SIGKILL before it was reaped
 // (KillAfterExit) still crashed.
 func (e Exit) Crashed() bool {
-	return e.Signal == "" && e.Code == failpoint.CrashExitCode
+	return e.Signal == "" && e.Code == crashExitCode
 }
 
 // ExitKindOf classifies e from its fields.
