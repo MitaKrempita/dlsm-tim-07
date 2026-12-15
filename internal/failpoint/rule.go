@@ -17,6 +17,8 @@ import (
 	"errors"
 	"fmt"
 	"math"
+
+	"dlsm/internal/protocol"
 )
 
 // Defaults for omitted fields (DESIGN.md; team baseline, Fića).
@@ -32,9 +34,10 @@ const (
 // 262302 bytes) minus one. The WAL package is not imported, because it
 // calls into this one.
 const (
-	maxPauseTimeoutMs = math.MaxInt32
-	maxPrefixBytes    = 262302 - 1
-	maxPartitionID    = math.MaxInt32
+	maxPauseTimeoutMs     = math.MaxInt32
+	maxPrefixBytes        = 262302 - 1
+	maxReplicaPrefixBytes = 262354 - 1 // WAL v2 adds 52 identity bytes
+	maxPartitionID        = math.MaxInt32
 )
 
 // MaxRequestIDLength is the X-Request-Id limit (File 01 §17.2).
@@ -42,8 +45,7 @@ const MaxRequestIDLength = 64
 
 // ValidRequestID reports whether s is a valid X-Request-Id: 1..64
 // characters from [A-Za-z0-9._:-] (File 01 §17.2, CLAUDE.md §6). It is the
-// project's only definition of that alphabet: the public API, this
-// registry and the test harness all call it. Tokens, request ID filters
+// shared definition used by the public API and this registry. Tokens, request ID filters
 // and error codes use the same alphabet so they are safe in a URL path
 // segment and in logs.
 func ValidRequestID(s string) bool {
@@ -65,8 +67,11 @@ func ValidRequestID(s string) bool {
 // Filters are the optional attributes an arrival must match. A nil field
 // is an omitted filter and accepts anything.
 type Filters struct {
-	RequestID   *string `json:"requestId,omitempty"`
-	PartitionID *int    `json:"partitionId,omitempty"`
+	RequestID   *string               `json:"requestId,omitempty"`
+	PartitionID *int                  `json:"partitionId,omitempty"`
+	NodeID      *string               `json:"nodeId,omitempty"`
+	RecordType  *string               `json:"recordType,omitempty"`
+	OperationID *protocol.OperationID `json:"operationId,omitempty"`
 }
 
 // Parameters carries per-name arguments. Only wal.after-record-prefix has
@@ -86,6 +91,25 @@ type Rule struct {
 	ErrorCode      string     `json:"errorCode"`
 	PauseTimeoutMs int64      `json:"pauseTimeoutMs"`
 	Parameters     Parameters `json:"parameters"`
+}
+
+// clone keeps active rules independent of the caller's input and of every
+// token status returned to a caller after the registry unlocks.
+func (r Rule) clone() Rule {
+	r.Filters.RequestID = cloneOptional(r.Filters.RequestID)
+	r.Filters.PartitionID = cloneOptional(r.Filters.PartitionID)
+	r.Filters.NodeID = cloneOptional(r.Filters.NodeID)
+	r.Filters.RecordType = cloneOptional(r.Filters.RecordType)
+	r.Filters.OperationID = cloneOptional(r.Filters.OperationID)
+	r.Parameters.PrefixBytes = cloneOptional(r.Parameters.PrefixBytes)
+	return r
+}
+
+func cloneOptional[T any](value *T) *T {
+	if value == nil {
+		return nil
+	}
+	return new(*value)
 }
 
 // ValidationError rejects a rule, a token or a bootstrap value. It maps to
@@ -108,7 +132,7 @@ func invalid(field, format string, args ...any) *ValidationError {
 
 // ruleWire holds the PUT body fields. Pointers and raw messages tell an
 // omitted or null field apart from a zero value (CLAUDE.md §10-E14). It is
-// filled by exact key from decodeObject, never by json.Unmarshal of the
+// filled by exact key from DecodeObject, never by json.Unmarshal of the
 // whole body, whose field matching ignores case.
 type ruleWire struct {
 	Name           *string         `json:"name"`
@@ -126,7 +150,23 @@ type ruleWire struct {
 // are exact and case-sensitive: "Name" or "AfterHits" is an unknown field
 // and is ignored. A duplicate key is rejected.
 func ParseRule(body []byte) (Rule, error) {
-	m, err := decodeObject(body, "body")
+	return parseRule(body, maxPrefixBytes)
+}
+
+// ParseRule applies the WAL bound for the process profile.
+func (r *Registry) ParseRule(body []byte) (Rule, error) {
+	return parseRule(body, r.prefixLimit())
+}
+
+func (r *Registry) prefixLimit() int {
+	if r.nodeID != "" {
+		return maxReplicaPrefixBytes
+	}
+	return maxPrefixBytes
+}
+
+func parseRule(body []byte, prefixLimit int) (Rule, error) {
+	m, err := DecodeObject(body, "body")
 	if err != nil {
 		return Rule{}, err
 	}
@@ -149,13 +189,13 @@ func ParseRule(body []byte) (Rule, error) {
 		}
 	}
 	w.Filters, w.Parameters = m["filters"], m["parameters"]
-	return w.rule()
+	return w.rule(prefixLimit)
 }
 
-// decodeObject decodes one JSON object into its members keyed by the
+// DecodeObject decodes one JSON object into its members keyed by the
 // exact (unescaped) key. A key that appears twice is rejected instead of
 // the last occurrence silently winning. field names the object in errors.
-func decodeObject(raw []byte, field string) (map[string]json.RawMessage, error) {
+func DecodeObject(raw []byte, field string) (map[string]json.RawMessage, error) {
 	if !json.Valid(raw) {
 		return nil, invalid(field, "is not valid JSON")
 	}
@@ -191,7 +231,7 @@ func absent(raw json.RawMessage) bool {
 	return len(raw) == 0 || bytes.Equal(raw, []byte("null"))
 }
 
-func (w ruleWire) rule() (Rule, error) {
+func (w ruleWire) rule(prefixLimit int) (Rule, error) {
 	r := Rule{
 		AfterHits:      DefaultAfterHits,
 		MaxTriggers:    DefaultMaxTriggers,
@@ -205,6 +245,9 @@ func (w ruleWire) rule() (Rule, error) {
 		return Rule{}, invalid("action", "is required")
 	}
 	r.Name, r.Action = *w.Name, Action(*w.Action)
+	if r.Action == ActionReturnError {
+		r.ErrorCode = protocol.CodeInternalError
+	}
 	if w.AfterHits != nil {
 		r.AfterHits = *w.AfterHits
 	}
@@ -231,31 +274,49 @@ func (w ruleWire) rule() (Rule, error) {
 		}
 		r.Parameters = p
 	}
-	if err := r.Validate(); err != nil {
+	if err := r.validate(prefixLimit); err != nil {
 		return Rule{}, err
 	}
 	return r, nil
 }
 
-// parseFilters accepts only the CP1 filter keys; null for a key means the
-// filter is omitted.
+// A null filter is omitted. operationId uses the protocol tuple, including
+// an explicit partitionId even when the partition is zero.
 func parseFilters(raw json.RawMessage) (Filters, error) {
-	m, err := decodeObject(raw, "filters")
+	m, err := DecodeObject(raw, "filters")
 	if err != nil {
 		return Filters{}, err
 	}
 	var f Filters
 	for k, v := range m {
 		switch k {
-		case "requestId":
+		case "requestId", "nodeId", "recordType":
+			var value *string
+			if err := json.Unmarshal(v, &value); err != nil {
+				return Filters{}, invalid("filters."+k, "must be a string")
+			}
+			switch k {
+			case "requestId":
+				f.RequestID = value
+			case "nodeId":
+				f.NodeID = value
+			case "recordType":
+				f.RecordType = value
+			}
+		case "operationId":
 			if absent(v) {
 				continue
 			}
-			var id string
-			if err := json.Unmarshal(v, &id); err != nil {
-				return Filters{}, invalid("filters.requestId", "must be a string")
+			fields, err := DecodeObject(v, "filters.operationId")
+			if err != nil {
+				return Filters{}, err
 			}
-			f.RequestID = &id
+			var id protocol.OperationID
+			if len(fields) != 3 || absent(fields["partitionId"]) || absent(fields["epoch"]) ||
+				absent(fields["partitionSequence"]) || json.Unmarshal(v, &id) != nil {
+				return Filters{}, invalid("filters.operationId", "expected partitionId, epoch and partitionSequence")
+			}
+			f.OperationID = &id
 		case "partitionId":
 			if absent(v) {
 				continue
@@ -278,27 +339,27 @@ func parseFilters(raw json.RawMessage) (Filters, error) {
 
 // parseParameters reads prefixBytes and ignores other keys.
 func parseParameters(raw json.RawMessage) (Parameters, error) {
-	m, err := decodeObject(raw, "parameters")
+	m, err := DecodeObject(raw, "parameters")
 	if err != nil {
 		return Parameters{}, err
 	}
 	var p Parameters
 	if v, ok := m["prefixBytes"]; ok && !absent(v) {
-		var n int64
+		var n int
 		if err := json.Unmarshal(v, &n); err != nil {
 			return Parameters{}, invalid("parameters.prefixBytes", "must be an integer")
 		}
-		if n < 1 || n > maxPrefixBytes {
-			return Parameters{}, invalid("parameters.prefixBytes", "out of range 1..%d", maxPrefixBytes)
-		}
-		ni := int(n)
-		p.PrefixBytes = &ni
+		p.PrefixBytes = &n
 	}
 	return p, nil
 }
 
 // Validate checks a rule whose defaults are already applied.
 func (r Rule) Validate() error {
+	return r.validate(maxPrefixBytes)
+}
+
+func (r Rule) validate(prefixLimit int) error {
 	if _, ok := lookup(r.Name); !ok {
 		return invalid("name", "%q is not in the catalog", r.Name)
 	}
@@ -322,14 +383,35 @@ func (r Rule) Validate() error {
 	if !ValidRequestID(r.ErrorCode) {
 		return invalid("errorCode", "must match [A-Za-z0-9._:-]{1,64}")
 	}
+	if r.Action == ActionReturnError && r.ErrorCode != protocol.CodeInternalError {
+		return invalid("errorCode", "RETURN_ERROR requires INTERNAL_ERROR")
+	}
+	if node := r.Filters.NodeID; node != nil {
+		switch *node {
+		case "meta-1", "meta-2", "meta-3", "storage-1", "storage-2", "storage-3", "storage-4", "storage-5":
+		default:
+			return invalid("filters.nodeId", "expected a cluster node")
+		}
+	}
+	if kind := r.Filters.RecordType; kind != nil && *kind != "PREPARE" && *kind != "COMMIT" && *kind != "APPLIED" {
+		return invalid("filters.recordType", "expected PREPARE, COMMIT or APPLIED")
+	}
+	if id := r.Filters.OperationID; id != nil {
+		if err := id.Validate(); err != nil {
+			return invalid("filters.operationId", "%v", err)
+		}
+		if p := r.Filters.PartitionID; p != nil && *p != int(id.PartitionID) {
+			return invalid("filters.partitionId", "conflicts with operationId")
+		}
+	}
 	if r.Filters.RequestID != nil && !ValidRequestID(*r.Filters.RequestID) {
 		return invalid("filters.requestId", "is not a valid X-Request-Id")
 	}
 	if r.Filters.PartitionID != nil && (*r.Filters.PartitionID < 0 || *r.Filters.PartitionID > maxPartitionID) {
 		return invalid("filters.partitionId", "out of range 0..%d", maxPartitionID)
 	}
-	if pb := r.Parameters.PrefixBytes; pb != nil && (*pb < 1 || *pb > maxPrefixBytes) {
-		return invalid("parameters.prefixBytes", "out of range 1..%d", maxPrefixBytes)
+	if pb := r.Parameters.PrefixBytes; pb != nil && (*pb < 1 || *pb > prefixLimit) {
+		return invalid("parameters.prefixBytes", "out of range 1..%d", prefixLimit)
 	}
 	if r.Name == PrefixFailpoint && r.Parameters.PrefixBytes == nil {
 		return invalid("parameters.prefixBytes", "is required for %s", PrefixFailpoint)

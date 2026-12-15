@@ -1,10 +1,7 @@
 // Owner: Fića.
 //
-// catalog.go holds the fixed CP1 catalog: the 21 mandatory names in the
-// order of spec §26.1 and the actions each one supports. PAUSE and CRASH
-// are supported everywhere; IO_ERROR only at the eight storage calls of
-// the §26.1 mapping table. RETURN_ERROR (File 01 §21.1) is defined but no
-// CP1 name supports it. Names are never renamed or weakened (§26.4).
+// The standalone profile exposes only CP1 §26.1. Cluster nodes also
+// expose the CP2 §29.1 hooks. Every hook supports PAUSE and CRASH.
 
 package failpoint
 
@@ -26,51 +23,72 @@ const (
 // RecordPrefix instead of Hit.
 const PrefixFailpoint = "wal.after-record-prefix"
 
-// catalogEntry is one name and whether IO_ERROR is mapped there.
+// RoutingBeforeForward is the router's control boundary (CP2 §29.3).
+const RoutingBeforeForward = "routing.after-map-snapshot.before-forward"
+
 type catalogEntry struct {
-	name    string
-	ioError bool
+	name  string
+	extra Action
 }
 
-// catalog lists the 21 names in spec §26.1 order. ioError marks the
-// eight IO_ERROR mappings (◆ in CLAUDE.md §6).
+// catalog lists the 21 names in spec §26.1 order.
 var catalog = []catalogEntry{
-	{"wal.before-append", true},
-	{"wal.after-record-prefix", true},
-	{"wal.after-append.before-sync", true},
-	{"wal.after-sync.before-memtable", false},
-	{"memtable.after-apply.before-response", false},
-	{"rotation.after-new-wal-sync.before-switch", false},
-	{"rotation.after-switch.before-flush", false},
-	{"scan.after-snapshot.before-merge", false},
-	{"sstable.after-write.before-sync", true},
-	{"sstable.after-sync.before-rename", true},
-	{"sstable.after-rename.before-directory-sync", true},
-	{"manifest.after-temp-sync.before-rename", true},
-	{"manifest.after-rename.before-directory-sync", true},
-	{"flush.after-sstable-finalize.before-manifest", false},
-	{"flush.after-manifest-publish.before-wal-delete", false},
-	{"compaction.after-selection.before-output", false},
-	{"compaction.after-output-finalize.before-manifest", false},
-	{"compaction.after-manifest-publish.before-input-delete", false},
-	{"recovery.after-manifest-load", false},
-	{"recovery.after-wal-tail-truncate", false},
-	{"recovery.after-wal-replay.before-ready", false},
+	{"wal.before-append", ActionIOError},
+	{"wal.after-record-prefix", ActionIOError},
+	{"wal.after-append.before-sync", ActionIOError},
+	{"wal.after-sync.before-memtable", ""},
+	{"memtable.after-apply.before-response", ""},
+	{"rotation.after-new-wal-sync.before-switch", ""},
+	{"rotation.after-switch.before-flush", ""},
+	{"scan.after-snapshot.before-merge", ""},
+	{"sstable.after-write.before-sync", ActionIOError},
+	{"sstable.after-sync.before-rename", ActionIOError},
+	{"sstable.after-rename.before-directory-sync", ActionIOError},
+	{"manifest.after-temp-sync.before-rename", ActionIOError},
+	{"manifest.after-rename.before-directory-sync", ActionIOError},
+	{"flush.after-sstable-finalize.before-manifest", ""},
+	{"flush.after-manifest-publish.before-wal-delete", ""},
+	{"compaction.after-selection.before-output", ""},
+	{"compaction.after-output-finalize.before-manifest", ""},
+	{"compaction.after-manifest-publish.before-input-delete", ""},
+	{"recovery.after-manifest-load", ""},
+	{"recovery.after-wal-tail-truncate", ""},
+	{"recovery.after-wal-replay.before-ready", ""},
 }
 
-// lookup returns the catalog entry for name.
+var clusterCatalog = slices.Concat(catalog, []catalogEntry{
+	{"metadata.after-bootstrap-commit.before-response", ""},
+	{RoutingBeforeForward, ActionReturnError},
+	{"replication.journal.before-record-append", ActionIOError},
+	{"replication.journal.after-record-append.before-sync", ActionIOError},
+	{"replication.journal.after-sync.before-state-publish", ""},
+	{"replication.primary.after-prepare-force.before-send", ""},
+	{"replication.primary.after-prepare-quorum.before-commit", ""},
+	{"replication.primary.after-commit-force.before-local-apply", ""},
+	{"replication.primary.after-local-apply.before-applied-marker", ""},
+	{"replication.primary.after-applied-marker.before-commit-send", ""},
+	{"replication.primary.after-response-quorum.before-client-response", ""},
+	{"replication.replica.after-prepare-force.before-response", ""},
+	{"replication.replica.after-commit-force.before-local-apply", ""},
+	{"replication.replica.after-local-apply.before-applied-marker", ""},
+	{"replication.replica.after-applied-marker.before-response", ""},
+	{"replication.convergence.before-retry", ""},
+	{"scan.distributed.after-subresponses.before-merge", ActionReturnError},
+})
+
+// lookup covers both profiles. Registry.Put checks the selected profile.
 func lookup(name string) (catalogEntry, bool) {
-	i := slices.IndexFunc(catalog, func(e catalogEntry) bool { return e.name == name })
+	i := slices.IndexFunc(clusterCatalog, func(e catalogEntry) bool { return e.name == name })
 	if i < 0 {
 		return catalogEntry{}, false
 	}
-	return catalog[i], true
+	return clusterCatalog[i], true
 }
 
 // actions returns the supported actions of e in a fixed order.
 func (e catalogEntry) actions() []Action {
-	if e.ioError {
-		return []Action{ActionPause, ActionCrash, ActionIOError}
+	if e.extra != "" {
+		return []Action{ActionPause, ActionCrash, e.extra}
 	}
 	return []Action{ActionPause, ActionCrash}
 }
@@ -95,11 +113,15 @@ type CatalogResponse struct {
 	Failpoints      []CatalogItem `json:"failpoints"`
 }
 
-// Catalog returns the full catalog in spec §26.1 order. Slices are fresh
+// Catalog returns the standalone catalog in spec §26.1 order. Slices are fresh
 // copies and never nil.
 func Catalog() CatalogResponse {
-	items := make([]CatalogItem, 0, len(catalog))
-	for _, e := range catalog {
+	return catalogResponse(catalog)
+}
+
+func catalogResponse(entries []catalogEntry) CatalogResponse {
+	items := make([]CatalogItem, 0, len(entries))
+	for _, e := range entries {
 		items = append(items, CatalogItem{Name: e.name, Actions: e.actions()})
 	}
 	return CatalogResponse{ProtocolVersion: 1, Failpoints: items}

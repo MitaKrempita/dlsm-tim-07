@@ -30,6 +30,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"dlsm/internal/protocol"
 )
 
 // CrashExitCode is the exit status of a CRASH. It is distinct from Go's
@@ -59,9 +61,7 @@ var ErrTestModeDisabled = errors.New("failpoint: TEST_MODE is not enabled")
 // returns (tests); os.Exit never does.
 var errCrashReturned = errors.New("failpoint: crash exit function returned")
 
-// InjectedError is the failure an IO_ERROR activation returns to the
-// guarded storage call. ErrorCode is for logs and token status only; the
-// client still gets 500 STORAGE_IO.
+// InjectedError is the failure returned by IO_ERROR or RETURN_ERROR.
 type InjectedError struct {
 	Failpoint string
 	Token     string
@@ -89,6 +89,9 @@ type Options struct {
 	// TestMode enables failpoints (TEST_MODE=true). Without it Hit has no
 	// effect and Put is refused.
 	TestMode bool
+	// NodeID selects the cluster catalog and matches nodeId filters.
+	// The standalone profile leaves it empty.
+	NodeID string
 	// Logger receives one event per activation, release and timeout. The
 	// message is the stable event name (e.g. "failpoint.triggered"); no
 	// "event" attribute is added, since the cmd/dlsm handler renames the
@@ -107,6 +110,7 @@ type Options struct {
 // Registry holds the armed rules of one process.
 type Registry struct {
 	testMode bool
+	nodeID   string
 	log      *slog.Logger
 	exit     func(int)
 
@@ -139,7 +143,9 @@ type rule struct {
 	frameLength int
 	skipped     int64 // frames with prefixBytes outside 1..frameLength-1 (prefix.go)
 
-	deleted bool
+	lastJournalRecord *JournalRecord
+	lastRoute         *RouteSnapshot
+	deleted           bool
 }
 
 // pause is one paused operation. done is closed exactly once, under mu,
@@ -161,6 +167,7 @@ func New(o Options) *Registry {
 	}
 	r := &Registry{
 		testMode: o.TestMode,
+		nodeID:   o.NodeID,
 		log:      log,
 		exit:     exit,
 		tokens:   make(map[string]*rule),
@@ -184,8 +191,13 @@ func (r *Registry) partitionID(ctx context.Context) (int, bool) {
 // TestMode reports whether the registry accepts rules.
 func (r *Registry) TestMode() bool { return r.testMode }
 
-// Catalog returns the catalog; it is the same for every registry.
-func (r *Registry) Catalog() CatalogResponse { return Catalog() }
+// Catalog reports the hooks supported by this profile.
+func (r *Registry) Catalog() CatalogResponse {
+	if r.nodeID != "" {
+		return catalogResponse(clusterCatalog)
+	}
+	return Catalog()
+}
 
 // Put arms rule under token and returns its status. An existing rule with
 // the same token is deleted first (its pauses are released) and the new
@@ -197,12 +209,22 @@ func (r *Registry) Put(token string, spec Rule) (TokenStatus, error) {
 	if err := ValidateToken(token); err != nil {
 		return TokenStatus{}, err
 	}
-	if err := spec.Validate(); err != nil {
+	if err := spec.validate(r.prefixLimit()); err != nil {
 		return TokenStatus{}, err
+	}
+	if r.nodeID == "" {
+		if !slices.ContainsFunc(catalog, func(e catalogEntry) bool { return e.name == spec.Name }) {
+			return TokenStatus{}, invalid("name", "cluster hook in standalone profile")
+		}
+		if spec.Filters.NodeID != nil || spec.Filters.RecordType != nil || spec.Filters.OperationID != nil {
+			return TokenStatus{}, invalid("filters", "cluster filter in standalone profile")
+		}
+	} else if p := spec.Filters.PartitionID; p != nil && *p >= protocol.PartitionCount {
+		return TokenStatus{}, invalid("filters.partitionId", "out of range 0..15")
 	}
 	r.mu.Lock()
 	r.deleteLocked(token)
-	rl := &rule{token: token, spec: spec}
+	rl := &rule{token: token, spec: spec.clone()}
 	r.tokens[token] = rl
 	list := append(r.byName[spec.Name], rl)
 	slices.SortFunc(list, func(a, b *rule) int { return strings.Compare(a.token, b.token) })
@@ -315,7 +337,7 @@ func (rl *rule) resolvePauseLocked(p *pause) {
 // every armed rule of name whose filters match ctx and performs the
 // action of at most one of them: the first in token order whose afterHits
 // are passed and whose maxTriggers are not used up. It returns nil unless
-// the action is IO_ERROR, or a pause timed out at a hook with an IO_ERROR
+// the action is IO_ERROR or RETURN_ERROR, or a pause timed out at a hook with an IO_ERROR
 // mapping. CRASH does not return.
 //
 // For wal.after-record-prefix the arrival was already counted by
@@ -334,6 +356,14 @@ func (r *Registry) Hit(ctx context.Context, name string) error {
 		return nil
 	}
 	rl.reserved++
+	rl.lastRoute = nil
+	if route, ok := ctx.Value(routeKey{}).(RouteSnapshot); ok && name == RoutingBeforeForward {
+		rl.lastRoute = &route
+	}
+	rl.lastJournalRecord = nil
+	if record, ok := ctx.Value(journalKey{}).(JournalRecord); ok {
+		rl.lastJournalRecord = &record
+	}
 	a := rl.activateLocked(hit)
 	r.mu.Unlock()
 	return r.perform(ctx, a)
@@ -347,7 +377,7 @@ func (r *Registry) matchLocked(ctx context.Context, name string, skip func(*rule
 	var chosen *rule
 	var hit int64
 	for _, rl := range r.byName[name] {
-		if !rl.spec.Filters.match(ctx, r.partitionID) || (skip != nil && skip(rl)) {
+		if !rl.spec.Filters.match(ctx, r) || (skip != nil && skip(rl)) {
 			continue
 		}
 		rl.hits++
@@ -389,8 +419,14 @@ func (r *Registry) perform(ctx context.Context, a activation) error {
 	if spec.Name == PrefixFailpoint {
 		attrs = append(attrs, "prefixBytes", a.prefixBytes, "frameLength", a.frameLength)
 	}
-	if spec.Action == ActionIOError {
+	if spec.Action == ActionIOError || spec.Action == ActionReturnError {
 		attrs = append(attrs, "errorCode", spec.ErrorCode)
+	}
+	if id, ok := ctx.Value(operationIDKey{}).(protocol.OperationID); ok {
+		attrs = append(attrs, "operationId", id.String())
+	}
+	if kind, ok := ctx.Value(recordTypeKey{}).(string); ok {
+		attrs = append(attrs, "recordType", kind)
 	}
 	if id, ok := RequestID(ctx); ok {
 		attrs = append(attrs, "requestId", id)
@@ -404,7 +440,7 @@ func (r *Registry) perform(ctx context.Context, a activation) error {
 		r.log.Warn("failpoint.triggered", attrs...)
 		r.exit(CrashExitCode)
 		return errCrashReturned
-	case ActionIOError:
+	case ActionIOError, ActionReturnError:
 		r.log.Warn("failpoint.triggered", attrs...)
 		return &InjectedError{Failpoint: spec.Name, Token: token, ErrorCode: spec.ErrorCode}
 	case ActionPause:
@@ -439,7 +475,7 @@ func (r *Registry) wait(a activation) error {
 	spec := a.rl.spec
 	r.log.Warn("failpoint.pause-timeout", "failpoint", spec.Name,
 		"action", string(spec.Action), "token", a.rl.token, "pauseTimeoutMs", spec.PauseTimeoutMs)
-	if e, _ := lookup(spec.Name); e.ioError {
+	if e, _ := lookup(spec.Name); e.extra == ActionIOError {
 		return &PauseTimeoutError{Failpoint: spec.Name, Token: a.rl.token}
 	}
 	return nil
@@ -460,6 +496,8 @@ type TokenStatus struct {
 
 // Counters are the observable counters of an armed token.
 type Counters struct {
+	LastRoute         *RouteSnapshot `json:"lastRoute,omitempty"`
+	LastJournalRecord *JournalRecord `json:"lastJournalRecord,omitempty"`
 	// Hits counts arrivals that passed the filters, before and after
 	// afterHits.
 	Hits int64 `json:"hits"`
@@ -488,12 +526,14 @@ func unknownStatus(token string) TokenStatus {
 
 // status builds the token status under mu.
 func (rl *rule) status() TokenStatus {
-	spec := rl.spec
+	spec := rl.spec.clone()
 	c := &Counters{
-		Hits:             rl.hits,
-		TriggerCount:     rl.triggers,
-		PausedOperations: len(rl.waiting),
-		PauseTimeouts:    rl.timeouts,
+		LastRoute:         cloneOptional(rl.lastRoute),
+		LastJournalRecord: cloneOptional(rl.lastJournalRecord),
+		Hits:              rl.hits,
+		TriggerCount:      rl.triggers,
+		PausedOperations:  len(rl.waiting),
+		PauseTimeouts:     rl.timeouts,
 	}
 	if rl.prefixBytes > 0 {
 		pb, fl := rl.prefixBytes, rl.frameLength

@@ -32,6 +32,15 @@ type TokenRule struct {
 // array, a rule that fails ParseRule, a missing or invalid token and a
 // duplicate token are all errors. "[]" is a valid empty set.
 func ParseBootstrap(value string, testMode bool) ([]TokenRule, error) {
+	return parseBootstrap(value, testMode, maxPrefixBytes)
+}
+
+// ParseClusterBootstrap also permits strict prefixes of WAL v2 frames.
+func ParseClusterBootstrap(value string, testMode bool) ([]TokenRule, error) {
+	return parseBootstrap(value, testMode, maxReplicaPrefixBytes)
+}
+
+func parseBootstrap(value string, testMode bool, prefixLimit int) ([]TokenRule, error) {
 	if value == "" {
 		return nil, nil
 	}
@@ -56,7 +65,7 @@ func ParseBootstrap(value string, testMode bool) ([]TokenRule, error) {
 	seen := make(map[string]bool, len(items))
 	for i, item := range items {
 		// Exact, case-sensitive keys as in ParseRule: "Token" is not token.
-		m, err := decodeObject(item, "rule")
+		m, err := DecodeObject(item, "rule")
 		if err != nil {
 			return nil, invalid(BootstrapEnv, "rule %d: %v", i, err)
 		}
@@ -76,7 +85,7 @@ func ParseBootstrap(value string, testMode bool) ([]TokenRule, error) {
 			return nil, invalid(BootstrapEnv, "rule %d: duplicate token %q", i, *token)
 		}
 		seen[*token] = true
-		r, err := ParseRule(item)
+		r, err := parseRule(item, prefixLimit)
 		if err != nil {
 			return nil, invalid(BootstrapEnv, "rule %d (token %s): %v", i, *token, err)
 		}

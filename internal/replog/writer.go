@@ -106,16 +106,26 @@ func (w *Writer) Append(ctx context.Context, r Record) error {
 	if err != nil {
 		return err
 	}
-	n, err := fsio.WriteFull(ctx, w.f, frame, FPBeforeRecordAppend)
+	// CP2 §29.1: svaki Append nosi sopstvenu vrstu zapisa i identitet.
+	ctx = failpoint.WithOperationID(ctx, r.OperationID)
+	ctx = failpoint.WithRecordType(ctx, r.Type.String())
+	if r.RequestID != "" {
+		ctx = failpoint.WithRequestID(ctx, r.RequestID)
+	}
+	evidence := failpoint.JournalRecord{Offset: w.sizeBytes, Length: len(frame), RecordType: r.Type.String(),
+		OperationID: r.OperationID, OperationDigest: r.Digest.String()}
+	n, err := fsio.WriteFull(failpoint.WithJournalRecord(ctx, evidence), w.f, frame, FPBeforeRecordAppend)
 	w.sizeBytes += int64(n)
 	if err != nil {
 		return w.fail(err)
 	}
-	if err := fsio.Sync(ctx, w.f, FPAfterAppendBeforeSync); err != nil {
+	evidence.BytesWritten = n
+	if err := fsio.Sync(failpoint.WithJournalRecord(ctx, evidence), w.f, FPAfterAppendBeforeSync); err != nil {
 		return w.fail(err)
 	}
 	// Zapis je trajan; ovde test proverava da se stanje izvodi sa diska.
-	if err := hit(ctx, FPAfterSyncBeforePublish); err != nil {
+	evidence.Forced = true
+	if err := hit(failpoint.WithJournalRecord(ctx, evidence), FPAfterSyncBeforePublish); err != nil {
 		return w.fail(err)
 	}
 	return nil

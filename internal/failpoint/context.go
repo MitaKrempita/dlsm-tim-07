@@ -10,11 +10,68 @@
 
 package failpoint
 
-import "context"
+import (
+	"context"
+
+	"dlsm/internal/protocol"
+)
 
 type requestIDKey struct{}
 
 type partitionIDKey struct{}
+
+type operationIDKey struct{}
+type recordTypeKey struct{}
+
+// RouteSnapshot records only the routing decision taken before forwarding.
+// It owns no reference to the live map or to the mutation.
+type RouteSnapshot struct {
+	RequestID        string `json:"requestId"`
+	PartitionID      uint32 `json:"partitionId"`
+	MetadataRevision uint64 `json:"metadataRevision"`
+	Epoch            uint64 `json:"epoch"`
+	PrimaryNodeID    string `json:"primaryNodeId"`
+}
+
+type routeKey struct{}
+
+func WithRouteSnapshot(ctx context.Context, req protocol.Request) context.Context {
+	return context.WithValue(ctx, routeKey{}, RouteSnapshot{
+		RequestID: req.RequestID, PartitionID: req.PartitionID, MetadataRevision: req.MetadataRevision,
+		Epoch: req.Epoch, PrimaryNodeID: req.TargetNodeID,
+	})
+}
+
+// JournalRecord is a snapshot at the journal hook. BytesWritten reports
+// writes completed before this hook. Only successful Sync proves Forced.
+type JournalRecord struct {
+	Offset          int64                `json:"offset"`
+	Length          int                  `json:"length"`
+	RecordType      string               `json:"recordType"`
+	OperationID     protocol.OperationID `json:"operationId"`
+	OperationDigest string               `json:"operationDigest"`
+	BytesWritten    int                  `json:"bytesWritten"`
+	Forced          bool                 `json:"forced"`
+}
+
+type journalKey struct{}
+
+// WithJournalRecord copies the observation before the next storage call.
+// Neither the encoded frame nor the user's key or value is retained.
+func WithJournalRecord(ctx context.Context, record JournalRecord) context.Context {
+	return context.WithValue(ctx, journalKey{}, record)
+}
+
+// WithOperationID attaches the replicated operation, including its partition.
+func WithOperationID(ctx context.Context, id protocol.OperationID) context.Context {
+	return context.WithValue(WithPartitionID(ctx, int(id.PartitionID)), operationIDKey{}, id)
+}
+
+// WithRecordType scopes the journal filter to one append, since a single
+// COMMIT request can produce both COMMIT and APPLIED records.
+func WithRecordType(ctx context.Context, kind string) context.Context {
+	return context.WithValue(ctx, recordTypeKey{}, kind)
+}
 
 // WithRequestID returns ctx carrying the operation's X-Request-Id, used by
 // the requestId filter and by failpoint logs.
@@ -41,15 +98,28 @@ func PartitionID(ctx context.Context) (int, bool) {
 }
 
 // match reports whether the attributes in ctx pass every filter that f
-// sets; partition resolves the arrival's partition (Registry.partitionID).
-func (f Filters) match(ctx context.Context, partition func(context.Context) (int, bool)) bool {
+// sets. The registry supplies the receiving process identity.
+func (f Filters) match(ctx context.Context, r *Registry) bool {
+	if f.NodeID != nil && *f.NodeID != r.nodeID {
+		return false
+	}
+	if f.OperationID != nil {
+		if id, ok := ctx.Value(operationIDKey{}).(protocol.OperationID); !ok || id != *f.OperationID {
+			return false
+		}
+	}
+	if f.RecordType != nil {
+		if kind, ok := ctx.Value(recordTypeKey{}).(string); !ok || kind != *f.RecordType {
+			return false
+		}
+	}
 	if f.RequestID != nil {
 		if id, ok := RequestID(ctx); !ok || id != *f.RequestID {
 			return false
 		}
 	}
 	if f.PartitionID != nil {
-		if p, ok := partition(ctx); !ok || p != *f.PartitionID {
+		if p, ok := r.partitionID(ctx); !ok || p != *f.PartitionID {
 			return false
 		}
 	}

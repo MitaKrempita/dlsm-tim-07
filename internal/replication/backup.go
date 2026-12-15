@@ -29,8 +29,7 @@ import (
 )
 
 // Failpoint-i pomoćne replike (CP2 §29.1). Tri replication.journal.* su u
-// replog.Writer-u. Imena još nisu u katalogu (odluka oblasti B), pa ih
-// registar ne aktivira; hook je ipak na granici koju ime opisuje.
+// replog.Writer-u, gde je poznata i vrsta pojedinačnog zapisa.
 const (
 	fpAfterPrepareForce = "replication.replica.after-prepare-force.before-response"
 	fpAfterCommitForce  = "replication.replica.after-commit-force.before-local-apply"
@@ -171,11 +170,9 @@ func (b *Backup) Prepare(ctx context.Context, req PrepareRequest, currentEpoch u
 	if err != nil {
 		return Ack{}, reject(CodeInvalidProtocolMessage, "%v", err)
 	}
-	if d != req.Digest {
-		return Ack{}, reject(CodeInvalidDigest, "digest does not match the mutation")
-	}
 
-	// Korak 3: poređenje sa oporavljenim stanjem.
+	// Korak 3: za poznat ID i sadržaj i poslati digest moraju se
+	// poklopiti sa trajnim digest-om (CP2-REP-006, uključujući slučaj b).
 	seq := req.ID.PartitionSequence
 	switch {
 	case seq <= b.State.PreparedIndex:
@@ -183,16 +180,20 @@ func (b *Backup) Prepare(ctx context.Context, req PrepareRequest, currentEpoch u
 		if !ok {
 			return Ack{}, reject(CodeUnknownOldOperation, "%s not in the log", req.ID)
 		}
-		if op.Digest != req.Digest {
+		if op.Digest != req.Digest || op.Digest != d {
 			return Ack{}, conflict(req.ID)
 		}
 		return b.ack(alreadyStatus(op.State), req.ID, req.Digest), nil
+	case d != req.Digest:
+		return Ack{}, reject(CodeInvalidDigest, "digest does not match the mutation")
 	case seq > b.State.PreparedIndex+1:
 		return Ack{}, reject(CodeSequenceGap, "%s, expected sequence %d", req.ID, b.State.PreparedIndex+1)
 	}
 
 	// Koraci 4–6. Ključ i vrednost se kopiraju: stanje ih drži do APPLIED,
 	// a bafer zahteva pripada pozivaocu (CLAUDE.md §10-A18).
+	ctx = failpoint.WithOperationID(ctx, req.ID)
+	ctx = failpoint.WithRequestID(ctx, req.RequestID)
 	rec := replog.Record{Type: replog.TypePrepare, OperationID: req.ID, Digest: req.Digest, Kind: req.Kind,
 		Key: append([]byte(nil), req.Key...), Value: append([]byte(nil), value...), RequestID: req.RequestID}
 	if err := b.append(ctx, rec); err != nil {
@@ -210,6 +211,12 @@ func (b *Backup) Prepare(ctx context.Context, req PrepareRequest, currentEpoch u
 // se ne poništava: COMMIT ostaje, a dovršava ga ponovljen COMMIT ili
 // Reconcile posle restarta.
 func (b *Backup) Commit(ctx context.Context, req CommitRequest, currentEpoch uint64) (Ack, error) {
+	return b.CommitObserved(ctx, req, currentEpoch, nil)
+}
+
+// CommitObserved javlja prvu trajnu lokalnu primenu (CP2 §27.2), pre
+// hook-a i APPLIED oznake. Pozivalac pod mutex-om samo uvećava brojač.
+func (b *Backup) CommitObserved(ctx context.Context, req CommitRequest, currentEpoch uint64, onApplied func()) (Ack, error) {
 	if err := b.checkID(req.ID, currentEpoch); err != nil {
 		return Ack{}, err
 	}
@@ -229,6 +236,10 @@ func (b *Backup) Commit(ctx context.Context, req CommitRequest, currentEpoch uin
 	}
 
 	// Korak 3: COMMIT odluke idu redom; trajan COMMIT se ne ponavlja.
+	ctx = failpoint.WithOperationID(ctx, req.ID)
+	if _, ok := failpoint.RequestID(ctx); !ok {
+		ctx = failpoint.WithRequestID(ctx, op.RequestID)
+	}
 	if op.State == replog.OpPrepared {
 		if seq != b.State.CommitIndex+1 {
 			return Ack{}, reject(CodeSequenceGap, "%s, expected commit %d", req.ID, b.State.CommitIndex+1)
@@ -250,6 +261,9 @@ func (b *Backup) Commit(ctx context.Context, req CommitRequest, currentEpoch uin
 	// Korak 5: primena sa trajnim pripremljenim sadržajem.
 	op, _ = b.State.Lookup(req.ID)
 	res, err := b.Engine.ApplyCommitted(ctx, replicationOf(op), op.Kind, op.Key, op.Value)
+	if res.Outcome == engine.ApplyApplied && onApplied != nil {
+		onApplied()
+	}
 	if err != nil {
 		return Ack{}, fmt.Errorf("replication: apply %s: %w", req.ID, err)
 	}

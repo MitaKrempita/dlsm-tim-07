@@ -246,14 +246,22 @@ func TestBackupCommitRetryAfterFailure(t *testing.T) {
 			if _, err := b.Prepare(ctx, prepareReq(m), 1); err != nil {
 				t.Fatal(err)
 			}
-			if _, err := b.Commit(ctx, commitReq(m), 1); !errors.Is(err, injected) {
+			applications := 0
+			onApplied := func() { applications++ }
+			if _, err := b.CommitObserved(ctx, commitReq(m), 1, onApplied); !errors.Is(err, injected) {
 				t.Fatalf("first commit = %v", err)
 			}
 			if b.State.CommitIndex != 1 || b.State.AppliedIndex != 0 {
 				t.Fatalf("after failure: commit %d applied %d", b.State.CommitIndex, b.State.AppliedIndex)
 			}
+			if (applications == 1) != (boundary == fpAfterLocalApply) {
+				t.Fatalf("applications %d at %s", applications, boundary)
+			}
 			hit = defaultHit
-			ack, err := b.Commit(ctx, commitReq(m), 1)
+			ack, err := b.CommitObserved(ctx, commitReq(m), 1, onApplied)
+			if applications != 1 {
+				t.Fatalf("applications after retry: %d", applications)
+			}
 			if err != nil || ack.Status != StatusCommitted || ack.AppliedIndex != 1 {
 				t.Fatalf("retry = %+v, %v", ack, err)
 			}
