@@ -680,4 +680,8 @@ Osam izbora koje §37 prepušta timu, politike koje specifikacija traži „doku
 
 ## Konstante ponavljanja i razmaka
 
+### Scenariji SCN-001…006 (`test/scenarios/cp2/scan.go`, `scan_cases.go`)
+
+Oracle je `scanModel`: spajanje 16 mapa modela fixture-a, poluotvoren opseg po bajtovima i globalni limit, bez produkcionog koda (CP2 §31.3). Podaci se upisuju javnim API-jem (`write`, bez čekanja treće replike), pa se pre merenja čeka konvergencija svih replika (`converge`) i resetuju brojači (`resetAll`, prati i `partitionSubscansSent/Received`). Uspešan scan knjiži na ulaznom čvoru 1 započet, 1 uspešan i 16 poslatih, a na svakom čvoru onoliko primljenih koliko particija vodi kao primarna (CP2 §27.2). Dokaz da redosled pristizanja ne određuje izlaz su `DELAY_RESPONSE` pravila za udaljene particije sa najmanjim ključevima (`delayResponses`, `proveDelays`: jedno aktiviranje, hop 1, revizija 1, kod OK). SCN-003 traži `POST /admin/v1/storage/flush?partitionId={p}` na primarnoj (CP2 §26.1, oblast A) i PAUSE na `replication.primary.after-prepare-quorum.before-commit` za nevidljivost pripremljene vrednosti; SCN-005 pokriva neuspehe dostižne mrežnim pravilima i `RETURN_ERROR` hook-om, a falsifikovan sadržaj ostavlja jediničnim testovima kapije (CLAUDE.md §11, pitanje 7); SCN-006 zadržava podzahtev particije B `DELAY_REQUEST` pravilom i otpušta ga brisanjem pravila, pa dokazuje A0+B1, a drugi potprimer koristi CP1 `scan.after-snapshot.before-merge` sa filterom particije i `localView` (tačno jedan prefiks istorije). Scenariji padaju dok konstruktor skladišnog čvora ne poveže `dscan` (CLAUDE.md §8.1 korak 4).
+
 ## CP2 odstupanja od preporuka
