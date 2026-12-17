@@ -605,7 +605,13 @@ Osam izbora koje §37 prepušta timu, politike koje specifikacija traži „doku
 
 ## Beleženje i validacija pogleda na metapodatke
 
+Meta procesi koriste HashiCorp Raft v1.7.3 i raft-boltdb/v2 v2.3.1. Meta-1 inicijalizuje tri fiksna glasača na praznom Raft skladištu. Aplikacioni bootstrap sledi posle izbora lidera i primenjuje jednu kompletnu mapu. Lider potvrđuje čitanje preko VerifyLeader i Barrier. Follower vraća 307 do poznatog lidera. Meta program je zaseban, a komanda dlsm meta pokreće ga preko exec-a.
+
+Metaclient proverava identitet i svih 16 dodela pre atomske zamene snimka. Status prikazuje lokalno potvrđeni pogled. Storage fabrika može otvoriti lokalna skladišta, ali klasterska spremnost zavisi od integracije primarnog protokola oblasti D.
+
 ## Vlasništvo nad direktorijumima i objektima po čvoru i particiji
+
+Volume drži korensku bravu, a Replica drži zaseban engine, replikacioni dnevnik i njegov LOCK. Pre otvaranja postojećih engine-a čvor proverava identitet i prisustvo svih dodeljenih particija. Na praznom volumenu korenski marker objavljuje se posle inicijalizacije svih dodela. Održavanje bira samo lokalnu repliku i prenosi kontekst particije, a compact kao lokalni cilj vraća granicu manifesta pri izboru ulaza.
 
 ## Putanja poziva usmeravanja za lokalnu i udaljenu primarnu repliku
 

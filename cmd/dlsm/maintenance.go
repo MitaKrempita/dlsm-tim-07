@@ -30,6 +30,7 @@ func (a maintenanceAdapter) Flush(ctx context.Context) (httpapi.FlushResult, err
 func (a maintenanceAdapter) Compact(ctx context.Context) (httpapi.CompactResult, error) {
 	r, err := a.maintenance.Compact(ctx)
 	return httpapi.CompactResult{
+		TargetSequence:     r.TargetSequence,
 		InputTableIDs:      r.InputTableIDs,
 		OutputTableID:      r.OutputTableID,
 		ManifestGeneration: r.ManifestGeneration,

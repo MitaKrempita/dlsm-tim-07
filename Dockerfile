@@ -16,10 +16,12 @@ COPY internal ./internal
 COPY test ./test
 RUN --mount=type=cache,target=/root/.cache/go-build \
     go build -trimpath -o /out/dlsm ./cmd/dlsm && \
+    go build -trimpath -o /out/dlsm-meta ./cmd/dlsm-meta && \
     go build -trimpath -o /out/dlsm-tests ./cmd/dlsm-tests
 
 FROM debian:trixie-20261005-slim@sha256:a29215f6a35e51e22adffa17f89e9d2ef06214e64a2bad10d765c46aea49f11f AS standalone
 COPY --from=build /out/dlsm /usr/local/bin/dlsm
+COPY --from=build /out/dlsm-meta /usr/local/bin/dlsm-meta
 COPY config/cluster.json /etc/dlsm/cluster.json
 EXPOSE 8080 8082
 # Ready means GET /health/ready returns 200 (spec File 01 §20.1); the image
@@ -39,6 +41,7 @@ CMD ["serve", "--node-id=standalone", "--data-dir=/var/lib/dlsm", "--config=/etc
 
 FROM debian:trixie-20261005-slim@sha256:a29215f6a35e51e22adffa17f89e9d2ef06214e64a2bad10d765c46aea49f11f AS student-tests
 COPY --from=build /out/dlsm /usr/local/bin/dlsm
+COPY --from=build /out/dlsm-meta /usr/local/bin/dlsm-meta
 COPY --from=build /out/dlsm-tests /usr/local/bin/dlsm-tests
 COPY config/cluster.json /etc/dlsm/cluster.json
 WORKDIR /work

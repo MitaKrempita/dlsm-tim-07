@@ -82,6 +82,9 @@ cleanup_cluster_project() {
 		docker container stop --timeout 10 "$cluster_project-tests" >/dev/null 2>&1 || true
 		docker container rm --force "$cluster_project-tests" >/dev/null 2>&1 || true
 	fi
+	if [ "${cluster_case:-}" = CP2-RTE-006 ]; then
+		cleanup_layout_fixture || return 1
+	fi
 	cluster_compose --profile tests down --volumes --timeout 10 >&2 || return 1
 	cluster_project=
 	worker_active=no
@@ -148,7 +151,16 @@ run_cluster_tests() {
 		if create_cluster_project && [ "$cluster_signal" = 0 ]; then
 			transition_number=0
 			cluster_live=no
-			if cluster_bootstrap_available; then
+			case "$cluster_case" in
+				CP2-META-00[1-4])
+					if cluster_compose start meta-1 meta-2 meta-3 >&2; then
+						cluster_live=yes
+					else
+						worker_status=bootstrap
+					fi
+					;;
+			esac
+			if [ "$cluster_live" = no ] && [ "$worker_status" != bootstrap ] && cluster_bootstrap_available; then
 				if start_cluster_project bootstrap_cluster_project; then
 					cluster_live=yes
 				else

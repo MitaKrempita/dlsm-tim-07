@@ -38,7 +38,7 @@ func (m *Maintenance) compact(ctx, requestCtx context.Context, automatic bool) (
 			}
 			return 0
 		})
-		result = CompactResult{InputTableIDs: make([]int64, len(inputs)), ManifestGeneration: v.Manifest.ManifestGeneration}
+		result = CompactResult{TargetSequence: v.Manifest.FlushedThroughSequence, InputTableIDs: make([]int64, len(inputs)), ManifestGeneration: v.Manifest.ManifestGeneration}
 		for i, input := range inputs {
 			result.InputTableIDs[i] = input.TableID
 		}

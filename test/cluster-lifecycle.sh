@@ -55,9 +55,95 @@ inspect_cluster_fixture() {
 	return "$inspect_status"
 }
 
+cleanup_layout_fixture() {
+	if docker container inspect "${cluster_project}-layout" >/dev/null 2>&1; then
+		docker container rm -f "${cluster_project}-layout" >/dev/null || return 1
+	fi
+	for service in storage-1 storage-2 storage-3 storage-4 storage-5; do
+		for variant in missing extra epoch identity; do
+			volume="${cluster_project}_$service-data-layout-$variant"
+			owner=$(docker volume inspect --format '{{index .Labels "com.docker.compose.project"}}' "$volume" 2>/dev/null) || continue
+			[ "$owner" = "$cluster_project" ] || return 1
+			docker volume rm "$volume" >/dev/null || return 1
+		done
+	done
+}
+
+layout_fixture() {
+	[ "$cluster_project" = "dlsm-${test_run_id:?}-${suffix:?}" ] || return 1
+	service=$1
+	part=$2
+	mode=$3
+	volume="${cluster_project}_$service-data"
+	[ "$(docker volume inspect --format '{{index .Labels "com.docker.compose.project"}}' "$volume")" = "$cluster_project" ] || return 1
+	if [ "$mode" = original ]; then
+		cluster_compose stop --timeout 10 "$service" >&2 || return 1
+		docker run --rm --network none --no-healthcheck --entrypoint /bin/sh \
+			--mount "type=volume,source=$volume,target=/src,readonly" dlsm-standalone:local \
+			-euc 'cat /src/node.json' || return 1
+		cluster_compose start "$service" >&2
+		return
+	fi
+	clone="${volume}-layout-$mode"
+	container="${cluster_project}-layout"
+	cluster_compose stop --timeout 10 "$service" >&2 || return 1
+	docker container rm -f "$container" >/dev/null 2>&1 || true
+	docker volume create --label "com.docker.compose.project=$cluster_project" "$clone" >&2 || return 1
+	docker run --rm --network none --no-healthcheck --entrypoint /bin/sh \
+		--mount "type=volume,source=$volume,target=/src,readonly" \
+		--mount "type=volume,source=$clone,target=/dst" dlsm-standalone:local -euc '
+			cp -a /src/. /dst/
+			p=/dst/partitions/p-$(printf "%02d" "$1")
+			case "$2" in
+				missing) test -d "$p/engine"; rm -rf "$p" ;;
+				extra) test ! -e "$p"; mkdir "$p"; printf "unexpected" > "$p/data" ;;
+				epoch) test -f "$p/partition.json"; sed -i "s/\"epoch\":1/\"epoch\":2/" "$p/partition.json" ;;
+				identity) test -f "$p/partition.json"; sed -i "s/\"nodeId\":\"storage-[1-5]\"/\"nodeId\":\"other\"/" "$p/partition.json" ;;
+				*) exit 2 ;;
+			esac
+		' sh "$part" "$mode" >&2 || return 1
+	docker run -d --name "$container" --label "com.docker.compose.project=$cluster_project" \
+		--network "${cluster_project}_default" --network-alias "$service" --no-healthcheck \
+		--mount "type=volume,source=$clone,target=/var/lib/dlsm" dlsm-standalone:local \
+		serve --cluster --node-id="$service" --data-dir=/var/lib/dlsm --config=/etc/dlsm/cluster.json >&2
+}
+
 cluster_transition() {
 	case "$1" in
 		restart) restart_cluster_project || return 1 ;;
+		"layout "*)
+			args=${1#layout }
+			IFS=' ' read -r service part mode extra <<EOF
+$args
+EOF
+			[ -z "$extra" ] || return 1
+			case "$service" in storage-[1-5]) ;; *) return 1 ;; esac
+			case "$part" in [0-9]|1[0-5]) ;; *) return 1 ;; esac
+			case "$mode" in original|missing|extra|epoch|identity) ;; *) return 1 ;; esac
+			layout_fixture "$service" "$part" "$mode" || return 1
+			[ "$mode" != original ] || return 0
+			;;
+		layout-clean)
+			cleanup_layout_fixture || return 1
+			cluster_compose start storage-1 storage-2 storage-3 storage-4 storage-5 >&2 || return 1
+			;;
+		restart-metadata)
+			cluster_compose stop --timeout 10 meta-1 meta-2 meta-3 >&2 || return 1
+			for peer in meta-3 meta-1 meta-2; do
+				cluster_compose start "$peer" >&2 || return 1
+			done
+			;;
+		inspect-metadata)
+			cluster_compose exec -T meta-1 dlsm inspect metadata
+			return "$?"
+			;;
+		"inspect-routing "*)
+			key=${1#inspect-routing }
+			case "$key" in ''|*[!A-Za-z0-9._~-]*) return 1 ;; esac
+			[ "${#key}" -le 128 ] || return 1
+			cluster_compose exec -T meta-1 dlsm inspect routing "$key"
+			return "$?"
+			;;
 		fresh|fresh-metadata) fresh_cluster_fixture "$1" || return 1 ;;
 		"inspect storage-"[1-5]" "[0-9]|"inspect storage-"[1-5]" "1[0-5])
 			target=${1#inspect }

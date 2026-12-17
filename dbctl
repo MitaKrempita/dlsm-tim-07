@@ -45,7 +45,7 @@ usage: ./dbctl <command>
   build                   build all images without starting services
   up standalone           start the standalone profile and wait until /health/ready
                           is 200 (at most 20 s); builds the image only if it is missing
-  up cluster              unavailable until metadata bootstrap and node startup are connected
+  up cluster              bootstrap metadata and wait for storage readiness
   down                    stop and remove containers of every profile, keep volumes
   reset                   down, then remove project volumes and every file in reports/
                           that git does not track
@@ -110,6 +110,20 @@ standalone_container() {
 # ("dlsm healthcheck": /health/ready returns 200) through Docker. No sleep:
 # compose polls the container health and stops early when it exits. On
 # failure the container is left as it is for status and logs.
+up_cluster() {
+	ensure_standalone_image
+	ready_by=$(($(date +%s) + 45))
+	compose --profile cluster up -d --no-build --pull never meta-1 meta-2 meta-3
+	while ! compose --profile cluster exec -T meta-1 dlsm bootstrap >&2; do
+		[ "$(date +%s)" -lt "$ready_by" ] || return 1
+		sleep 1
+	done
+	remaining=$((ready_by - $(date +%s)))
+	[ "$remaining" -gt 0 ] || return 1
+	compose --profile cluster up -d --no-build --pull never --wait --wait-timeout "$remaining" \
+		storage-1 storage-2 storage-3 storage-4 storage-5
+}
+
 up_standalone() {
 	ensure_standalone_image
 	if compose --profile standalone up --detach --no-build --pull never \
@@ -444,8 +458,8 @@ inspect_data() {
 	case "$kind" in
 		manifest|wal|sstable|replication) shift ;;
 		metadata|routing)
-			echo "dbctl: inspect $kind requires a committed metadata view and the metadata inspector" >&2
-			exit 3
+			compose --profile cluster exec -T meta-1 dlsm inspect "$@"
+			return
 			;;
 		*) usage; exit 2 ;;
 	esac
@@ -667,8 +681,7 @@ case "$cmd" in
 				up_standalone
 				;;
 			cluster)
-				echo "dbctl: cluster startup needs the metadata bootstrap and storage node runtime" >&2
-				exit 2
+				up_cluster
 				;;
 			*)
 				usage

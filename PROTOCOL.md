@@ -38,6 +38,7 @@ U testnom režimu `DROP_REQUEST` i `REJECT` prekidaju pokušaj pre HTTP-a. `DELA
 
 | Failpoint | Trajno stanje | Objavljeno stanje | Dozvoljen odgovor | Nastavak posle otpuštanja |
 |---|---|---|---|---|
+| `metadata.after-bootstrap-commit.before-response` | Raft primenio početnu mapu. | Revizija 1 je dostupna za provjereno čitanje. | Prvi odgovor može izostati. Ponavljanje dobija ALREADY_BOOTSTRAPPED. | Nastavlja se slanje prvog HTTP odgovora. |
 | `routing.after-map-snapshot.before-forward` | Zahtev još nije napustio ulazni čvor. Nema upisa. | `lastRoute` beleži zahtev, particiju, reviziju, epohu i izabranu primarnu. Brojač prosleđivanja miruje. | Tokom pauze nema uspeha. `RETURN_ERROR` daje 500 bez slanja. | Uz važeći rok sledi pokušaj prema zabeleženom cilju. |
 | `replication.journal.before-record-append` | Nula bajtova ciljnog okvira. | Prethodni indeksi. | Nema potvrde ciljnog zapisa. | Započinje dopisivanje. |
 | `replication.journal.after-record-append.before-sync` | Okvir je napisan. Trajnost još nije potvrđena. | Prethodni indeksi. | Nema potvrde ciljnog zapisa. | Pisac poziva `Sync`. |

@@ -32,6 +32,10 @@ const (
 // §25.2). Package flag stops at the first non-flag argument, so flags come
 // before <file-or-tableId>.
 const usage = `usage:
+  dlsm meta --node-id=<meta-id> --data-dir=<dir> --config=<cluster.json>
+  dlsm bootstrap [--print]
+  dlsm inspect metadata
+  dlsm inspect routing <key>
   dlsm serve [--cluster] --node-id=<id> --data-dir=<dir> --config=<cluster.json>
   dlsm healthcheck [--config=<cluster.json>]
   dlsm inspect manifest [--data-dir=<dir>]
@@ -52,6 +56,11 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return exitUsage
 	}
 	switch args[0] {
+	case "meta":
+		const executable = "/usr/local/bin/dlsm-meta"
+		err := syscall.Exec(executable, append([]string{executable}, args[1:]...), os.Environ())
+		fmt.Fprintln(stderr, err)
+		return exitFail
 	case "serve":
 		// Without NotifyContext a Go process ends abruptly on SIGTERM, in
 		// the middle of started requests (DESIGN.md, "cmd/dlsm").
@@ -66,7 +75,13 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return serve(ctx, args[1:], stdout, stderr, defaultServeDeps())
 	case "healthcheck":
 		return healthcheck(args[1:], stderr, healthcheckTimeout)
+
+	case "bootstrap":
+		return metadataCommand(args[1:], true, stdout, stderr)
 	case "inspect":
+		if len(args) > 1 && (args[1] == "metadata" || args[1] == "routing") {
+			return metadataCommand(args[1:], false, stdout, stderr)
+		}
 		return runInspect(args[1:], stdout, stderr, inspectors)
 	default:
 		fmt.Fprint(stderr, usage)

@@ -1,0 +1,193 @@
+{
+  "command": "BOOTSTRAP_CLUSTER",
+  "clusterId": "dlsm-course",
+  "configurationDigest": "ee1f6d3b6a45cc6bcf392927bb57d48684bbe7349956370cb6af8f4819edf8c3",
+  "partitionCount": 16,
+  "replicationFactor": 3,
+  "writeQuorum": 2,
+  "storageNodeIds": [
+    "storage-1",
+    "storage-2",
+    "storage-3",
+    "storage-4",
+    "storage-5"
+  ],
+  "partitions": [
+    {
+      "partitionId": 0,
+      "epoch": 1,
+      "state": "ACTIVE",
+      "primaryId": "storage-1",
+      "replicaIds": [
+        "storage-1",
+        "storage-2",
+        "storage-3"
+      ]
+    },
+    {
+      "partitionId": 1,
+      "epoch": 1,
+      "state": "ACTIVE",
+      "primaryId": "storage-2",
+      "replicaIds": [
+        "storage-2",
+        "storage-3",
+        "storage-4"
+      ]
+    },
+    {
+      "partitionId": 2,
+      "epoch": 1,
+      "state": "ACTIVE",
+      "primaryId": "storage-3",
+      "replicaIds": [
+        "storage-3",
+        "storage-4",
+        "storage-5"
+      ]
+    },
+    {
+      "partitionId": 3,
+      "epoch": 1,
+      "state": "ACTIVE",
+      "primaryId": "storage-4",
+      "replicaIds": [
+        "storage-4",
+        "storage-5",
+        "storage-1"
+      ]
+    },
+    {
+      "partitionId": 4,
+      "epoch": 1,
+      "state": "ACTIVE",
+      "primaryId": "storage-5",
+      "replicaIds": [
+        "storage-5",
+        "storage-1",
+        "storage-2"
+      ]
+    },
+    {
+      "partitionId": 5,
+      "epoch": 1,
+      "state": "ACTIVE",
+      "primaryId": "storage-1",
+      "replicaIds": [
+        "storage-1",
+        "storage-2",
+        "storage-3"
+      ]
+    },
+    {
+      "partitionId": 6,
+      "epoch": 1,
+      "state": "ACTIVE",
+      "primaryId": "storage-2",
+      "replicaIds": [
+        "storage-2",
+        "storage-3",
+        "storage-4"
+      ]
+    },
+    {
+      "partitionId": 7,
+      "epoch": 1,
+      "state": "ACTIVE",
+      "primaryId": "storage-3",
+      "replicaIds": [
+        "storage-3",
+        "storage-4",
+        "storage-5"
+      ]
+    },
+    {
+      "partitionId": 8,
+      "epoch": 1,
+      "state": "ACTIVE",
+      "primaryId": "storage-4",
+      "replicaIds": [
+        "storage-4",
+        "storage-5",
+        "storage-1"
+      ]
+    },
+    {
+      "partitionId": 9,
+      "epoch": 1,
+      "state": "ACTIVE",
+      "primaryId": "storage-5",
+      "replicaIds": [
+        "storage-5",
+        "storage-1",
+        "storage-2"
+      ]
+    },
+    {
+      "partitionId": 10,
+      "epoch": 1,
+      "state": "ACTIVE",
+      "primaryId": "storage-1",
+      "replicaIds": [
+        "storage-1",
+        "storage-2",
+        "storage-3"
+      ]
+    },
+    {
+      "partitionId": 11,
+      "epoch": 1,
+      "state": "ACTIVE",
+      "primaryId": "storage-2",
+      "replicaIds": [
+        "storage-2",
+        "storage-3",
+        "storage-4"
+      ]
+    },
+    {
+      "partitionId": 12,
+      "epoch": 1,
+      "state": "ACTIVE",
+      "primaryId": "storage-3",
+      "replicaIds": [
+        "storage-3",
+        "storage-4",
+        "storage-5"
+      ]
+    },
+    {
+      "partitionId": 13,
+      "epoch": 1,
+      "state": "ACTIVE",
+      "primaryId": "storage-4",
+      "replicaIds": [
+        "storage-4",
+        "storage-5",
+        "storage-1"
+      ]
+    },
+    {
+      "partitionId": 14,
+      "epoch": 1,
+      "state": "ACTIVE",
+      "primaryId": "storage-5",
+      "replicaIds": [
+        "storage-5",
+        "storage-1",
+        "storage-2"
+      ]
+    },
+    {
+      "partitionId": 15,
+      "epoch": 1,
+      "state": "ACTIVE",
+      "primaryId": "storage-1",
+      "replicaIds": [
+        "storage-1",
+        "storage-2",
+        "storage-3"
+      ]
+    }
+  ]
+}

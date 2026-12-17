@@ -118,6 +118,10 @@ func ReadBootstrap(path string) (*BootstrapCommand, error) {
 // MetadataCall records both deliveries when a follower returns a valid
 // redirect. The caller owns the original deadline and the logical ID.
 func MetadataCall(ctx context.Context, nodes [3]*Client, entry int, requestID string, command *BootstrapCommand) (*Result, error) {
+	return MetadataCallExpect(ctx, nodes, entry, requestID, command, 200, "")
+}
+
+func MetadataCallExpect(ctx context.Context, nodes [3]*Client, entry int, requestID string, command *BootstrapCommand, status int, code string) (*Result, error) {
 	if !ValidRequestID(requestID) {
 		return nil, errors.New("harness: invalid metadata request ID")
 	}
@@ -153,7 +157,7 @@ func MetadataCall(ctx context.Context, nodes [3]*Client, entry int, requestID st
 		result := node.Call(ctx, Request{Port: PeerPort, Method: method, Path: path, Op: "METADATA_LOOKUP",
 			RequestID: requestID, Body: body, TimeoutMs: int(timeout)})
 		if result.HTTPStatus != http.StatusTemporaryRedirect {
-			return result, result.Expect(200, "")
+			return result, result.Expect(status, code)
 		}
 		if err := result.Expect(307, "NOT_METADATA_LEADER"); err != nil {
 			return result, err
@@ -176,13 +180,18 @@ func VerifyMap(res *Result, cmd *BootstrapCommand) error {
 	if err := res.Expect(200, "OK"); err != nil {
 		return err
 	}
+	return VerifyMetadataBody(res.Body, cmd, "LINEARIZABLE")
+}
+
+func VerifyMetadataBody(body []byte, cmd *BootstrapCommand, consistency string) error {
 	var m metadataReply
-	if err := json.Unmarshal(res.Body, &m); err != nil {
+	if err := json.Unmarshal(body, &m); err != nil {
 		return err
 	}
 	if m.ConfigurationDigest != cmd.ConfigurationDigest || m.ClusterID != cmd.ClusterID ||
-		m.MetadataRevision != 1 || m.Consistency != "LINEARIZABLE" || !reflect.DeepEqual(m.Partitions, cmd.Partitions) {
-		return errors.New("harness: linearizable map differs from bootstrap")
+		m.MetadataRevision != 1 || m.Consistency != consistency || m.PartitionCount != cmd.PartitionCount ||
+		!reflect.DeepEqual(m.Partitions, cmd.Partitions) {
+		return errors.New("harness: metadata map differs from bootstrap")
 	}
 	return nil
 }
