@@ -84,7 +84,14 @@ type Replica struct {
 	// PartitionOf računa particiju ključa po PI §16.2 (`partition.Of`,
 	// oblast A).
 	PartitionOf func(key []byte) uint32
+	// Received broji `partitionSubscansReceived` čvora (CP2 §27.2: po
+	// logičkom zahtevu particije koji primarna primi, lokalnom ili
+	// prosleđenom; `*stats.ClusterCounters`, oblast B). Nil ne broji.
+	Received ReceivedCounter
 }
+
+// ReceivedCounter je deo brojača čvora koji primarna uvećava.
+type ReceivedCounter interface{ PartitionSubscanReceived() }
 
 // Request je zahtev za podskeniranje posle provere omotača, uloge, dodele,
 // epohe i revizije (CP2 §24.1 korak 1, u pozivaocu). Epoch i

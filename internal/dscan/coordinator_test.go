@@ -85,6 +85,9 @@ func (v *fakeViews) Refresh(ctx context.Context) (View, error) {
 	return v.refreshed, nil
 }
 
+// fakeCounters su brojači ulaznog čvora; received je zbir
+// `partitionSubscansReceived` svih primarnih (CP2 §27.2), koji uvećava
+// Replica.Handle, ne koordinator.
 type fakeCounters struct{ started, sent, received, ok, failed atomic.Int64 }
 
 func (c *fakeCounters) DistributedScanStarted()   { c.started.Add(1) }
@@ -162,9 +165,10 @@ func (c *cluster) handle(ctx context.Context, req protocol.Request) protocol.Res
 	}
 	var res protocol.Response
 	if code != "" {
+		c.counters.PartitionSubscanReceived() // primarna je primila zahtev i odbila ga
 		res = protocol.Response{Code: code, PartitionID: p, Epoch: req.Epoch, MetadataRevision: req.MetadataRevision}
 	} else {
-		rep := Replica{PartitionID: p, Source: c.sources[p], Barrier: c.barriers[p], PartitionOf: specPartitionOf}
+		rep := Replica{PartitionID: p, Source: c.sources[p], Barrier: c.barriers[p], PartitionOf: specPartitionOf, Received: c.counters}
 		res = rep.Handle(ctx, req)
 	}
 	res, _ = peerFill(req, res)

@@ -29,6 +29,10 @@ import (
 // nikad ne nosi vrednost ni stavke.
 func (r Replica) Handle(ctx context.Context, req protocol.Request) protocol.Response {
 	res := protocol.Response{RequestID: req.RequestID, PartitionID: req.PartitionID, Epoch: req.Epoch, MetadataRevision: req.MetadataRevision}
+	if req.MessageType == protocol.PartitionScan && r.Received != nil {
+		// Primljen logički zahtev, pre ishoda: i odbijen zahtev je primljen.
+		r.Received.PartitionSubscanReceived()
+	}
 	if req.PartitionID != r.PartitionID {
 		res.Code = protocol.CodeInvalidPartition
 		return res

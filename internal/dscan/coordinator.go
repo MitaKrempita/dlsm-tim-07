@@ -42,7 +42,6 @@ type Views interface {
 type Counters interface {
 	DistributedScanStarted()
 	PartitionSubscanSent()
-	PartitionSubscanReceived()
 	DistributedScanSucceeded()
 	DistributedScanFailed()
 }
@@ -300,7 +299,6 @@ func (c *Coordinator) attempt(ctx context.Context, view View, req protocol.Reque
 			return fail(protocol.CodePartitionUnavailable, err.Error())
 		}
 	}
-	c.Counters.PartitionSubscanReceived()
 	if err := ctx.Err(); err != nil {
 		return fail(protocol.CodeDeadlineExceeded, err.Error())
 	}

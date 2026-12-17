@@ -104,8 +104,16 @@ func TestHandleScan(t *testing.T) {
 	src := &fakeSource{kv: map[string][]byte{"alpha": []byte("A"), "gamma": {0x00, 0xff}}}
 	bar := &fakeBarrier{captured: Captured{CommitIndex: 7, AppliedIndex: 7}}
 	rep := replica13(src, bar)
+	counts := &fakeCounters{}
+	rep.Received = counts
+	rep.Getter = &fakeGetter{obs: map[string]engine.Observation{"alpha": {Value: []byte("A"), Found: true, ObservedThrough: 1}}}
 	req := scanRequest()
 	res := rep.Handle(context.Background(), req)
+	// Primarna broji primljen logički zahtev (CP2 §27.2); GET se ne broji.
+	rep.Handle(context.Background(), getRequest("alpha"))
+	if counts.received.Load() != 1 || counts.sent.Load() != 0 {
+		t.Fatalf("received %d sent %d", counts.received.Load(), counts.sent.Load())
+	}
 	if res.Code != protocol.CodeOK || res.ScanResult == nil || res.Count != 2 || res.CapturedCommitIndex != 7 || res.Value != nil ||
 		res.PartitionID != 13 || res.Epoch != 1 || res.MetadataRevision != 1 {
 		t.Fatalf("response %+v", res)
