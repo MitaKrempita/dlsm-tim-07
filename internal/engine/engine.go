@@ -204,7 +204,7 @@ func New(cfg Config) (*Engine, error) {
 		return nil, &ConfigError{Field: "Logger", Reason: "is nil"}
 	}
 	cfg.DataDir = filepath.Clean(cfg.DataDir)
-	tables := TableStore{DataDir: cfg.DataDir, Stats: cfg.Stats}
+	tables := TableStore{DataDir: cfg.DataDir, Stats: cfg.Stats, Replica: cfg.Replica}
 	e := &Engine{
 		cfg:               cfg,
 		openTable:         tables.OpenTable,

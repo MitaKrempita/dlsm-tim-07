@@ -31,8 +31,10 @@ import (
 	"dlsm/internal/stats"
 )
 
-// Builder builds one table. It is used by one goroutine.
+// Builder builds one table of one format version. It is used by one
+// goroutine.
 type Builder struct {
+	l         layout
 	tableID   int64
 	tmpPath   string
 	finalPath string
@@ -57,13 +59,24 @@ type Builder struct {
 	closed     bool
 }
 
-// NewBuilder creates the temporary file of table tableID under lsmDir
-// (the lsm/ directory of the instance) and writes its header.
-// expectedEntries sizes the Bloom filter (spec §17.5; CLAUDE.md §11): the
-// record count of the immutable MemTable for a flush, the sum of the
-// inputs' entryCount for a compaction. c receives the §24 counters of the
-// self-check and of a removed temporary file; nil disables counting.
+// NewBuilder is Standalone.NewBuilder: a version 1 table, the CP1 format.
 func NewBuilder(lsmDir string, tableID, expectedEntries int64, c *stats.Counters) (*Builder, error) {
+	return Standalone.NewBuilder(lsmDir, tableID, expectedEntries, c)
+}
+
+// NewBuilder creates the temporary file of table tableID under lsmDir
+// (the lsm/ directory of the instance) and writes its header, in the
+// version of f. expectedEntries sizes the Bloom filter (spec §17.5;
+// CLAUDE.md §11): the record count of the immutable MemTable for a flush,
+// the sum of the inputs' entryCount for a compaction. c receives the §24
+// counters of the self-check and of a removed temporary file; nil disables
+// counting. A record Add receives must match the version: with an identity
+// for Replicated, without one for Standalone (validateRecord).
+func (f Format) NewBuilder(lsmDir string, tableID, expectedEntries int64, c *stats.Counters) (*Builder, error) {
+	l, err := f.layout()
+	if err != nil {
+		return nil, err
+	}
 	if tableID < 1 {
 		return nil, fmt.Errorf("sstable: invalid tableId %d", tableID)
 	}
@@ -71,6 +84,7 @@ func NewBuilder(lsmDir string, tableID, expectedEntries int64, c *stats.Counters
 		return nil, fmt.Errorf("sstable: expected entries %d out of range", expectedEntries)
 	}
 	b := &Builder{
+		l:         l,
 		tableID:   tableID,
 		tmpPath:   filepath.Join(lsmDir, "tmp", TempTableFileName(tableID)),
 		sstDir:    filepath.Join(lsmDir, "sst"),
@@ -78,12 +92,12 @@ func NewBuilder(lsmDir string, tableID, expectedEntries int64, c *stats.Counters
 		stats:     c,
 		bloom:     newBloom(expectedEntries),
 	}
-	f, err := fsio.CreateExclusive(b.tmpPath)
+	file, err := fsio.CreateExclusive(b.tmpPath)
 	if err != nil {
 		return nil, err
 	}
-	b.f = f
-	if _, err := fsio.WriteFull(context.Background(), f, encodeHeader(tableID), ""); err != nil {
+	b.f = file
+	if _, err := fsio.WriteFull(context.Background(), file, encodeHeader(tableID, l.version), ""); err != nil {
 		b.Close()
 		return nil, err
 	}
@@ -102,13 +116,13 @@ func (b *Builder) Add(r record.Record) error {
 	if b.closed || b.finalizing {
 		return errors.New("sstable: builder is finished")
 	}
-	if reason := validateRecord(r); reason != "" {
+	if reason := validateRecord(r, b.l); reason != "" {
 		return fmt.Errorf("sstable: %s", reason)
 	}
 	if b.prevKey != nil && record.Compare(b.prevKey, r.Key) >= 0 {
 		return errors.New("sstable: keys are not strictly ascending")
 	}
-	size := encodedRecordSize(r)
+	size := encodedRecordSize(r, b.l)
 	if len(b.payload) > 0 && len(b.payload)+size > BlockTargetBytes {
 		if err := b.flushBlock(); err != nil {
 			return err
@@ -118,7 +132,7 @@ func (b *Builder) Add(r record.Record) error {
 	if len(b.payload) == 0 {
 		b.blockFirstKey = key
 	}
-	b.payload = appendRecord(b.payload, r)
+	b.payload = appendRecord(b.payload, r, b.l)
 	b.blockRecords++
 	b.bloom.add(r.Key)
 	if b.count == 0 {
@@ -160,6 +174,7 @@ func (b *Builder) finish() (Meta, error) {
 		}
 	}
 	f := footer{
+		version:     b.l.version,
 		tableID:     b.tableID,
 		dataOffset:  HeaderSize,
 		dataLength:  b.offset - HeaderSize,
@@ -187,7 +202,7 @@ func (b *Builder) finish() (Meta, error) {
 	}
 	b.offset += FooterSize
 
-	w := &walker{r: b.f, size: b.offset, expected: b.offset, file: filepath.Base(b.tmpPath), nameTableID: b.tableID, stats: b.stats}
+	w := &walker{r: b.f, l: b.l, size: b.offset, expected: b.offset, file: filepath.Base(b.tmpPath), nameTableID: b.tableID, stats: b.stats}
 	if err := w.run(); err != nil {
 		return Meta{}, fmt.Errorf("sstable: self-check of the built table failed: %w", err)
 	}

@@ -87,10 +87,11 @@ var (
 )
 
 // ErrIdentityUnknown: the replica engine does not know its last applied
-// operation, because the highest one was flushed into an SSTable and tables
-// do not carry the identity yet (DESIGN.md, "Pamćenje identiteta operacije
-// u mehanizmu"; CP2 area E). The engine refuses instead of guessing, so an
-// operation is never applied twice (CP2 §12.2, CLAUDE.md §0.14) → 503
+// operation, because recovery found it neither in a WAL frame nor in a
+// published table (recoverApplied: a manifest whose flushedThroughSequence
+// no table reaches; DESIGN.md, "Pamćenje identiteta operacije u
+// mehanizmu"). The engine refuses instead of guessing, so an operation is
+// never applied twice (CP2 §12.2, CLAUDE.md §0.14) → 503
 // PARTITION_RECOVERY_REQUIRED.
 var ErrIdentityUnknown = errors.New("engine: last applied operation unknown")
 
@@ -111,19 +112,28 @@ type appliedState struct {
 }
 
 // recoverApplied is the part of recovery step 11 that finds the last
-// applied operation of a replica engine. Every record of a replica engine
+// applied operation L of a replica engine. Every record of a replica engine
 // carries an identity and operations are applied in partitionSequence
-// order, so the last applied one is the record with the highest
-// mutationSequence. The highest valid WAL frame is that record when its
-// sequence is at least flushedThroughSequence, because no published table
-// holds a higher one. With no frame and nothing flushed the engine is new.
-// Otherwise the record is in an SSTable, which does not carry the identity
-// yet: unknown.
-func recoverApplied(flushedThroughSequence int64, lastWAL *record.Replication, lastWALSequence int64) appliedState {
+// order, so L is the record with the highest mutationSequence. Step 8 saw
+// the highest valid WAL frame (lastWAL at lastWALSequence); step 4 opened
+// the published tables, and the one with the greatest maxSequence holds
+// the highest flushed record (lastTable at lastTableSequence, the identity
+// the validating walk of the version 2 table collected; tableio.go,
+// lastTableIdentity). The frame is L when its sequence is at least
+// flushedThroughSequence, because no table holds a higher record.
+// Otherwise the table record is L when it reaches flushedThroughSequence,
+// because every frame above the tables was seen in step 8. With no frame,
+// no table and nothing flushed the engine is new. Anything else, a manifest
+// whose flushedThroughSequence no table reaches, is unknown: the engine
+// refuses instead of guessing (CLAUDE.md §0.14).
+func recoverApplied(flushedThroughSequence int64, lastWAL *record.Replication, lastWALSequence int64,
+	lastTable *record.Replication, lastTableSequence int64) appliedState {
 	switch {
 	case lastWAL != nil && lastWALSequence >= flushedThroughSequence:
 		return appliedState{known: true, last: lastWAL, mutationSequence: lastWALSequence}
-	case lastWAL == nil && flushedThroughSequence == 0:
+	case lastTable != nil && lastTableSequence >= flushedThroughSequence:
+		return appliedState{known: true, last: lastTable, mutationSequence: lastTableSequence}
+	case lastWAL == nil && lastTable == nil && flushedThroughSequence == 0:
 		return appliedState{known: true}
 	}
 	return appliedState{}
@@ -230,9 +240,10 @@ func (a appliedState) compare(id *record.Replication) (write, already bool, err 
 
 // LastApplied returns the identity of the last replicated operation this
 // engine applied and the local sequence of that application, recovered
-// from the WAL (DESIGN.md, "Pamćenje identiteta operacije u mehanizmu").
-// ok is false when the engine has applied none; err is ErrIdentityUnknown
-// when recovery could not tell (see recoverApplied). The startup
+// from the WAL or from the highest published table (DESIGN.md, "Pamćenje
+// identiteta operacije u mehanizmu"). ok is false when the engine has
+// applied none; err is ErrIdentityUnknown when recovery could not tell
+// (see recoverApplied). The startup
 // cross-check (CP2 §13 step 7, replication/recover.go) compares it with
 // the replication log: a COMMIT without APPLIED whose ID and digest equal
 // it was applied before a crash and only needs its marker.
