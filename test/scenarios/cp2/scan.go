@@ -154,6 +154,10 @@ type scanFailure struct {
 	failed   []uint32
 	sent     int64
 	received [5]int64
+	// atLeast accepts further failed partitions besides `failed` (a short
+	// public deadline may also expire other subscans); the received counts
+	// then only bound from above.
+	atLeast bool
 }
 
 // expectScanFailed checks the public error without items and books the
@@ -165,8 +169,15 @@ func (f *fixture) expectScanFailed(entry int, res *harness.Result, want scanFail
 	if res.Items != nil || res.Envelope.Items != nil || res.Envelope.Count != nil || res.Envelope.ObservedPartitions != nil {
 		return fmt.Errorf("%s: failed scan carries items, count or observed partitions", res.RequestID)
 	}
-	if !slices.Equal(res.Envelope.FailedPartitionIDs, want.failed) {
-		return fmt.Errorf("%s: failedPartitionIds %v, want %v", res.RequestID, res.Envelope.FailedPartitionIDs, want.failed)
+	got := res.Envelope.FailedPartitionIDs
+	if want.atLeast {
+		for _, p := range want.failed {
+			if !slices.Contains(got, p) {
+				return fmt.Errorf("%s: failedPartitionIds %v does not contain %d", res.RequestID, got, p)
+			}
+		}
+	} else if !slices.Equal(got, want.failed) {
+		return fmt.Errorf("%s: failedPartitionIds %v, want %v", res.RequestID, got, want.failed)
 	}
 	if res.Envelope.Retryable == nil || *res.Envelope.Retryable != (want.status == 503 || want.status == 504) {
 		return fmt.Errorf("%s: retryable %v for %d", res.RequestID, res.Envelope.Retryable, want.status)
@@ -175,6 +186,12 @@ func (f *fixture) expectScanFailed(entry int, res *harness.Result, want scanFail
 	f.want[entry]["distributedScansFailed"]++
 	f.want[entry]["partitionSubscansSent"] += want.sent
 	for n := range f.nodes {
+		if want.atLeast {
+			// Other expired subscans may not have been received; stop tracking
+			// the exact count until the next reset.
+			delete(f.want[n], "partitionSubscansReceived")
+			continue
+		}
 		f.want[n]["partitionSubscansReceived"] += want.received[n]
 	}
 	f.evidence.Coverage[want.code]++

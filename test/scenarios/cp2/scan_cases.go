@@ -641,17 +641,17 @@ func runSCN005(f *fixture) error {
 	timeout := int(f.env.Params.Int("timeout-ms"))
 	cases := []subcase{
 		{name: "drop-request-filled-limit", limit: 1, timeout: 5000, rules: map[uint32]harness.NetworkRule{x: rule("DROP_REQUEST", x, "", 0)},
-			want: scanFailure{503, "PARTITION_UNAVAILABLE", []uint32{x}, 16, without(x)}},
+			want: scanFailure{503, "PARTITION_UNAVAILABLE", []uint32{x}, 16, without(x), false}},
 		{name: "drop-response", limit: 1000, timeout: 5000, rules: map[uint32]harness.NetworkRule{x: rule("DROP_RESPONSE", x, "", 0)},
-			want: scanFailure{503, "PARTITION_UNAVAILABLE", []uint32{x}, 16, full}},
+			want: scanFailure{503, "PARTITION_UNAVAILABLE", []uint32{x}, 16, full, false}},
 		{name: "delayed-past-deadline", limit: 1000, timeout: timeout, rules: map[uint32]harness.NetworkRule{x: rule("DELAY_REQUEST", x, "", int64(timeout)+3000)},
-			want: scanFailure{504, "DEADLINE_EXCEEDED", []uint32{x}, 16, without(x)}},
+			want: scanFailure{504, "DEADLINE_EXCEEDED", []uint32{x}, 16, without(x), true}},
 		{name: "rejected-connection", limit: 1000, timeout: 5000, rules: map[uint32]harness.NetworkRule{x: rule("REJECT", x, "", 0)},
-			want: scanFailure{503, "PARTITION_UNAVAILABLE", []uint32{x}, 16, without(x)}},
+			want: scanFailure{503, "PARTITION_UNAVAILABLE", []uint32{x}, 16, without(x), false}},
 		{name: "duplicate-and-missing", limit: 1000, timeout: 5000, rules: map[uint32]harness.NetworkRule{x: rule("DUPLICATE_REQUEST", x, "", 0), y: rule("DROP_REQUEST", y, "", 0)},
-			want: scanFailure{503, "PARTITION_UNAVAILABLE", []uint32{y}, 16, func() [5]int64 { r := without(y); r[primary(x)]++; return r }()}},
+			want: scanFailure{503, "PARTITION_UNAVAILABLE", []uint32{y}, 16, func() [5]int64 { r := without(y); r[primary(x)]++; return r }(), false}},
 		{name: "return-error-before-merge", limit: 1000, timeout: 5000, hook: true,
-			want: scanFailure{500, "INTERNAL_ERROR", nil, 16, full}},
+			want: scanFailure{500, "INTERNAL_ERROR", nil, 16, full, false}},
 	}
 	node := f.nodes[entry]
 	for _, c := range cases {
@@ -808,7 +808,10 @@ func runSCN006(f *fixture) error {
 	if err != nil {
 		return err
 	}
-	if during[primary(b)].Stats["partitionSubscansReceived"]-before[primary(b)].Stats["partitionSubscansReceived"] != primaryCount(primary(b))-1 {
+	// Only the held request and A's response are proven at this moment; the
+	// other subscans to B's node may still be in flight, so the bound is an
+	// upper one. The exact 16 is checked by verifyCounters after the response.
+	if during[primary(b)].Stats["partitionSubscansReceived"]-before[primary(b)].Stats["partitionSubscansReceived"] > primaryCount(primary(b))-1 {
 		return errors.New("partition B received its subscan while held")
 	}
 	writer := (primary(a) + 1) % 5

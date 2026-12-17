@@ -55,7 +55,7 @@ func All() []scenarios.Scenario {
 		}},
 		{ID: "CP2-SCN-005", Title: "Neuspeh celog skeniranja pri nedostajućem ili nevalidnom podrezultatu", Owner: "Dimi", Run: isolated(runSCN005), Params: []scenarios.ParamSpec{
 			{Name: "entry", Kind: scenarios.IntParam, Default: "4", Min: 0, Max: 4},
-			{Name: "timeout-ms", Kind: scenarios.IntParam, Default: "1000", Min: 100, Max: 10000},
+			{Name: "timeout-ms", Kind: scenarios.IntParam, Default: "1000", Min: 1000, Max: 10000},
 		}},
 		{ID: "CP2-SCN-006", Title: "Kontrolisane konkurentne mutacije i lokalni snapshot-i", Owner: "Dimi", Run: isolated(runSCN006), Params: []scenarios.ParamSpec{
 			{Name: "entry", Kind: scenarios.IntParam, Default: "0", Min: 0, Max: 4},
