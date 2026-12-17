@@ -119,6 +119,10 @@ func (n *storageRuntime) Status() httpapi.ClusterStatus {
 				LocalEngine: httpapi.LocalEngineProgress{LastAcceptedSequence: local.LastAcceptedSequence, LastDurableSequence: local.LastDurableSequence}}
 			if a.PrimaryID == n.cfg.NodeID {
 				r.Role = "PRIMARY"
+				// CP2 §13 step 9: the next sequence of a recovered primary is
+				// commitIndex + 1. Peer progress is published by the primary
+				// protocol (area D), not by recovery.
+				r.NextPartitionSequence = new(s.CommitIndex + 1)
 				if p.Recovered.Ready && p.Engine.Lifecycle() == engine.LifecycleReady {
 					r.State = "PRIMARY_READY"
 				}
