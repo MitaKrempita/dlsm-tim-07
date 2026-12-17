@@ -51,14 +51,18 @@ func bootstrapProject(ctx context.Context, args []string, stderr io.Writer) (cod
 	if err := harness.WaitMetadataLive(ctx, nodes); err != nil {
 		return fail(err)
 	}
-	reply, err := harness.MetadataCall(ctx, nodes, 0, "bootstrap.0", cmd)
+	reply, err := untilAvailable(ctx, trace, func(attempt int) (*harness.Result, error) {
+		return harness.MetadataCall(ctx, nodes, 0, fmt.Sprintf("bootstrap.0.%d", attempt), cmd)
+	})
 	if err != nil {
 		return fail(err)
 	}
 	if reply.Envelope.Code == "ALREADY_BOOTSTRAPPED" {
 		return fail(fmt.Errorf("expected an empty metadata group"))
 	}
-	res, err := harness.MetadataCall(ctx, nodes, 1, "bootstrap.1", nil)
+	res, err := untilAvailable(ctx, trace, func(attempt int) (*harness.Result, error) {
+		return harness.MetadataCall(ctx, nodes, 1, fmt.Sprintf("bootstrap.1.%d", attempt), nil)
+	})
 	if err != nil {
 		return fail(err)
 	}
@@ -66,4 +70,25 @@ func bootstrapProject(ctx context.Context, args []string, stderr io.Writer) (cod
 		return fail(err)
 	}
 	return 0
+}
+
+// untilAvailable repeats a metadata call while the group is live but has no
+// leader yet (503 METADATA_UNAVAILABLE right after start, CP2 §10): a bounded
+// poll within the readiness budget passed by dbctl, never a fallback map.
+// Every attempt is a new request ID in the trace.
+func untilAvailable(ctx context.Context, trace *harness.Trace, call func(attempt int) (*harness.Result, error)) (*harness.Result, error) {
+	ticker := time.NewTicker(200 * time.Millisecond)
+	defer ticker.Stop()
+	for attempt := 0; ; attempt++ {
+		res, err := call(attempt)
+		if err == nil || res == nil || res.HTTPStatus != 503 || res.Envelope.Code != "METADATA_UNAVAILABLE" {
+			return res, err
+		}
+		trace.Note("bootstrap", fmt.Sprintf("attempt %d: metadata group has no leader yet", attempt))
+		select {
+		case <-ctx.Done():
+			return res, err
+		case <-ticker.C:
+		}
+	}
 }
