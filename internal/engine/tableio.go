@@ -29,9 +29,48 @@ type TableStore struct {
 	// Stats receives the §24 counters of every read and build. nil
 	// disables counting (inspect).
 	Stats *stats.Counters
+	// Replica selects the table format (engine.Config.Replica, FORMAT.md
+	// "Identitet operacije u SSTable zapisu"): a replica engine writes and
+	// reads only version 2, whose records carry the replication identity;
+	// a standalone engine only version 1, the CP1 table. A table of the
+	// other version is CORRUPT at startup, never read by guessing.
+	Replica bool
 }
 
 func (s TableStore) lsmDir() string { return filepath.Join(s.DataDir, "lsm") }
+
+// format is the one table format this store writes and reads.
+func (s TableStore) format() sstable.Format { return sstable.FormatFor(s.Replica) }
+
+// tableIdentity is what a Table of a replica engine adds to the Table
+// contract (sstable.Table): the identity of its record with the highest
+// mutationSequence (CP2 §12.2). Recovery step 11 reads it when the last
+// applied operation is in no WAL segment any more (apply.go,
+// recoverApplied); a Table without it, or a version 1 table, reports none.
+type tableIdentity interface {
+	LastIdentity() (id record.Replication, mutationSequence int64, ok bool)
+}
+
+// lastTableIdentity returns the identity of the highest record over
+// tables, the one in the table with the greatest MaxSequence, and that
+// sequence; nil when there is no table or none carries an identity.
+func lastTableIdentity(tables []Table) (*record.Replication, int64) {
+	var top Table
+	for _, t := range tables {
+		if top == nil || t.MaxSequence() > top.MaxSequence() {
+			top = t
+		}
+	}
+	ti, has := top.(tableIdentity)
+	if !has {
+		return nil, 0
+	}
+	id, seq, ok := ti.LastIdentity()
+	if !ok {
+		return nil, 0
+	}
+	return &id, seq
+}
 
 func (s TableStore) tablePath(t manifest.Table) string {
 	return filepath.Join(s.lsmDir(), "sst", t.File)
@@ -42,7 +81,7 @@ func (s TableStore) tablePath(t manifest.Table) string {
 // TRUNCATED_REGION. The caller compares the returned metadata with t
 // (manifest.ValidateReferences does it at startup).
 func (s TableStore) OpenTable(t manifest.Table) (Table, error) {
-	return sstable.OpenSized(s.tablePath(t), t.SizeBytes, s.Stats)
+	return s.format().OpenSized(s.tablePath(t), t.SizeBytes, s.Stats)
 }
 
 // Validator returns the manifest.TableValidator for m: it fully validates
@@ -57,7 +96,7 @@ func (s TableStore) Validator(m manifest.Manifest) manifest.TableValidator {
 				break
 			}
 		}
-		meta, err := sstable.Validate(path, expected, s.Stats)
+		meta, err := s.format().Validate(path, expected, s.Stats)
 		if err != nil {
 			return manifest.Table{}, err
 		}
@@ -68,7 +107,7 @@ func (s TableStore) Validator(m manifest.Manifest) manifest.TableValidator {
 // NewBuilder implements TableIO: the table is built in lsm/tmp/ and
 // published into lsm/sst/ by Finalize (sstable.Builder).
 func (s TableStore) NewBuilder(ctx context.Context, tableID, expectedEntries int64) (TableBuilder, error) {
-	b, err := sstable.NewBuilder(s.lsmDir(), tableID, expectedEntries, s.Stats)
+	b, err := s.format().NewBuilder(s.lsmDir(), tableID, expectedEntries, s.Stats)
 	if err != nil {
 		return nil, err
 	}
@@ -78,7 +117,7 @@ func (s TableStore) NewBuilder(ctx context.Context, tableID, expectedEntries int
 // Open implements TableIO: every record of a published table in key order,
 // as compaction input (§20.2). Closing the iterator closes the table.
 func (s TableStore) Open(t manifest.Table) (record.Iterator, error) {
-	tb, err := sstable.OpenSized(s.tablePath(t), t.SizeBytes, s.Stats)
+	tb, err := s.format().OpenSized(s.tablePath(t), t.SizeBytes, s.Stats)
 	if err != nil {
 		return nil, err
 	}
@@ -133,6 +172,7 @@ func (c *closingIterator) Close() error {
 
 // Compile-time checks of the contracts.
 var (
-	_ Table   = (*sstable.Table)(nil)
-	_ TableIO = TableStore{}
+	_ Table         = (*sstable.Table)(nil)
+	_ tableIdentity = (*sstable.Table)(nil)
+	_ TableIO       = TableStore{}
 )
