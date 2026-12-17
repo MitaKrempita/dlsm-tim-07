@@ -3,8 +3,8 @@
 // apply_test.go checks ApplyCommitted (apply.go, CP2 §12.2) on a real
 // replica engine over a temporary directory: every outcome of the rules,
 // refusals and duplicates without a WAL byte or a local sequence
-// (CP2-REP-010), the identity after a restart, and the refusal to guess
-// once the last operation is only in an SSTable.
+// (CP2-REP-010), the identity after a restart, also when the last
+// operation is only in an SSTable (which carries it, area E).
 
 package engine
 
@@ -163,15 +163,25 @@ func TestApplyCommittedStandaloneRefused(t *testing.T) {
 	}, ErrWrongProfile)
 }
 
-// TestApplyCommittedUnknownAfterFlush: once the last operation is only in
-// an SSTable, which does not carry the identity yet, a restarted engine
-// does not know it and refuses instead of applying anything twice.
-func TestApplyCommittedUnknownAfterFlush(t *testing.T) {
+// TestApplyCommittedKnownAfterFlush: once the last operation is only in an
+// SSTable, a restarted engine still knows it, because the table of a
+// replica engine carries the identity of every record (sstable format
+// version 2, area E): the duplicate is ALREADY_APPLIED at the same local
+// sequence and the next operation applies. The same holds after a
+// compaction, which keeps the newest version of every key with its
+// identity.
+func TestApplyCommittedKnownAfterFlush(t *testing.T) {
 	cfg := replicaConfig(t)
 	e := readyEngine(t, cfg)
 	ctx := testContext(t)
-	if _, err := e.ApplyCommitted(ctx, op(1, 1, 0), record.KindPut, []byte("alpha"), []byte("A")); err != nil {
-		t.Fatal(err)
+	apply := func(s uint64) {
+		t.Helper()
+		if res, err := e.ApplyCommitted(ctx, op(1, s, 0), record.KindPut, []byte{'k', byte('0' + s)}, []byte{byte(s)}); err != nil || res != (ApplyResult{ApplyApplied, int64(s)}) {
+			t.Fatalf("s%d = %+v, %v", s, res, err)
+		}
+	}
+	for s := uint64(1); s <= 3; s++ {
+		apply(s)
 	}
 	if _, err := e.Maintenance().Flush(ctx); err != nil {
 		t.Fatal(err)
@@ -185,32 +195,58 @@ func TestApplyCommittedUnknownAfterFlush(t *testing.T) {
 	}
 
 	e = readyEngine(t, cfg)
-	if _, _, _, err := e.LastApplied(); !errors.Is(err, ErrIdentityUnknown) {
-		t.Fatalf("LastApplied = %v, want ErrIdentityUnknown", err)
+	if id, seq, ok, err := e.LastApplied(); !ok || err != nil || id != op(1, 3, 0) || seq != 3 {
+		t.Fatalf("LastApplied after flush and restart = %+v %d %v %v, want s3 at 3", id, seq, ok, err)
 	}
-	noWrite(t, e, "apply with unknown identity", func() error {
-		_, err := e.ApplyCommitted(ctx, op(1, 1, 0), record.KindPut, []byte("alpha"), []byte("A"))
+	var res ApplyResult
+	noWrite(t, e, "duplicate of the flushed operation", func() error {
+		var err error
+		res, err = e.ApplyCommitted(ctx, op(1, 3, 0), record.KindPut, []byte("k3"), []byte{3})
 		return err
-	}, ErrIdentityUnknown)
+	}, nil)
+	if res != (ApplyResult{ApplyAlreadyApplied, 3}) {
+		t.Errorf("duplicate = %+v, want ALREADY_APPLIED at 3", res)
+	}
+	apply(4)
+	// A second table, then one compacted table (manual compaction needs two).
+	if _, err := e.Maintenance().Flush(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if res, err := e.Maintenance().Compact(ctx); err != nil || res.OutputTableID == nil {
+		t.Fatalf("Compact = %+v, %v", res, err)
+	}
+	if err := e.Close(); err != nil {
+		t.Fatal(err)
+	}
+	e = readyEngine(t, cfg)
+	if id, seq, ok, err := e.LastApplied(); !ok || err != nil || id != op(1, 4, 0) || seq != 4 {
+		t.Fatalf("LastApplied after compaction and restart = %+v %d %v %v, want s4 at 4", id, seq, ok, err)
+	}
+	apply(5)
 }
 
 func TestRecoverApplied(t *testing.T) {
 	s5 := &record.Replication{PartitionID: 13, Epoch: 1, PartitionSequence: 5}
+	s6 := &record.Replication{PartitionID: 13, Epoch: 1, PartitionSequence: 6}
 	cases := []struct {
-		name    string
-		flushed int64
-		last    *record.Replication
-		lastSeq int64
-		want    appliedState
+		name     string
+		flushed  int64
+		last     *record.Replication
+		lastSeq  int64
+		table    *record.Replication
+		tableSeq int64
+		want     appliedState
 	}{
-		{"new engine", 0, nil, 0, appliedState{known: true}},
-		{"last frame above the flush", 7, s5, 9, appliedState{true, s5, 9}},
-		{"last frame is the flushed one", 9, s5, 9, appliedState{true, s5, 9}},
-		{"last frame below the flush", 10, s5, 9, appliedState{}},
-		{"no frame, tables published", 10, nil, 0, appliedState{}},
+		{"new engine", 0, nil, 0, nil, 0, appliedState{known: true}},
+		{"last frame above the flush", 7, s6, 9, s5, 7, appliedState{true, s6, 9}},
+		{"last frame is the flushed one", 9, s5, 9, s5, 9, appliedState{true, s5, 9}},
+		{"last frame below the flush, table holds the top", 10, s5, 9, s6, 10, appliedState{true, s6, 10}},
+		{"no frame, tables published", 10, nil, 0, s6, 10, appliedState{true, s6, 10}},
+		{"tables below the manifest's flush mark", 10, nil, 0, s6, 9, appliedState{}},
+		{"flushed, but no frame and no table", 10, nil, 0, nil, 0, appliedState{}},
 	}
 	for _, tc := range cases {
-		if got := recoverApplied(tc.flushed, tc.last, tc.lastSeq); got != tc.want {
+		if got := recoverApplied(tc.flushed, tc.last, tc.lastSeq, tc.table, tc.tableSeq); got != tc.want {
 			t.Errorf("%s: %+v, want %+v", tc.name, got, tc.want)
 		}
 	}
