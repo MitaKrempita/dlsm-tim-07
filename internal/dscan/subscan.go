@@ -60,11 +60,26 @@ type Source interface {
 	Scan(ctx context.Context, start, end []byte, limit int, emit func(key, value []byte)) error
 }
 
-// Replica je primarna replika jedne particije sa svime što podskeniranje
-// treba. Polja postavlja pokretanje čvora.
+// BarrierError omotava grešku barijere čitanja (rok istekao pre nego što je
+// appliedIndex dostigao commitIndex); Handle je preslikava u
+// PARTITION_NOT_APPLIED (CP2 §23.2 korak 2), za razliku od roka koji istekne
+// u mehanizmu (DEADLINE_EXCEEDED). Unwrap daje grešku ctx-a.
+type BarrierError struct{ Err error }
+
+// errUnequalPair znači da je barijera vratila par koji nije jednak; to je
+// greška oblasti D, ne stanje koje čitanje sme da tumači.
+var errUnequalPair = errors.New("dscan: barrier returned an unequal index pair")
+
+func (e *BarrierError) Error() string { return "dscan: read barrier: " + e.Err.Error() }
+func (e *BarrierError) Unwrap() error { return e.Err }
+
+// Replica je primarna replika jedne particije sa svime što čitanja trebaju
+// (CP2 §23, §24). Polja postavlja pokretanje čvora; Source i Getter su isti
+// *engine.Engine particije.
 type Replica struct {
 	PartitionID uint32
 	Source      Source
+	Getter      Getter
 	Barrier     Barrier
 	// PartitionOf računa particiju ključa po PI §16.2 (`partition.Of`,
 	// oblast A).
@@ -112,8 +127,8 @@ type Result struct {
 // između preuzimanja para i uzimanja pogleda napravila bi rezultat čiji
 // indeksi ne odgovaraju sadržaju.
 //
-// Greške: ErrInvalidRequest (ništa čekano ni čitano), greška barijere
-// (rok), greška mehanizma neizmenjena (*engine.NotReadyError,
+// Greške: ErrInvalidRequest (ništa čekano ni čitano), *BarrierError oko
+// greške barijere (rok), greška mehanizma neizmenjena (*engine.NotReadyError,
 // *engine.StorageIOError, ctx) i *DataMismatchError. Uz grešku nema stavki.
 func (r Replica) Subscan(ctx context.Context, req Request) (*Result, error) {
 	if r.PartitionID >= PartitionCount || req.Epoch == 0 || req.MetadataRevision == 0 ||
@@ -123,11 +138,11 @@ func (r Replica) Subscan(ctx context.Context, req Request) (*Result, error) {
 	}
 	captured, release, err := r.Barrier.Capture(ctx)
 	if err != nil {
-		return nil, err
+		return nil, &BarrierError{Err: err}
 	}
 	defer release()
 	if captured.CommitIndex != captured.AppliedIndex {
-		return nil, fmt.Errorf("dscan: barrier returned commitIndex %d != appliedIndex %d", captured.CommitIndex, captured.AppliedIndex)
+		return nil, fmt.Errorf("%w: commitIndex %d != appliedIndex %d", errUnequalPair, captured.CommitIndex, captured.AppliedIndex)
 	}
 
 	items := make([]Item, 0)

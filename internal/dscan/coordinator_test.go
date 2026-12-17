@@ -10,11 +10,20 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+
+	"dlsm/internal/failpoint"
+	"dlsm/internal/protocol"
+	"dlsm/internal/transport"
 )
 
-// cluster je 16 primarnih replika nad lažnim izvorima, jedna mapa i
-// transport koji zove pravo Replica.Subscan, uz kuke za izobličavanje
-// odgovora i grešaka po particiji.
+// localNode je ulazni čvor koordinatora u testu; particije sa primarnom
+// storage-1 (p ≡ 0 mod 5: 0, 5, 10, 15) idu lokalnim putem, ostale kroz
+// Forward.
+const localNode = "storage-1"
+
+// cluster je 16 primarnih replika nad lažnim izvorima, jedna mapa i par
+// Primary/Forward koji zove pravo Replica.Handle i dopunjava omotač kao
+// peer, uz kuke za izobličavanje odgovora i grešaka po particiji.
 type cluster struct {
 	t        *testing.T
 	kv       map[string][]byte // ceo model: ključ → vrednost (živi)
@@ -23,23 +32,38 @@ type cluster struct {
 	view     *fakeView
 	views    *fakeViews
 	counters *fakeCounters
-	// tamper menja odgovor particije pre vraćanja; err zamenjuje odgovor.
-	tamper map[uint32]func(p *Payload)
-	err    map[uint32]error
-	// errOnce vraća grešku samo pri prvom pokušaju te particije.
-	errOnce map[uint32]error
-	mu      sync.Mutex
-	sent    map[uint32][]Request // zahtevi po particiji
-	targets map[uint32][]Target
+	// tamper menja odgovor particije pre vraćanja; err zamenjuje odgovor
+	// udaljene particije greškom transporta; reply zamenjuje odgovor kodom
+	// greške iz omotača; replyOnce samo pri prvom pokušaju.
+	tamper    map[uint32]func(r *protocol.Response)
+	err       map[uint32]error
+	reply     map[uint32]string
+	replyOnce map[uint32]string
+	mu        sync.Mutex
+	sent      map[uint32][]protocol.Request // zahtevi po particiji, kako su poslati
+	local     int
+	forwarded int
 }
 
 type fakeView struct {
 	revision uint64
-	targets  [PartitionCount]Target
+	auth     [PartitionCount]protocol.Authority
 }
 
-func (v *fakeView) Revision() uint64       { return v.revision }
-func (v *fakeView) Target(p uint32) Target { return v.targets[p] }
+func (v *fakeView) Revision() uint64                      { return v.revision }
+func (v *fakeView) Authority(p uint32) protocol.Authority { return v.auth[p] }
+func (v *fakeView) primary(p uint32, node string) *fakeView {
+	// Preseli primarnu i zadrži tri različite dodeljene replike, da
+	// nadležnost ostane važeća.
+	ids := []string{node}
+	for i := 1; len(ids) < 3; i++ {
+		if other := fmt.Sprintf("storage-%d", i); other != node {
+			ids = append(ids, other)
+		}
+	}
+	v.auth[p].PrimaryNodeID, v.auth[p].ReplicaIDs = node, ids
+	return v
+}
 
 type fakeViews struct {
 	current   View
@@ -73,10 +97,12 @@ func (c *fakeCounters) snapshot() [5]int64 {
 	return [5]int64{c.started.Load(), c.sent.Load(), c.received.Load(), c.ok.Load(), c.failed.Load()}
 }
 
+// newView je mapa PI §16.3: primarna storage[(p) mod 5], pomoćne +1 i +2.
 func newView(revision uint64, epoch uint64) *fakeView {
 	v := &fakeView{revision: revision}
 	for p := uint32(0); p < PartitionCount; p++ {
-		v.targets[p] = Target{PartitionID: p, Epoch: epoch, PrimaryNodeID: fmt.Sprintf("storage-%d", p%5+1)}
+		node := func(i uint32) string { return fmt.Sprintf("storage-%d", (p+i)%5+1) }
+		v.auth[p] = protocol.Authority{MetadataRevision: revision, Epoch: epoch, PrimaryNodeID: node(0), ReplicaIDs: []string{node(0), node(1), node(2)}}
 	}
 	return v
 }
@@ -84,8 +110,8 @@ func newView(revision uint64, epoch uint64) *fakeView {
 // newCluster puni svaku particiju sa bar perPartition ključeva: k0000,
 // k0001, ... raspoređeni hešom PI §16.2.
 func newCluster(t *testing.T, perPartition int) *cluster {
-	c := &cluster{t: t, kv: map[string][]byte{}, tamper: map[uint32]func(*Payload){}, err: map[uint32]error{},
-		errOnce: map[uint32]error{}, sent: map[uint32][]Request{}, targets: map[uint32][]Target{}}
+	c := &cluster{t: t, kv: map[string][]byte{}, tamper: map[uint32]func(*protocol.Response){}, err: map[uint32]error{},
+		reply: map[uint32]string{}, replyOnce: map[uint32]string{}, sent: map[uint32][]protocol.Request{}}
 	for p := range c.sources {
 		c.sources[p] = &fakeSource{kv: map[string][]byte{}}
 		c.barriers[p] = &fakeBarrier{captured: Captured{CommitIndex: uint64(p) + 1, AppliedIndex: uint64(p) + 1}}
@@ -120,33 +146,66 @@ func newCluster(t *testing.T, perPartition int) *cluster {
 	return c
 }
 
-func (c *cluster) Subscan(ctx context.Context, target Target, revision uint64, req Request) (Payload, error) {
-	p := target.PartitionID
+// handle je ono što radi primarna: Replica.Handle pa omotač kao peer.
+func (c *cluster) handle(ctx context.Context, req protocol.Request) protocol.Response {
+	p := req.PartitionID
 	c.mu.Lock()
 	c.sent[p] = append(c.sent[p], req)
-	c.targets[p] = append(c.targets[p], target)
 	attempt := len(c.sent[p])
 	c.mu.Unlock()
-	if err := c.err[p]; err != nil {
-		return Payload{}, err
+	if req.MessageType != protocol.PartitionScan || req.ProtocolVersion != protocol.Version || req.SourceNodeID != localNode {
+		c.t.Errorf("partition %d: malformed request %+v", p, req)
 	}
-	if err := c.errOnce[p]; err != nil && attempt == 1 {
-		return Payload{}, err
+	code := c.reply[p]
+	if once := c.replyOnce[p]; once != "" && attempt == 1 {
+		code = once
 	}
-	rep := Replica{PartitionID: p, Source: c.sources[p], Barrier: c.barriers[p], PartitionOf: specPartitionOf}
-	res, err := rep.Subscan(ctx, req)
-	if err != nil {
-		return Payload{}, err
+	var res protocol.Response
+	if code != "" {
+		res = protocol.Response{Code: code, PartitionID: p, Epoch: req.Epoch, MetadataRevision: req.MetadataRevision}
+	} else {
+		rep := Replica{PartitionID: p, Source: c.sources[p], Barrier: c.barriers[p], PartitionOf: specPartitionOf}
+		res = rep.Handle(ctx, req)
 	}
-	payload := res.Encode()
+	res, _ = peerFill(req, res)
 	if f := c.tamper[p]; f != nil {
-		f(&payload)
+		f(&res)
 	}
-	return payload, nil
+	return res
+}
+
+func (c *cluster) primary(ctx context.Context, req protocol.Request) protocol.Response {
+	if req.RouteHop != 0 || req.TargetNodeID != localNode {
+		c.t.Errorf("local call with routeHop %d to %s", req.RouteHop, req.TargetNodeID)
+	}
+	c.mu.Lock()
+	c.local++
+	c.mu.Unlock()
+	return c.handle(ctx, req)
+}
+
+func (c *cluster) forward(ctx context.Context, req protocol.Request) (protocol.Response, error) {
+	if req.RouteHop != 1 || req.TargetNodeID == localNode || !protocol.ValidStorageNodeID(req.TargetNodeID) {
+		c.t.Errorf("forwarded call with routeHop %d to %s", req.RouteHop, req.TargetNodeID)
+	}
+	c.mu.Lock()
+	c.forwarded++
+	c.mu.Unlock()
+	if err := c.err[req.PartitionID]; err != nil {
+		c.mu.Lock()
+		c.sent[req.PartitionID] = append(c.sent[req.PartitionID], req)
+		c.mu.Unlock()
+		return protocol.Response{}, err
+	}
+	return c.handle(ctx, req), nil
 }
 
 func (c *cluster) coordinator() *Coordinator {
-	return &Coordinator{Views: c.views, Transport: c, PartitionOf: specPartitionOf, Counters: c.counters}
+	return &Coordinator{NodeID: localNode, Views: c.views, Primary: c.primary, Forward: c.forward, PartitionOf: specPartitionOf, Counters: c.counters}
+}
+
+func (c *cluster) scan(ctx context.Context, start, end string, limit int) (*ScanResult, error) {
+	return c.coordinator().Scan(failpoint.WithRequestID(ctx, "req-1"), []byte(start), []byte(end), limit)
 }
 
 // model je nezavisni oracle: sortirani živi ključevi u [start,end), prvih
@@ -169,20 +228,6 @@ func (c *cluster) model(start, end string, limit int) []Item {
 	return out
 }
 
-// resign ponovo izračunava sintaksno ispravan digest nad izmenjenim
-// sadržajem, da odbijanje dođe od ciljane provere (SCN-005).
-func resign(p *Payload) {
-	res, err := decodeUnchecked(*p)
-	if err != nil {
-		panic(err)
-	}
-	d, err := SubscanDigest(res)
-	if err != nil {
-		panic(err)
-	}
-	p.ResultDigest = d.String()
-}
-
 func sameItems(a, b []Item) bool {
 	if len(a) != len(b) {
 		return false
@@ -199,7 +244,8 @@ func TestScanMergesAllPartitions(t *testing.T) {
 	c := newCluster(t, 4)
 	for _, limit := range []int{1, 7, 30, 1000} {
 		c.counters = &fakeCounters{}
-		res, err := c.coordinator().Scan(context.Background(), []byte("k"), []byte("l"), limit)
+		c.local, c.forwarded = 0, 0
+		res, err := c.scan(context.Background(), "k", "l", limit)
 		if err != nil {
 			t.Fatalf("limit %d: %v", limit, err)
 		}
@@ -217,19 +263,49 @@ func TestScanMergesAllPartitions(t *testing.T) {
 		if got := c.counters.snapshot(); got != [5]int64{1, 16, 16, 1, 0} {
 			t.Fatalf("limit %d: counters %v", limit, got)
 		}
+		// Isti kod za lokalnu i udaljenu primarnu: 4 lokalna, 12 prosleđena.
+		if c.local != 4 || c.forwarded != 12 {
+			t.Fatalf("local %d forwarded %d", c.local, c.forwarded)
+		}
+	}
+	// Svaki zahtev nosi requestId iz ctx-a, identitet iz pogleda i ceo limit.
+	for p := uint32(0); p < PartitionCount; p++ {
+		r := c.sent[p][len(c.sent[p])-1]
+		if r.RequestID != "req-1" || r.Epoch != 1 || r.MetadataRevision != 1 || r.Limit != 1000 || r.Start != "k" || r.End != "l" ||
+			r.TargetNodeID != c.view.auth[p].PrimaryNodeID {
+			t.Fatalf("partition %d request %+v", p, r)
+		}
+	}
+}
+
+// ScanPublic daje oblik javnog handlera: stavke i epohe pri uspehu, kod i
+// neuspele particije pri neuspehu, INVALID_REQUEST bez rada.
+func TestScanPublic(t *testing.T) {
+	c := newCluster(t, 2)
+	items, epochs, failed, code := c.coordinator().ScanPublic(context.Background(), "k", "l", 10)
+	if code != "" || failed != nil || !sameItems(items, c.model("k", "l", 10)) || epochs != [PartitionCount]uint64{1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1} {
+		t.Fatalf("success: code %q failed %v epochs %v", code, failed, epochs)
+	}
+	c.err[3] = errors.New("down")
+	items, _, failed, code = c.coordinator().ScanPublic(context.Background(), "k", "l", 10)
+	if code != protocol.CodePartitionUnavailable || fmt.Sprint(failed) != "[3]" || items != nil {
+		t.Fatalf("failure: code %q failed %v items %v", code, failed, items)
+	}
+	before := c.counters.snapshot()
+	if _, _, _, code = c.coordinator().ScanPublic(context.Background(), "l", "k", 10); code != protocol.CodeInvalidRequest || c.counters.snapshot() != before {
+		t.Fatalf("invalid: code %q", code)
 	}
 }
 
 // Svaka particija dobija ceo javni limit, nikad deo (CP2 §24.1).
 func TestScanSendsWholeLimitToEveryPartition(t *testing.T) {
 	c := newCluster(t, 3)
-	if _, err := c.coordinator().Scan(context.Background(), []byte("k"), []byte("l"), 5); err != nil {
+	if _, err := c.scan(context.Background(), "k", "l", 5); err != nil {
 		t.Fatal(err)
 	}
 	for p := uint32(0); p < PartitionCount; p++ {
 		reqs := c.sent[p]
-		if len(reqs) != 1 || reqs[0].Limit != 5 || string(reqs[0].Start) != "k" || string(reqs[0].End) != "l" ||
-			reqs[0].Epoch != 1 || reqs[0].MetadataRevision != 1 {
+		if len(reqs) != 1 || reqs[0].Limit != 5 || reqs[0].Start != "k" || reqs[0].End != "l" || reqs[0].Epoch != 1 || reqs[0].MetadataRevision != 1 {
 			t.Fatalf("partition %d got %+v", p, reqs)
 		}
 	}
@@ -242,7 +318,6 @@ func TestScanSendsWholeLimitToEveryPartition(t *testing.T) {
 	for p := range c.sources {
 		c.sources[p].kv = map[string][]byte{}
 	}
-	// k0000 i k0004 su iste particije? Ne nužno; uzmi prve dve iz jedne.
 	var owner uint32
 	var picked []string
 	for i := 0; len(picked) < 2; i++ {
@@ -259,7 +334,6 @@ func TestScanSendsWholeLimitToEveryPartition(t *testing.T) {
 		c.kv[k] = []byte("x")
 		c.sources[owner].kv[k] = []byte("x")
 	}
-	// I jedan kasniji ključ u drugoj particiji.
 	for i := 100; ; i++ {
 		key := fmt.Sprintf("k%04d", i)
 		if p := specPartitionOf([]byte(key)); p != owner {
@@ -268,7 +342,7 @@ func TestScanSendsWholeLimitToEveryPartition(t *testing.T) {
 			break
 		}
 	}
-	res, err := c.coordinator().Scan(context.Background(), []byte("k"), []byte("l"), 2)
+	res, err := c.scan(context.Background(), "k", "l", 2)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -280,10 +354,9 @@ func TestScanSendsWholeLimitToEveryPartition(t *testing.T) {
 func TestScanInvalidRequest(t *testing.T) {
 	c := newCluster(t, 1)
 	for name, args := range map[string][3]any{
-		"bad start": {[]byte("k k"), []byte("l"), 1}, "equal": {[]byte("k"), []byte("k"), 1},
-		"reversed": {[]byte("l"), []byte("k"), 1}, "limit 0": {[]byte("k"), []byte("l"), 0}, "limit 1001": {[]byte("k"), []byte("l"), 1001},
+		"bad start": {"k k", "l", 1}, "equal": {"k", "k", 1}, "reversed": {"l", "k", 1}, "limit 0": {"k", "l", 0}, "limit 1001": {"k", "l", 1001},
 	} {
-		_, err := c.coordinator().Scan(context.Background(), args[0].([]byte), args[1].([]byte), args[2].(int))
+		_, err := c.scan(context.Background(), args[0].(string), args[1].(string), args[2].(int))
 		if !errors.Is(err, ErrInvalidRequest) {
 			t.Errorf("%s: err = %v", name, err)
 		}
@@ -296,19 +369,27 @@ func TestScanInvalidRequest(t *testing.T) {
 func TestScanMetadataUnavailable(t *testing.T) {
 	c := newCluster(t, 1)
 	c.views.err = errors.New("meta down")
-	_, err := c.coordinator().Scan(context.Background(), []byte("k"), []byte("l"), 10)
+	_, err := c.scan(context.Background(), "k", "l", 10)
 	var se *ScanError
-	if !errors.As(err, &se) || se.Code != CodeMetadataUnavailable {
+	if !errors.As(err, &se) || se.Code != protocol.CodeMetadataUnavailable {
 		t.Fatalf("err = %v", err)
 	}
 	if got := c.counters.snapshot(); got != [5]int64{} {
 		t.Fatalf("counters %v, want none (started only after the map)", got)
 	}
+	// Pogled bez važeće nadležnosti za jednu particiju: ne računa se iz
+	// formule, ta particija pada kao METADATA_UNAVAILABLE (CP2 §10).
+	c = newCluster(t, 1)
+	c.view.auth[6].ReplicaIDs = c.view.auth[6].ReplicaIDs[:2]
+	scanFails(t, c, protocol.CodeMetadataUnavailable, 6)
+	if len(c.sent[6]) != 0 {
+		t.Fatal("request sent without a valid authority")
+	}
 }
 
 func scanFails(t *testing.T, c *cluster, wantCode string, wantPartitions ...uint32) *ScanError {
 	t.Helper()
-	res, err := c.coordinator().Scan(context.Background(), []byte("k"), []byte("l"), 50)
+	res, err := c.scan(context.Background(), "k", "l", 50)
 	var se *ScanError
 	if !errors.As(err, &se) {
 		t.Fatalf("err = %v, want *ScanError", err)
@@ -330,60 +411,83 @@ func scanFails(t *testing.T, c *cluster, wantCode string, wantPartitions ...uint
 
 func TestScanFailsOnMissingPartition(t *testing.T) {
 	c := newCluster(t, 3)
-	c.err[5] = errors.New("connection refused")
-	scanFails(t, c, CodePartitionUnavailable, 5)
+	c.err[6] = errors.New("connection refused")
+	scanFails(t, c, protocol.CodePartitionUnavailable, 6)
 	if got := c.counters.snapshot(); got[1] != 16 || got[2] != 15 {
 		t.Fatalf("sent %d received %d", got[1], got[2])
 	}
 
 	c = newCluster(t, 3)
-	c.err[5] = context.DeadlineExceeded
-	scanFails(t, c, CodeDeadlineExceeded, 5)
+	c.err[6] = context.DeadlineExceeded
+	scanFails(t, c, protocol.CodeDeadlineExceeded, 6)
+
+	// Omotač koji transport odbije nikad ne stigne do kapije; ista kategorija.
+	c = newCluster(t, 3)
+	c.err[6] = transport.ErrInvalidResponse
+	scanFails(t, c, protocol.CodeInvalidProtocolMessage, 6)
 
 	c = newCluster(t, 3)
-	c.err[5] = &RemoteError{Code: "PARTITION_NOT_APPLIED", Reason: "barrier"}
-	c.err[9] = &RemoteError{Code: "PARTITION_NOT_READY", Reason: "recovering"}
-	se := scanFails(t, c, "PARTITION_NOT_APPLIED", 5, 9)
-	if !strings.Contains(se.Reason, "barrier") {
-		t.Fatalf("reason %q", se.Reason)
+	c.err[6] = transport.ErrRequestDropped
+	scanFails(t, c, protocol.CodePartitionUnavailable, 6)
+
+	// Kodovi iz omotača primarne prolaze neizmenjeni; prvi po particiji je
+	// kod celog skeniranja; i lokalna (5) i udaljena (9) particija.
+	c = newCluster(t, 3)
+	c.reply[5] = protocol.CodePartitionNotApplied
+	c.reply[9] = protocol.CodePartitionNotReady
+	se := scanFails(t, c, protocol.CodePartitionNotApplied, 5, 9)
+	if !strings.Contains(se.Reason, "storage-1") || c.counters.snapshot()[2] != 16 {
+		t.Fatalf("reason %q received %d", se.Reason, c.counters.snapshot()[2])
 	}
+
+	// Kod uspeha koji nije OK (npr. COMMITTED) je nevažeći za scan.
+	c = newCluster(t, 3)
+	c.reply[9] = protocol.CodeCommitted
+	scanFails(t, c, protocol.CodeInternalError, 9)
 }
 
 func TestScanRejectsInvalidSubresults(t *testing.T) {
 	cases := map[string]struct {
-		tamper func(p *Payload)
+		tamper func(r *protocol.Response)
 		code   string
 	}{
-		"incomplete":       {func(p *Payload) { p.Complete = false }, CodeInvalidProtocolMessage},
-		"count":            {func(p *Payload) { p.Count++ }, CodeInvalidProtocolMessage},
-		"bad base64":       {func(p *Payload) { p.Items[0].Value = "%%%" }, CodeInvalidProtocolMessage},
-		"bad digest":       {func(p *Payload) { p.ResultDigest = strings.Repeat("a", 64) }, CodeInvalidProtocolMessage},
-		"stale digest":     {func(p *Payload) { p.Items[0].Value = "QQ==" }, CodeInvalidProtocolMessage},
-		"wrong partition":  {func(p *Payload) { p.PartitionID = (p.PartitionID + 1) % 16; resign(p) }, CodeInvalidProtocolMessage},
-		"wrong epoch":      {func(p *Payload) { p.Epoch = 2; resign(p) }, CodeInvalidProtocolMessage},
-		"wrong revision":   {func(p *Payload) { p.MetadataRevision = 2; resign(p) }, CodeInvalidProtocolMessage},
-		"wrong bounds":     {func(p *Payload) { p.End = "m"; resign(p) }, CodeInvalidProtocolMessage},
-		"wrong limit":      {func(p *Payload) { p.Limit = 49; resign(p) }, CodeInvalidProtocolMessage},
-		"unsorted":         {func(p *Payload) { p.Items[0], p.Items[1] = p.Items[1], p.Items[0]; resign(p) }, CodeInvalidProtocolMessage},
-		"local duplicate":  {func(p *Payload) { p.Items[1] = p.Items[0]; resign(p) }, CodeInvalidProtocolMessage},
-		"out of range":     {func(p *Payload) { p.Items[0].Key = "a"; resign(p) }, CodeInvalidProtocolMessage},
-		"foreign key hash": {func(p *Payload) { p.Items[0].Key = "zzz-foreign"; p.Items = p.Items[:1]; p.Count = 1; resign(p) }, CodePartitionDataMismatch},
+		"no content":       {func(r *protocol.Response) { r.ScanResult = nil }, protocol.CodeInvalidProtocolMessage},
+		"incomplete":       {func(r *protocol.Response) { r.Complete = false }, protocol.CodeInvalidProtocolMessage},
+		"count":            {func(r *protocol.Response) { r.Count++ }, protocol.CodeInvalidProtocolMessage},
+		"nil value":        {func(r *protocol.Response) { r.Items[0].Value = nil; resign(r) }, protocol.CodeInvalidProtocolMessage},
+		"bad digest":       {func(r *protocol.Response) { r.ResultDigest = strings.Repeat("a", 64) }, protocol.CodeInvalidProtocolMessage},
+		"stale digest":     {func(r *protocol.Response) { r.Items[0].Value = protocol.Value("A") }, protocol.CodeInvalidProtocolMessage},
+		"wrong partition":  {func(r *protocol.Response) { r.PartitionID = (r.PartitionID + 1) % 16; resign(r) }, protocol.CodeInvalidProtocolMessage},
+		"wrong epoch":      {func(r *protocol.Response) { r.Epoch = 2; resign(r) }, protocol.CodeInvalidProtocolMessage},
+		"wrong revision":   {func(r *protocol.Response) { r.MetadataRevision = 2; resign(r) }, protocol.CodeInvalidProtocolMessage},
+		"wrong bounds":     {func(r *protocol.Response) { r.End = "m"; resign(r) }, protocol.CodeInvalidProtocolMessage},
+		"wrong limit":      {func(r *protocol.Response) { r.Limit = 49; resign(r) }, protocol.CodeInvalidProtocolMessage},
+		"unsorted":         {func(r *protocol.Response) { r.Items[0], r.Items[1] = r.Items[1], r.Items[0]; resign(r) }, protocol.CodeInvalidProtocolMessage},
+		"local duplicate":  {func(r *protocol.Response) { r.Items[1] = r.Items[0]; resign(r) }, protocol.CodeInvalidProtocolMessage},
+		"out of range":     {func(r *protocol.Response) { r.Items[0].Key = "a"; resign(r) }, protocol.CodeInvalidProtocolMessage},
+		"foreign key hash": {nil, protocol.CodePartitionDataMismatch},
 	}
 	for name, tc := range cases {
-		c := newCluster(t, 3)
-		// Ključ sa tuđim hešom mora biti u granicama i posle ostalih; obezbedi.
-		if name == "foreign key hash" {
-			var foreign string
-			for i := 0; ; i++ {
-				foreign = fmt.Sprintf("kz%04d", i)
-				if specPartitionOf([]byte(foreign)) != 3 {
-					break
+		for _, p := range []uint32{3, 5} { // 3 je udaljena, 5 lokalna primarna
+			c := newCluster(t, 3)
+			tamper := tc.tamper
+			if name == "foreign key hash" {
+				var foreign string
+				for i := 0; ; i++ {
+					foreign = fmt.Sprintf("kz%04d", i)
+					if specPartitionOf([]byte(foreign)) != p {
+						break
+					}
+				}
+				tamper = func(r *protocol.Response) {
+					r.Items = []protocol.ScanItem{{Key: foreign, Value: protocol.Value{}}}
+					r.Count = 1
+					resign(r)
 				}
 			}
-			tc.tamper = func(p *Payload) { p.Items = []PayloadItem{{Key: foreign, Value: ""}}; p.Count = 1; resign(p) }
+			c.tamper[p] = tamper
+			t.Run(fmt.Sprintf("%s/p%d", name, p), func(t *testing.T) { scanFails(t, c, tc.code, p) })
 		}
-		c.tamper[3] = tc.tamper
-		t.Run(name, func(t *testing.T) { scanFails(t, c, tc.code, 3) })
 	}
 }
 
@@ -405,12 +509,10 @@ func TestMergeDuplicateKey(t *testing.T) {
 	if !errors.As(err, &dup) || string(dup.key) != "c" || fmt.Sprint(dup.partitions) != "[0 1]" {
 		t.Fatalf("err = %v", err)
 	}
-	// Duplikat iza limita se ne pregleda: prvih 2 su a, b.
 	items, err := merge(results, 2)
 	if err != nil || len(items) != 2 || string(items[0].Key) != "a" || string(items[1].Key) != "b" {
 		t.Fatalf("items %v err %v", items, err)
 	}
-	// Bez duplikata: globalni redosled po bajtovima, vrednost prati particiju.
 	items, err = merge([]*Result{mk(0, "a", "c"), mk(1, "b", "d"), mk(2, "~")}, 10)
 	if err != nil || len(items) != 5 || string(items[2].Key) != "c" || items[2].Value[0] != 0 || string(items[4].Key) != "~" {
 		t.Fatalf("items %v err %v", items, err)
@@ -427,13 +529,13 @@ func TestScanForgedKeyInSecondPartition(t *testing.T) {
 			stolen = k
 		}
 	}
-	c.tamper[11] = func(p *Payload) {
-		p.Items = append(p.Items, PayloadItem{Key: stolen, Value: "QQ=="})
-		sort.Slice(p.Items, func(i, j int) bool { return p.Items[i].Key < p.Items[j].Key })
-		p.Count = len(p.Items)
-		resign(p)
+	c.tamper[11] = func(r *protocol.Response) {
+		r.Items = append(r.Items, protocol.ScanItem{Key: stolen, Value: protocol.Value("A")})
+		sort.Slice(r.Items, func(i, j int) bool { return r.Items[i].Key < r.Items[j].Key })
+		r.Count = len(r.Items)
+		resign(r)
 	}
-	se := scanFails(t, c, CodePartitionDataMismatch, 11)
+	se := scanFails(t, c, protocol.CodePartitionDataMismatch, 11)
 	if !strings.Contains(se.Reason, stolen) {
 		t.Fatalf("reason %q", se.Reason)
 	}
@@ -444,13 +546,11 @@ func TestScanForgedKeyInSecondPartition(t *testing.T) {
 // 7, §25.3).
 func TestScanRefreshesMapOnce(t *testing.T) {
 	c := newCluster(t, 2)
-	fresh := newView(2, 1)
-	fresh.targets[4].PrimaryNodeID = "storage-9"
-	fresh.targets[4].Epoch = 1
+	fresh := newView(2, 1).primary(4, "storage-3")
 	c.views.refreshed = fresh
-	c.errOnce[4] = &RemoteError{Code: CodeNotPrimary, Reason: "moved"}
-	c.errOnce[12] = &RemoteError{Code: CodeStaleEpoch, Reason: "stale"}
-	res, err := c.coordinator().Scan(context.Background(), []byte("k"), []byte("l"), 50)
+	c.replyOnce[4] = protocol.CodeNotPrimary
+	c.replyOnce[12] = protocol.CodeStaleEpoch
+	res, err := c.scan(context.Background(), "k", "l", 50)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -460,19 +560,27 @@ func TestScanRefreshesMapOnce(t *testing.T) {
 	if n := c.views.refreshes.Load(); n != 1 {
 		t.Fatalf("refreshes %d, want exactly 1 for two partitions", n)
 	}
-	if len(c.sent[4]) != 2 || c.targets[4][1].PrimaryNodeID != "storage-9" || c.sent[4][1].MetadataRevision != 2 {
-		t.Fatalf("retry of 4: %+v %+v", c.sent[4], c.targets[4])
+	if len(c.sent[4]) != 2 || c.sent[4][1].TargetNodeID != "storage-3" || c.sent[4][1].MetadataRevision != 2 || c.sent[4][0].MetadataRevision != 1 {
+		t.Fatalf("retry of 4: %+v", c.sent[4])
 	}
-	if got := c.counters.snapshot(); got != [5]int64{1, 18, 16, 1, 0} {
+	if got := c.counters.snapshot(); got != [5]int64{1, 18, 18, 1, 0} {
 		t.Fatalf("counters %v", got)
+	}
+
+	// Primarna se preseli na ovaj čvor: ponovljeni pokušaj ide lokalnim putem.
+	c = newCluster(t, 2)
+	c.views.refreshed = newView(2, 1).primary(4, localNode)
+	c.replyOnce[4] = protocol.CodeMetadataRevisionMismatch
+	if _, err := c.scan(context.Background(), "k", "l", 50); err != nil || len(c.sent[4]) != 2 || c.sent[4][1].RouteHop != 0 || c.local != 5 {
+		t.Fatalf("retry to local primary: err %v sent %+v local %d", err, c.sent[4], c.local)
 	}
 
 	// Drugo neslaganje posle osvežavanja: neuspeh sa tim kodom, bez trećeg
 	// pokušaja.
 	c = newCluster(t, 2)
 	c.views.refreshed = newView(2, 1)
-	c.err[4] = &RemoteError{Code: CodeNotPrimary, Reason: "still moved"}
-	scanFails(t, c, CodeNotPrimary, 4)
+	c.reply[4] = protocol.CodeNotPrimary
+	scanFails(t, c, protocol.CodeNotPrimary, 4)
 	if len(c.sent[4]) != 2 || c.views.refreshes.Load() != 1 {
 		t.Fatalf("attempts %d refreshes %d", len(c.sent[4]), c.views.refreshes.Load())
 	}
@@ -480,13 +588,13 @@ func TestScanRefreshesMapOnce(t *testing.T) {
 	// Osvežavanje ne uspe: METADATA_UNAVAILABLE za tu particiju.
 	c = newCluster(t, 2)
 	c.views.refErr = errors.New("meta down")
-	c.errOnce[4] = &RemoteError{Code: CodeMetadataRevisionMismatch, Reason: "rev"}
-	scanFails(t, c, CodeMetadataUnavailable, 4)
+	c.replyOnce[4] = protocol.CodeMetadataRevisionMismatch
+	scanFails(t, c, protocol.CodeMetadataUnavailable, 4)
 
 	// Kod koji nije nadležnost se ne ponavlja.
 	c = newCluster(t, 2)
-	c.errOnce[4] = &RemoteError{Code: "PARTITION_NOT_APPLIED", Reason: "x"}
-	scanFails(t, c, "PARTITION_NOT_APPLIED", 4)
+	c.replyOnce[4] = protocol.CodePartitionNotApplied
+	scanFails(t, c, protocol.CodePartitionNotApplied, 4)
 	if len(c.sent[4]) != 1 || c.views.refreshes.Load() != 0 {
 		t.Fatalf("attempts %d refreshes %d", len(c.sent[4]), c.views.refreshes.Load())
 	}
@@ -502,21 +610,23 @@ func TestScanFailpointBeforeMerge(t *testing.T) {
 		if name != FailpointBeforeMerge {
 			t.Errorf("hook %q", name)
 		}
+		if id, ok := failpoint.RequestID(ctx); !ok || id != "req-1" {
+			t.Errorf("hook ctx without the request id")
+		}
 		hits.Add(1)
-		return errors.New("injected")
+		return &failpoint.InjectedError{Failpoint: name, Token: "t", ErrorCode: protocol.CodeInternalError}
 	}
 	defer func() { hitFailpoint = orig }()
 
 	c := newCluster(t, 2)
-	scanFails(t, c, CodeInternalError)
+	scanFails(t, c, protocol.CodeInternalError)
 	if hits.Load() != 1 {
 		t.Fatalf("hook hit %d times", hits.Load())
 	}
-	// Sa jednom neuspelom particijom hook se ne dostiže.
 	hits.Store(0)
 	c = newCluster(t, 2)
 	c.err[2] = errors.New("down")
-	scanFails(t, c, CodePartitionUnavailable, 2)
+	scanFails(t, c, protocol.CodePartitionUnavailable, 2)
 	if hits.Load() != 0 {
 		t.Fatal("hook reached without 16 valid results")
 	}
@@ -526,9 +636,12 @@ func TestScanContextDeadline(t *testing.T) {
 	c := newCluster(t, 2)
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	_, err := c.coordinator().Scan(ctx, []byte("k"), []byte("l"), 50)
+	_, err := c.scan(ctx, "k", "l", 50)
 	var se *ScanError
-	if !errors.As(err, &se) || se.Code != CodeDeadlineExceeded || len(se.Partitions) != 16 {
+	if !errors.As(err, &se) || se.Code != protocol.CodeDeadlineExceeded || len(se.Partitions) != 16 {
 		t.Fatalf("err = %v", err)
+	}
+	if got := c.counters.snapshot(); got[1] != 0 {
+		t.Fatalf("sent %d although the deadline had passed", got[1])
 	}
 }
