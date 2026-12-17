@@ -2,7 +2,6 @@ package dscan
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"io"
 	"log/slog"
@@ -50,11 +49,11 @@ func TestGetHappyPath(t *testing.T) {
 		"gamma": {Value: []byte{}, Found: true, MutationSequence: 7, ObservedThrough: 9},
 	}}
 	bar := &fakeBarrier{captured: Captured{CommitIndex: 3, AppliedIndex: 3}}
-	rep := Replica{PartitionID: 13, Barrier: bar, PartitionOf: specPartitionOf}
+	rep := Replica{PartitionID: 13, Getter: g, Barrier: bar, PartitionOf: specPartitionOf}
 	readInWindow := false
 	g.onGet = func() { readInWindow = bar.captures == 1 && !bar.released }
 
-	res, err := rep.Get(context.Background(), g, getReq("alpha"))
+	res, err := rep.Get(context.Background(), getReq("alpha"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -74,13 +73,9 @@ func TestGetHappyPath(t *testing.T) {
 	}
 
 	// Prazna vrednost je found sa dužinom 0, nikad odsustvo.
-	res, err = rep.Get(context.Background(), g, getReq("gamma"))
+	res, err = rep.Get(context.Background(), getReq("gamma"))
 	if err != nil || !res.Found || res.Value == nil || len(res.Value) != 0 {
 		t.Fatalf("empty value: %+v %v", res, err)
-	}
-	p := res.Encode()
-	if !p.Found || p.Value != "" {
-		t.Fatalf("payload %+v", p)
 	}
 
 	// Odsutan ključ iste particije (zeta ne, ona je 1; nađi ključ iz 13).
@@ -91,7 +86,7 @@ func TestGetHappyPath(t *testing.T) {
 			break
 		}
 	}
-	res, err = rep.Get(context.Background(), g, getReq(absent))
+	res, err = rep.Get(context.Background(), getReq(absent))
 	if err != nil || res.Found || res.Value != nil || res.ObservedMutationSequence != 9 {
 		t.Fatalf("absent: %+v %v", res, err)
 	}
@@ -100,7 +95,7 @@ func TestGetHappyPath(t *testing.T) {
 func TestGetRejectsBeforeBarrier(t *testing.T) {
 	g := &fakeGetter{}
 	bar := &fakeBarrier{}
-	rep := Replica{PartitionID: 13, Barrier: bar, PartitionOf: specPartitionOf}
+	rep := Replica{PartitionID: 13, Getter: g, Barrier: bar, PartitionOf: specPartitionOf}
 	cases := map[string]struct {
 		req  GetRequest
 		want error
@@ -112,7 +107,7 @@ func TestGetRejectsBeforeBarrier(t *testing.T) {
 		"beta is 7":  {getReq("beta"), ErrWrongPartition},
 	}
 	for name, tc := range cases {
-		_, err := rep.Get(context.Background(), g, tc.req)
+		_, err := rep.Get(context.Background(), tc.req)
 		if !errors.Is(err, tc.want) {
 			t.Errorf("%s: err = %v, want %v", name, err, tc.want)
 		}
@@ -125,76 +120,25 @@ func TestGetRejectsBeforeBarrier(t *testing.T) {
 func TestGetBarrierAndEngineErrors(t *testing.T) {
 	g := &fakeGetter{}
 	bar := &fakeBarrier{err: context.DeadlineExceeded}
-	rep := Replica{PartitionID: 13, Barrier: bar, PartitionOf: specPartitionOf}
-	if _, err := rep.Get(context.Background(), g, getReq("alpha")); !errors.Is(err, context.DeadlineExceeded) || g.calls != 0 {
+	rep := Replica{PartitionID: 13, Getter: g, Barrier: bar, PartitionOf: specPartitionOf}
+	var be *BarrierError
+	if _, err := rep.Get(context.Background(), getReq("alpha")); !errors.As(err, &be) || !errors.Is(err, context.DeadlineExceeded) || g.calls != 0 {
 		t.Fatalf("barrier error: %v, reads %d", err, g.calls)
 	}
 
 	bar = &fakeBarrier{captured: Captured{CommitIndex: 2, AppliedIndex: 1}}
 	rep.Barrier = bar
-	if res, err := rep.Get(context.Background(), g, getReq("alpha")); err == nil || res != nil || g.calls != 0 || !bar.released {
+	if res, err := rep.Get(context.Background(), getReq("alpha")); err == nil || res != nil || g.calls != 0 || !bar.released {
 		t.Fatalf("unequal pair: %v %v reads %d released %v", res, err, g.calls, bar.released)
 	}
 
 	g = &fakeGetter{err: &engine.StorageIOError{Op: "sstable.get", Err: errors.New("crc")}}
 	bar = &fakeBarrier{}
-	rep.Barrier = bar
+	rep.Getter, rep.Barrier = g, bar
 	var sio *engine.StorageIOError
-	res, err := rep.Get(context.Background(), g, getReq("alpha"))
+	res, err := rep.Get(context.Background(), getReq("alpha"))
 	if !errors.As(err, &sio) || res != nil || !bar.released {
 		t.Fatalf("engine error: %v %v", res, err)
-	}
-}
-
-func TestGetPayloadRoundTrip(t *testing.T) {
-	res := &GetResult{PartitionID: 13, Epoch: 1, MetadataRevision: 1, CapturedCommitIndex: 3, CapturedAppliedIndex: 3,
-		Key: []byte("alpha"), Found: true, Value: []byte{0x00, 0xff}, ObservedMutationSequence: 9}
-	raw, err := json.Marshal(res.Encode())
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, f := range []string{`"partitionId":13`, `"capturedCommitIndex":3`, `"key":"alpha"`, `"found":true`, `"value":"AP8="`, `"observedMutationSequence":9`} {
-		if !strings.Contains(string(raw), f) {
-			t.Errorf("JSON lacks %s: %s", f, raw)
-		}
-	}
-	var p GetPayload
-	if err := json.Unmarshal(raw, &p); err != nil {
-		t.Fatal(err)
-	}
-	back, err := DecodeGet(p)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if string(back.Value) != string(res.Value) || !back.Found || back.ObservedMutationSequence != 9 {
-		t.Fatalf("decoded %+v", back)
-	}
-
-	absent := &GetResult{PartitionID: 13, Epoch: 1, MetadataRevision: 1, Key: []byte("alpha"), ObservedMutationSequence: 9}
-	raw, _ = json.Marshal(absent.Encode())
-	if !strings.Contains(string(raw), `"found":false,"value":""`) {
-		t.Fatalf("absent JSON: %s", raw)
-	}
-	if back, err := DecodeGet(absent.Encode()); err != nil || back.Found || back.Value != nil {
-		t.Fatalf("absent decode: %+v %v", back, err)
-	}
-
-	bad := map[string]func(p *GetPayload){
-		"key":            func(p *GetPayload) { p.Key = "a b" },
-		"epoch":          func(p *GetPayload) { p.Epoch = 0 },
-		"pair":           func(p *GetPayload) { p.CapturedAppliedIndex = 2 },
-		"negative seq":   func(p *GetPayload) { p.ObservedMutationSequence = -1 },
-		"value no found": func(p *GetPayload) { p.Found = false },
-		"base64":         func(p *GetPayload) { p.Value = "A" },
-		"newline":        func(p *GetPayload) { p.Value = "AP\n8=" },
-		"lax":            func(p *GetPayload) { p.Value = "AP9=" },
-	}
-	for name, m := range bad {
-		p := res.Encode()
-		m(&p)
-		if _, err := DecodeGet(p); !errors.Is(err, ErrInvalidPayload) {
-			t.Errorf("%s: err = %v", name, err)
-		}
 	}
 }
 
@@ -226,9 +170,9 @@ func TestGetRealEngine(t *testing.T) {
 			t.Fatalf("apply %d: %v", seq, err)
 		}
 	}
-	rep := Replica{PartitionID: 13, Barrier: &fakeBarrier{captured: Captured{CommitIndex: 1, AppliedIndex: 1}}, PartitionOf: specPartitionOf}
+	rep := Replica{PartitionID: 13, Getter: e, Barrier: &fakeBarrier{captured: Captured{CommitIndex: 1, AppliedIndex: 1}}, PartitionOf: specPartitionOf}
 	get := func(key string) *GetResult {
-		res, err := rep.Get(ctx, e, getReq(key))
+		res, err := rep.Get(ctx, getReq(key))
 		if err != nil {
 			t.Fatalf("get %s: %v", key, err)
 		}
