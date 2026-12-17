@@ -533,7 +533,8 @@ func (e *Engine) computeNextSequence(ctx context.Context, rs *recoveryState) err
 	}
 	rs.nextSequence, rs.lastDurableSequence = highest+1, highest
 	if e.cfg.Replica {
-		rs.applied = recoverApplied(rs.class.manifest.FlushedThroughSequence, rs.lastWALIdentity, rs.lastWALSequence)
+		tableLast, tableLastSequence := lastTableIdentity(rs.tables)
+		rs.applied = recoverApplied(rs.class.manifest.FlushedThroughSequence, rs.lastWALIdentity, rs.lastWALSequence, tableLast, tableLastSequence)
 	}
 	return failpoint.Hit(ctx, walReplayFailpoint)
 }

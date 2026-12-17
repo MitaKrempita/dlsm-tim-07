@@ -328,17 +328,18 @@ func TestReconcileMismatch(t *testing.T) {
 	}
 }
 
-// TestReconcileIdentityUnknown: posle flush-a i restarta mehanizam ne zna
-// svoju poslednju operaciju; COMMIT bez APPLIED se tada ne dovršava
-// (CP2 §13.1), a bez takvog COMMIT-a particija je spremna.
-func TestReconcileIdentityUnknown(t *testing.T) {
+// TestReconcileAfterFlush: posle flush-a i restarta mehanizam i dalje zna
+// svoju poslednju operaciju, jer je SSTable mehanizma replike nosi (oblast
+// E); bez posla particija je spremna, a COMMIT bez APPLIED se dovršava iz
+// dnevnika kao i inače.
+func TestReconcileAfterFlush(t *testing.T) {
 	r := newReplica(t)
 	r.full(put(t, 1, "alpha", "A"))
 	if _, err := r.eng.Maintenance().Flush(testCtx(t)); err != nil {
 		t.Fatal(err)
 	}
 	scan := r.restart()
-	if out, err := Reconcile(testCtx(t), scan, r.writer, r.eng); err != nil || !out.Ready {
+	if out, err := Reconcile(testCtx(t), scan, r.writer, r.eng); err != nil || !out.Ready || out.OperationsApplied != 0 {
 		t.Fatalf("nothing pending: %+v, %v", out, err)
 	}
 
@@ -346,12 +347,19 @@ func TestReconcileIdentityUnknown(t *testing.T) {
 	r.prepare(m)
 	r.commit(m)
 	scan = r.restart()
-	size := r.writer.SizeBytes()
-	if _, err := Reconcile(testCtx(t), scan, r.writer, r.eng); !errors.Is(err, ErrIdentityUnknown) {
-		t.Fatalf("Reconcile = %v, want ErrIdentityUnknown", err)
+	out, err := Reconcile(testCtx(t), scan, r.writer, r.eng)
+	if err != nil || !out.Ready || out.MarkersCompleted != 0 || out.OperationsApplied != 1 {
+		t.Fatalf("Reconcile = %+v, %v", out, err)
 	}
-	if r.writer.SizeBytes() != size {
-		t.Error("log written")
+	if v, found := r.get("beta"); !found || v != "B" {
+		t.Errorf("beta = %q %v, want B", v, found)
+	}
+	id, seq, ok, err := r.eng.LastApplied()
+	if !ok || err != nil || id.PartitionSequence != 2 || id.Digest != m.digest {
+		t.Fatalf("LastApplied = %+v %d %v %v", id, seq, ok, err)
+	}
+	if op, _ := out.State.Lookup(m.id); op.State != replog.OpApplied || op.LocalEngineSequence != seq {
+		t.Errorf("op %+v, want APPLIED at %d", op, seq)
 	}
 }
 

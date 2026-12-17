@@ -12,7 +12,7 @@ Svaki format iz ovog fajla nosi eksplicitnu verziju (§15). Writer piše samo po
 | WAL zapis | u16 na offsetu 8 okvira | 1 (standalone), 2 (mehanizam replike, CP2; „Identitet operacije u CP1 WAL zapisu“) |
 | `MANIFEST.json` | `formatVersion` | 1 |
 | `node.json` | `formatVersion` | 1 |
-| SSTable | u16 na offsetu 8 zaglavlja i u16 na offsetu 0 footer-a | 1 |
+| SSTable | u16 na offsetu 8 zaglavlja i u16 na offsetu 0 footer-a | 1 (standalone), 2 (mehanizam replike, CP2; „Identitet operacije u SSTable zapisu“) |
 | SSTable Bloom heš | u16 `hashId` na offsetu 0 Bloom oblasti | 1 (`SHA256-BE64-ODD`) |
 
 ## WAL
@@ -425,6 +425,75 @@ k=5  v=1      | alpha      | A  | CRC32C(bajtovi 8..83)
 Bajtovi su izračunati nezavisno (Python, ručni CRC32C proveren na `"123456789"`) i zakucani testom `TestReplicatedFrameExample`.
 
 ## Identitet operacije u SSTable zapisu
+
+Vlasnik: Dimi (oblast E). Kod: `internal/sstable` (`format.go`, `block.go`, `walk.go`, `builder.go`, `reader.go`, `inspect.go`), `internal/engine/tableio.go`. Ispunjava CP2 §12.1 i §12.3: zapis u SSTable mehanizma replike nosi `partitionId`, `partitionEpoch`, `partitionSequence` i `operationDigest`, identitet preživljava flush i compaction i dostupan je inspektoru i oporavku.
+
+**Pravilo kompatibilnosti.** Isto kao za WAL zapis: verzija formata 2 je nova verzija, verzija 1 se ne menja (odeljak „Verzije formata“). Svaki mehanizam piše i čita tačno jednu verziju, prema profilu (`engine.Config.Replica`; `sstable.Format`: `Standalone`, `Replicated`):
+
+| Profil | Piše | Čita | Druga verzija |
+|---|---|---|---|
+| standalone (CP1) | verzija 1, bajt-za-bajt kao u CP1 | samo verzija 1, dužina bloka 29..262300 | CORRUPT (`FOOTER`, `unsupported format version`) |
+| mehanizam replike (`partitions/p-NN/engine/`) | verzija 2 | samo verzija 2, dužina bloka 81..262352 | CORRUPT (`FOOTER`, `unsupported format version`) |
+
+Standalone zato validira i čita svaku tabelu tačno kao u CP1, sa istim kategorijama. Migracije između profila nema (mehanizam replike nastaje prazan, CP2 §11; standalone volumen se ne pokreće uz klaster, CP2 §3). Verzija stoji na dva mesta, u zaglavlju (u16 na offsetu 8) i u footer-u (u16 na offsetu 0), i obe moraju biti verzija profila: footer se čita prvi, pa je tabela druge verzije `FOOTER`; zaglavlje druge verzije u tabeli čiji je footer ispravan je `HEADER`. Magic `LSMSST01` i `LSMSSTF1`, raspored footer-a, indeksa i Bloom filtera su isti u obe verzije; menja se samo zapis u bloku.
+
+**Zapis, verzija 2 (fiksni deo 68 B, umesto 16).** Identitet stoji odmah iza `mutationSequence`, 52 B, isti raspored kao u WAL zapisu verzije 2; ključ i vrednost su pomereni za 52 B.
+
+| Offset | Veličina | Polje | Validacija |
+|---:|---:|---|---|
+| 0 | 1 | vrsta: 1 = PUT, 2 = DELETE | druga vrednost → `DATA_BLOCK` |
+| 1 | 1 | rezervisano = 0 | različito od 0 → `DATA_BLOCK` |
+| 2 | 2 | k (u16) | 1..128 |
+| 4 | 4 | v (u32) | 0..262144; DELETE tačno 0 |
+| 8 | 8 | mutationSequence (u64), lokalni redni broj mehanizma | 1..2^63−1 |
+| 16 | 4 | partitionId (u32) | 0..15 (`partitionId out of range`) |
+| 20 | 8 | partitionEpoch (u64) | > 0 (`partition epoch is zero`) |
+| 28 | 8 | partitionSequence (u64) | > 0 (`partition sequence is zero`) |
+| 36 | 32 | operationDigest (SHA-256, „Kanonski digest mutacije“) | bilo koja vrednost; proverava ga protokol, ne tabela |
+| 68 | k | ključ | `[A-Za-z0-9._~-]`, strogo rastući u tabeli |
+| 68+k | v | vrednost | prazan PUT ima v = 0 |
+
+Blok je kao u verziji 1 (`L u32 | broj zapisa u32 | zapisi | CRC32C`), pa je fizička dužina bloka 12 + L; najmanji blok je 12 + 69 = 81 B, najveći 12 + 68 + 128 + 262144 = 262352 B, i te granice važe u koraku 5 provere indeksa (`INDEX`) i koraku 7 provere bloka (`DATA_BLOCK`). Cilj pakovanja 4096 B je isti, pa blok verzije 2 nosi manje zapisa. Redosled provera i kategorije su isti kao za verziju 1 („Redosled provera pri otvaranju“); u koraku 7 posle provere vrste, rezervisanog bajta i dužina dolaze tri provere identiteta iz tabele, sve `DATA_BLOCK`. Digest se ne proverava: tabela ga samo čuva, a njegovu tačnost dokazuje protokol (CP2 §14.2). Builder verzije 2 odbija zapis bez identiteta (`record without replication identity`) ili sa identitetom van opsega, a builder verzije 1 zapis sa identitetom (`record carries a replication identity`); odbijen zapis ne ulazi u blok i ne menja tabelu.
+
+`mutationSequence` i `partitionSequence` su različiti prostori i nikad se ne porede (CP2 §12.1, `CLAUDE.md` §2). Identitet ne učestvuje u izboru pobednika ni u spajanju: pobeđuje najveći `mutationSequence` (I3, CP2 §12.3); flush čuva svaki zapis sa njegovim identitetom, compaction najnoviju verziju svakog ključa sa njenim identitetom (i tombstone). Posebno polje u footer-u ne postoji: prolaz pri otvaranju (`walk.go`) prolazi svaki zapis, pa usput pamti identitet zapisa sa najvećim `mutationSequence` i mehanizam ga čita bez dodatnog I/O (`Table.LastIdentity`; `DESIGN.md`, „Pamćenje identiteta operacije u mehanizmu“).
+
+`inspect sstable --partition=<p> <fajl-ili-tableId>` čita `partitions/p-NN/engine/` kao verziju 2 i uz svaki zapis ispisuje objekat `replication` (`operationId` u obliku `p<p>-e<e>-s<s>`, `partitionId`, `epoch`, `partitionSequence`, `operationDigest` kao 64 hex znaka), a `formatVersion` je 2; izlaz bez `--partition` je nepromenjen (verzija 1, bez `replication`). Tabela verzije 2 bez `--partition`, ili verzije 1 sa njim, je `CORRUPT` sa kategorijom `FOOTER` i izlazom 1.
+
+Primer, tabela `tableId` = 1 sa dva zapisa u jednom bloku: `PUT a = "x"`, `mutationSequence` = 1, operacija `p13-e1-s42`; `DELETE b`, `mutationSequence` = 2, operacija `p13-e1-s43`; `expectedEntries` = 2, pa je `m` = 64 bita. Ukupno 590 B:
+
+```text
+offset 0, zaglavlje (24 B):
+4c534d53535430 31 | 0002 | 0000 | 0000000000000001 | 8f40c109
+LSMSST01           | ver 2| rez. | tableId = 1      | CRC32C(0..19)
+
+offset 24, blok (12 + 139 = 151 B):
+0000008b | 00000002
+L = 139  | 2 zapisa
+01 00 0001 00000001 0000000000000001 | 0000000d 0000000000000001 000000000000002a
+PUT rez. k=1  v=1    sequence = 1      | p = 13   epoha = 1        partitionSequence = 42
+97c2f0818c8c1a328351936e7ffd69e07c2baaaf2f85891c446292e6ceafd1e2 | 61 | 78
+operationDigest                                                   | a  | x
+02 00 0001 00000000 0000000000000002 | 0000000d 0000000000000001 000000000000002b
+DEL rez. k=1  v=0    sequence = 2      | p = 13   epoha = 1        partitionSequence = 43
+8dcb1b67cbbf6a4264a395b87919b341086918074a5aa2968aa2fcd904c61f9c | 62
+operationDigest                                                   | b
+b2073c53
+CRC32C bloka
+
+offset 175, indeks (23 B):
+00000001 | 0001 61 | 0000000000000018 | 00000097 | 251fb2b4
+1 stavka | k=1  a  | offset = 24      | 151      | CRC32C
+
+offset 198, Bloom (32 B):
+0001 | 0007 | 0000000000000040 | 0000000000000002 | 000d8841100212c0 | bd1b7f66
+hash | k=7  | m = 64           | n = 2            | bitovi           | CRC32C
+
+offset 230, footer (360 B): 0002 (verzija 2) 0000 | tableId 1 | data 24 + 151 | indeks 175 + 23 |
+Bloom 198 + 32 | blockCount 1 | entryCount 2 | minSequence 1 | maxSequence 2 |
+minKey "a" | maxKey "b" | 7b39e5f2 (CRC32C) | 4c534d5353544631 (LSMSSTF1)
+```
+
+Digest-i su pravi kanonski digest-i ove dve mutacije (`protocol.MutationDigest`). Bajtovi su izračunati nezavisno (Python, ručni CRC32C proveren na `"123456789"`, Bloom bitovi reprodukovani iz primera verzije 1) i zakucani testom `TestReplicatedTableExample`; oštećenje svakog novog polja i granice dužine proverava `TestReplicatedCorruption`, a odbijanje druge verzije u oba profila `TestFormatProfileMismatch`.
 
 ## Replikacioni dnevnik: zaglavlje
 
