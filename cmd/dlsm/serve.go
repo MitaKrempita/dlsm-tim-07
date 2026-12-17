@@ -82,6 +82,7 @@ func defaultServeDeps() serveDeps {
 	return serveDeps{
 		lookupEnv:       os.LookupEnv,
 		openEngine:      openEngine,
+		newStorage:      newStorageRuntime,
 		listen:          net.Listen,
 		shutdownTimeout: shutdownTimeout,
 	}

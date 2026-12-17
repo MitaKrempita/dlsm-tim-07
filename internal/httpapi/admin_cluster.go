@@ -25,8 +25,9 @@ const (
 // loads a published immutable snapshot, including all local replicas, even
 // during recovery. It must not wait on the replication lock or counters.
 type ClusterAdmin struct {
-	Status func() ClusterStatus
-	Stats  *stats.ClusterCounters
+	Status      func() ClusterStatus
+	Stats       *stats.ClusterCounters
+	Maintenance func(uint32) (Maintenance, uint64, string)
 }
 
 type ClusterStatus struct {
@@ -40,6 +41,7 @@ type ClusterStatus struct {
 	MetadataLeaderID    *string               `json:"metadataLeaderId"`
 	ConfigurationDigest string                `json:"configurationDigest"`
 	Partitions          []ReplicaStatus       `json:"partitions"`
+	LastProtocolError   *ProtocolError        `json:"lastProtocolError,omitempty"`
 }
 
 // ReplicaStatus reports local durable transitions separately from the

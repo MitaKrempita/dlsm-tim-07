@@ -79,6 +79,7 @@ type FlushResult struct {
 }
 
 type CompactResult struct {
+	TargetSequence     int64
 	InputTableIDs      []int64
 	OutputTableID      *int64
 	ManifestGeneration int64

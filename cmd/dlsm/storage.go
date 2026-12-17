@@ -113,7 +113,13 @@ func serveStorage(ctx context.Context, cfg serveConfig, logger *slog.Logger, std
 		return node.Current(ctx, p)
 	}
 	ids := httpapi.NewRequestIDs()
-	admin := httpapi.NewAdmin(httpapi.AdminConfig{Cluster: &httpapi.ClusterAdmin{Status: status, Stats: counts},
+	clusterAdmin := &httpapi.ClusterAdmin{Status: status, Stats: counts}
+	if local, ok := node.(interface {
+		PartitionMaintenance(uint32) (httpapi.Maintenance, uint64, string)
+	}); ok {
+		clusterAdmin.Maintenance = local.PartitionMaintenance
+	}
+	admin := httpapi.NewAdmin(httpapi.AdminConfig{Cluster: clusterAdmin,
 		TestMode: cfg.TestMode, Failpoints: reg, NetworkRules: rules, Logger: logger, RequestIDs: ids})
 	rt := &router.Router{NodeID: cfg.NodeID, PartitionOf: node.PartitionOf, Current: current, Refresh: node.Refresh,
 		Primary: node.Handle, Forward: client.Do, Counters: counts, Failpoints: reg, Logger: logger}

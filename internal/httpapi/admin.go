@@ -309,7 +309,9 @@ func (h *adminHandler) serve(w http.ResponseWriter, r *http.Request, requestID s
 			return h.cluster.metadata(w, requestID)
 		case opNodeStatus, opReplicationStatus:
 			return h.cluster.statusResponse(w, requestID, op, r.URL.Path)
-		case opStorageStatus, opStatsReset, opFlush, opCompact:
+		case opFlush, opCompact:
+			return h.clusterMaintain(w, r, requestID, op, received, timeoutMs)
+		case opStorageStatus, opStatsReset:
 			return fail(invalidRequest("This route requires a local partition engine."))
 		}
 	}

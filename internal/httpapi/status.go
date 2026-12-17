@@ -231,6 +231,7 @@ type FlushResult struct {
 // CompactResult is the outcome of one manual compaction (§23.2). The
 // result is PUBLISHED when OutputTableID is set and NO_OP otherwise.
 type CompactResult struct {
+	TargetSequence int64
 	// InputTableIDs are the tables the call captured; for NO_OP none or
 	// the one it saw.
 	InputTableIDs []int64
