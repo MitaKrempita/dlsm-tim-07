@@ -7,7 +7,14 @@
 // step 8; D17) and inspect runs it to report every region. It streams:
 // only the footer, the index and the Bloom filter are held, one data
 // block at a time passes through. It stops at the first defect and
-// reports it with the category of the region.
+// reports it with the category of the region. It reads one format version
+// (layout): a table of another version fails at the footer.
+//
+// In a version 2 table the walk also remembers the identity of the record
+// with the highest mutationSequence: the last replicated operation this
+// table holds, which recovery needs when that record is in no WAL segment
+// any more (CP2 §12.2, DESIGN.md "Pamćenje identiteta operacije u
+// mehanizmu"). It costs no extra read: every record passes through here.
 
 package sstable
 
@@ -29,7 +36,8 @@ const (
 
 type walker struct {
 	r    io.ReaderAt
-	size int64 // actual file size
+	l    layout // the one format version this walk accepts
+	size int64  // actual file size
 	// expected is the sizeBytes of the manifest entry, 0 when unknown
 	// (CLAUDE.md §10-G13: a shorter file is TRUNCATED_REGION, not FOOTER).
 	expected int64
@@ -45,6 +53,10 @@ type walker struct {
 	footer footer
 	index  []indexEntry
 	bloom  *bloomFilter
+	// lastIdentity is the identity of the record with the highest
+	// mutationSequence (lastSeq); nil in a version 1 table.
+	lastIdentity *record.Replication
+	lastSeq      int64
 
 	// region states for inspect
 	footerState, headerState, indexState, bloomState, blocksState string
@@ -98,7 +110,7 @@ func (w *walker) run() error {
 	if err != nil {
 		return err
 	}
-	f, reason := decodeFooter(fb, w.size)
+	f, reason := decodeFooter(fb, w.size, w.l.version)
 	w.footerState = state(reason)
 	if reason != "" {
 		return w.corrupt(CategoryFooter, "footer", footerOff, reason)
@@ -113,7 +125,7 @@ func (w *walker) run() error {
 	if err != nil {
 		return err
 	}
-	reason = decodeHeader(hb, f.tableID)
+	reason = decodeHeader(hb, f.tableID, w.l.version)
 	w.headerState = state(reason)
 	if reason != "" {
 		return w.corrupt(CategoryHeader, "header", 0, reason)
@@ -123,7 +135,7 @@ func (w *walker) run() error {
 	if err != nil {
 		return err
 	}
-	w.index, reason = decodeIndex(ib, f)
+	w.index, reason = decodeIndex(ib, f, w.l)
 	w.indexState = state(reason)
 	if reason != "" {
 		return w.corrupt(CategoryIndex, "index", f.indexOffset, reason)
@@ -148,7 +160,7 @@ func (w *walker) run() error {
 			return err
 		}
 		blockRead(w.stats, e.length, false)
-		recs, reason := decodeBlock(frame, e.firstKey, prev)
+		recs, reason := decodeBlock(frame, e.firstKey, prev, w.l)
 		if reason != "" {
 			w.blocksState = state(reason)
 			return w.corrupt(CategoryDataBlock, "block", e.offset, reason)
@@ -163,7 +175,10 @@ func (w *walker) run() error {
 				minSeq, maxSeq = r.MutationSequence, r.MutationSequence
 			}
 			minSeq = min(minSeq, r.MutationSequence)
-			maxSeq = max(maxSeq, r.MutationSequence)
+			if count == 0 || r.MutationSequence > maxSeq {
+				maxSeq = r.MutationSequence
+				w.lastIdentity, w.lastSeq = r.Replication, r.MutationSequence
+			}
 			count++
 		}
 		prev = recs[len(recs)-1].Key

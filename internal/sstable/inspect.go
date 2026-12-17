@@ -6,13 +6,18 @@
 // entries, the blocks with their offsets and every record with a clear
 // difference between a tombstone and an empty value. It never writes,
 // truncates or removes anything. The JSON shape of records and bloom is
-// the contract Mita's maintenance scenarios read (test/scenarios).
+// the contract Mita's maintenance scenarios read (test/scenarios). In a
+// version 2 table every record also shows its replication identity, in the
+// shape inspect wal uses (replication: operationId, partitionId, epoch,
+// partitionSequence, operationDigest); the version 1 report is unchanged.
 
 package sstable
 
 import (
 	"encoding/base64"
+	"encoding/hex"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 
@@ -102,6 +107,19 @@ type InspectRecord struct {
 	ValueLength int     `json:"valueLength"`
 	Value       *string `json:"value"`
 	BloomMaybe  bool    `json:"bloomMaybe"`
+	// Replication is the identity of a version 2 record; absent in a
+	// version 1 table, so the CP1 report does not change.
+	Replication *InspectReplication `json:"replication,omitempty"`
+}
+
+// InspectReplication is the replication identity of one record (CP2
+// §12.1), in the shape of inspect wal.
+type InspectReplication struct {
+	OperationID       string `json:"operationId"` // p<p>-e<e>-s<s> (CP2 §14.1)
+	PartitionID       uint32 `json:"partitionId"`
+	Epoch             uint64 `json:"epoch"`
+	PartitionSequence uint64 `json:"partitionSequence"`
+	OperationDigest   string `json:"operationDigest"` // 64 lowercase hex
 }
 
 // InspectBloom is the decoded filter; Bits is the Base64 of the m/8 bytes.
@@ -123,11 +141,21 @@ type InspectCorruption struct {
 	Reason   string `json:"reason"`
 }
 
-// Inspect reports the table file at path. expectedSizeBytes is the
-// manifest's sizeBytes when known, 0 otherwise. A corrupt file is a VALID
-// call with Status CORRUPT; the error is only for a file that cannot be
-// read at all (missing, not regular, I/O).
+// Inspect is Standalone.Inspect: the report of a version 1 table.
 func Inspect(path string, expectedSizeBytes int64) (*Inspection, error) {
+	return Standalone.Inspect(path, expectedSizeBytes)
+}
+
+// Inspect reports the table file at path as a table of fm's version.
+// expectedSizeBytes is the manifest's sizeBytes when known, 0 otherwise. A
+// corrupt file, including a table of another version, is a VALID call with
+// Status CORRUPT; the error is only for a file that cannot be read at all
+// (missing, not regular, I/O).
+func (fm Format) Inspect(path string, expectedSizeBytes int64) (*Inspection, error) {
+	l, err := fm.layout()
+	if err != nil {
+		return nil, err
+	}
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, err
@@ -143,7 +171,7 @@ func Inspect(path string, expectedSizeBytes int64) (*Inspection, error) {
 	}
 	out := &Inspection{
 		Format:            headerMagic,
-		FormatVersion:     FormatVersion,
+		FormatVersion:     int(l.version),
 		File:              name,
 		Status:            StatusValid,
 		FileSize:          st.Size(),
@@ -154,7 +182,7 @@ func Inspect(path string, expectedSizeBytes int64) (*Inspection, error) {
 	}
 	out.TableID, _ = ParseTableFileName(name)
 
-	w := &walker{r: f, size: st.Size(), expected: expectedSizeBytes, file: name, nameTableID: out.TableID}
+	w := &walker{r: f, l: l, size: st.Size(), expected: expectedSizeBytes, file: name, nameTableID: out.TableID}
 	// run decodes the filter before it reads any block, so w.bloom is set
 	// whenever onBlock runs.
 	w.onBlock = func(i int, e indexEntry, frame []byte, recs []record.Record) {
@@ -168,6 +196,15 @@ func Inspect(path string, expectedSizeBytes int64) (*Inspection, error) {
 				ir.Value = &v
 			case record.KindDelete:
 				ir.Kind, ir.Tombstone = "DELETE", true
+			}
+			if id := r.Replication; id != nil {
+				ir.Replication = &InspectReplication{
+					OperationID:       fmt.Sprintf("p%d-e%d-s%d", id.PartitionID, id.Epoch, id.PartitionSequence),
+					PartitionID:       id.PartitionID,
+					Epoch:             id.Epoch,
+					PartitionSequence: id.PartitionSequence,
+					OperationDigest:   hex.EncodeToString(id.Digest[:]),
+				}
 			}
 			out.Records = append(out.Records, ir)
 		}
