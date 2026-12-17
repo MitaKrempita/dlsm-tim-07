@@ -581,7 +581,13 @@ Bajtovi su izračunati nezavisno (Python, ručni CRC32C proveren na `"123456789"
 
 ## Korenski node.json i partition.json (klaster)
 
+Korenski JSON verzije 1 nosi formatVersion, clusterId, nodeId, configurationDigest, initializationComplete i sortirani initializedPartitionIds. Identitet particije verzije 1 nosi formatVersion, clusterId, nodeId, partitionId, epoch i replicaSetDigest. Oba se objavljuju preko privremenog fajla, sync-a, rename-a i sync-a direktorijuma. Engine ima poseban CP1 node.json.
+
 ## replicaSetDigest i kanonski bajtovi konfiguracije
+
+CP2 §11 kodira dodelu kao verziju 1, particiju (u32), epohu (u64), primarnu repliku i broj replika (u32), pa replike redom iz mape. Identifikatori imaju u32 dužinu i ASCII sadržaj. Brojevi su big-endian. SHA-256 dodele p13, epohe 1, sa članovima storage-4, storage-5, storage-1 iznosi 134e1f10f3b4054828419310311b73a93a5af295c2e9e9bebcc4d04a1155b8b3.
+
+Lokalni predlog kanonske konfiguracije koristi ASCII redove završene LF. Prva četiri reda sadrže komandu, ID klastera, decimalne vrednosti broja particija, faktora replikacije i kvoruma, pa uređenu listu storage čvorova. Zatim slede redovi sa ID-jem particije, epohom, stanjem, primarnom i uređenim replikama. Separator je jedan razmak. Trenutni digest ovog predloga je ee1f6d3b6a45cc6bcf392927bb57d48684bbe7349956370cb6af8f4819edf8c3. Zvanični kanonski ulaz ostaje otvoreno pitanje iz CLAUDE.md §11.
 
 ## Digest rezultata podskeniranja
 
