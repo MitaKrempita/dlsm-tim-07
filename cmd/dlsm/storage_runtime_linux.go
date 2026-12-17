@@ -7,6 +7,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"dlsm/internal/dscan"
 	"dlsm/internal/engine"
 	"dlsm/internal/httpapi"
 	"dlsm/internal/metaclient"
@@ -19,17 +20,21 @@ import (
 )
 
 type storageRuntime struct {
-	cfg      serveConfig
-	logger   *slog.Logger
-	client   metaclient.Client
-	volume   atomic.Pointer[node.Volume]
-	failure  atomic.Pointer[httpapi.ProtocolError]
-	counters *stats.ClusterCounters
-	backups  [partition.Count]*localBackup
+	cfg       serveConfig
+	logger    *slog.Logger
+	client    metaclient.Client
+	transport *transport.Client
+	volume    atomic.Pointer[node.Volume]
+	failure   atomic.Pointer[httpapi.ProtocolError]
+	counters  *stats.ClusterCounters
+	backups   [partition.Count]*localBackup
+	// readers serve ROUTED_GET and PARTITION_SCAN for locally primary
+	// partitions (area E); set before volume is published.
+	readers [partition.Count]*dscan.Replica
 }
 
 func newStorageRuntime(cfg serveConfig, client *transport.Client, counters *stats.ClusterCounters, logger *slog.Logger) (storageNode, error) {
-	n := &storageRuntime{cfg: cfg, logger: logger, counters: counters}
+	n := &storageRuntime{cfg: cfg, logger: logger, counters: counters, transport: client}
 	n.client.Lookup = client.DoMetadata
 	n.client.Published = func() { counters.Inc(stats.MetadataMapRefreshes) }
 	return n, nil
@@ -64,6 +69,8 @@ func (n *storageRuntime) Recover(ctx context.Context) error {
 				p := replica.Assignment
 				if p.PrimaryID != n.cfg.NodeID {
 					n.backups[p.PartitionID] = n.newBackup(replica)
+				} else {
+					n.readers[p.PartitionID] = n.newReader(replica)
 				}
 			}
 			n.volume.Store(volume)
@@ -100,6 +107,10 @@ func (n *storageRuntime) Status() httpapi.ClusterStatus {
 		st.LastProtocolError = fail
 	}
 	if v := n.volume.Load(); v != nil {
+		// CP2 §30.1: the node is READY only when every assigned partition is
+		// a ready primary or backup (or in a healthy MUTATING/CONVERGING
+		// transition); one unready partition keeps the whole node unready.
+		ready := st.Lifecycle != "FAILED"
 		for _, p := range v.Replicas {
 			a, s := p.Assignment, p.Recovered.State
 			local := p.Engine.Status()
@@ -108,6 +119,9 @@ func (n *storageRuntime) Status() httpapi.ClusterStatus {
 				LocalEngine: httpapi.LocalEngineProgress{LastAcceptedSequence: local.LastAcceptedSequence, LastDurableSequence: local.LastDurableSequence}}
 			if a.PrimaryID == n.cfg.NodeID {
 				r.Role = "PRIMARY"
+				if p.Recovered.Ready && p.Engine.Lifecycle() == engine.LifecycleReady {
+					r.State = "PRIMARY_READY"
+				}
 			}
 			if !p.Recovered.Ready {
 				r.State = "RECOVERY_REQUIRED"
@@ -125,7 +139,15 @@ func (n *storageRuntime) Status() httpapi.ClusterStatus {
 					}
 				}
 			}
+			switch r.State {
+			case "PRIMARY_READY", "BACKUP_READY", "MUTATING", "CONVERGING":
+			default:
+				ready = false
+			}
 			st.Partitions = append(st.Partitions, r)
+		}
+		if ready && st.Lifecycle != "FAILED" {
+			st.Lifecycle = httpapi.LifecycleReady
 		}
 	}
 	return st
@@ -221,12 +243,17 @@ func (n *storageRuntime) Handle(ctx context.Context, req protocol.Request) proto
 		if b := n.backups[req.PartitionID]; b != nil {
 			return b.peer.Handle(ctx, req)
 		}
+	case protocol.RoutedGet, protocol.PartitionScan:
+		return n.handleRead(ctx, req)
 	}
 	return protocol.Response{Code: protocol.CodePartitionNotReady}
 }
 
-func (n *storageRuntime) Scan(context.Context, string, string, int) (httpapi.ScanResult, string) {
-	return httpapi.ScanResult{}, protocol.CodeNodeNotReady
+func (n *storageRuntime) Scan(ctx context.Context, start, end string, limit int) (httpapi.ScanResult, string) {
+	if n.volume.Load() == nil {
+		return httpapi.ScanResult{}, protocol.CodeNodeNotReady
+	}
+	return n.scan(ctx, start, end, limit)
 }
 
 func (n *storageRuntime) PartitionMaintenance(p uint32) (httpapi.Maintenance, uint64, string) {
