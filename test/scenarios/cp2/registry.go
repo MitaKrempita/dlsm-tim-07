@@ -11,11 +11,11 @@ const SuiteBudget = 8 * time.Minute
 // All follows CP2 §32. An unimplemented mandatory case fails explicitly.
 func All() []scenarios.Scenario {
 	return []scenarios.Scenario{
-		{ID: "CP2-META-001", Title: "Tačan početni bootstrap i mapa", Owner: "Mita", Run: scenarios.NotImplemented},
-		{ID: "CP2-META-002", Title: "Linearizabilno čitanje preko lidera i follower-a", Owner: "Mita", Run: scenarios.NotImplemented},
-		{ID: "CP2-META-003", Title: "Idempotentnost bootstrap-a i odbijanje nepodudaranja", Owner: "Mita", Run: scenarios.NotImplemented},
-		{ID: "CP2-META-004", Title: "Uredno ponovno pokretanje metadata grupe", Owner: "Mita", Run: scenarios.NotImplemented},
-		{ID: "CP2-RTE-001", Title: "Vektori za hash i raspoređivanje", Owner: "Mita", Run: scenarios.NotImplemented},
+		{ID: "CP2-META-001", Title: "Tačan početni bootstrap i mapa", Owner: "Mita", Run: metadataCase(1)},
+		{ID: "CP2-META-002", Title: "Linearizabilno čitanje preko lidera i follower-a", Owner: "Mita", Run: metadataCase(2)},
+		{ID: "CP2-META-003", Title: "Idempotentnost bootstrap-a i odbijanje nepodudaranja", Owner: "Mita", Run: metadataCase(3)},
+		{ID: "CP2-META-004", Title: "Uredno ponovno pokretanje metadata grupe", Owner: "Mita", Run: metadataCase(4)},
+		{ID: "CP2-RTE-001", Title: "Vektori za hash i raspoređivanje", Owner: "Mita", Run: isolated(runRTE001)},
 		{ID: "CP2-RTE-002", Title: "PUT preko svakog ulaznog čvora", Owner: "Fića", Run: isolated(runRTE002)},
 		{ID: "CP2-RTE-003", Title: "GET i DELETE preko čvorova koji nisu primarna replika", Owner: "Fića", Run: isolated(runRTE003)},
 		{ID: "CP2-RTE-004", Title: "Odbijanje nevalidnih ili zastarelih omotača nadležnosti", Owner: "Fića", Run: isolated(runRTE004)},
@@ -23,7 +23,7 @@ func All() []scenarios.Scenario {
 			{Name: "authority-error", Kind: scenarios.StringParam, Default: "NOT_PRIMARY", Choices: []string{"NOT_PRIMARY", "STALE_EPOCH"}},
 			{Name: "timeout-ms", Kind: scenarios.IntParam, Default: "5000", Min: 100, Max: 10000},
 		}},
-		{ID: "CP2-RTE-006", Title: "Dodeljeni engine-i particija i spremnost", Owner: "Mita", Run: scenarios.NotImplemented},
+		{ID: "CP2-RTE-006", Title: "Dodeljeni engine-i particija i spremnost", Owner: "Mita", Run: isolated(runRTE006)},
 		{ID: "CP2-REP-001", Title: "Jedan PUT kroz ceo protokol", Owner: "Boki", Run: scenarios.NotImplemented},
 		{ID: "CP2-REP-002", Title: "Istorija prepisivanja i brisanja", Owner: "Boki", Run: scenarios.NotImplemented},
 		{ID: "CP2-REP-003", Title: "Zakasnela treća replika i nedostupan kvorum", Owner: "Boki", Run: scenarios.NotImplemented},
