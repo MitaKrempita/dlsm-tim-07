@@ -487,7 +487,9 @@ func TestServeEndToEnd(t *testing.T) {
 		for _, args := range [][]string{
 			{"serve"},
 			{"serve", "--data-dir=" + dir, "--config=" + config},
-			{"serve", "--cluster", "--node-id=storage-4", "--data-dir=" + dir, "--config=" + config},
+			// `--cluster` with a storage id is a valid start since the storage
+			// runtime exists: the node waits for metadata (CP2 §10) instead of
+			// failing usage, so it is no longer listed here.
 			{"serve", "--cluster", "--node-id=standalone", "--data-dir=" + dir, "--config=" + config},
 			{"serve", "--node-id=storage-4", "--data-dir=" + dir, "--config=" + config},
 			{"serve", "--node-id=meta-1", "--data-dir=" + dir, "--config=" + config},
